@@ -59,6 +59,18 @@ When a computer player aims a superweapon at you, its general counts the last se
 
 Most of the keys the game starts with come from the hotkey pack for the mod ShockWave by **Lemon, 1r0N^ and targaryen**: <https://www.moddb.com/addons/cc-shockwave-hotkeys>. Thank you. You can change every key in the options.
 
+## Mirror Madness
+
+The 24 maps are EA's Challenge maps, mirrored and built out by us. The land around them and the eight films show the real places the game speaks of. We made them with AI, and many of them began as pictures from above:
+
+- **Granger, Kassad, Kwai:** Sentinel-2 cloudless 2025 by EOX IT Services GmbH, <https://s2maps.eu>, licence [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). Contains modified Copernicus Sentinel data 2025. We changed the pictures. What we made from them is under the same licence.
+- **Townes, Alexander:** aerial photos (NAIP) of the US Department of Agriculture and the US Geological Survey
+- **Leang, Tao:** Esri World Imagery. These pictures are the intellectual property of Esri and its licensors. The border lines in Leang's film: OpenStreetMap contributors
+- **Thrax:** pictures made with AI
+- **The Earth in the films:** by day Esri World Imagery (Esri, Maxar, Earthstar Geographics), the lights and the clouds from Adobe Stock
+
+The lines the generals speak there were made with ElevenLabs too, like the countdowns. The sounds of the badge in the menu are made from EA's own.
+
 ## Parts of the program that others made
 
 | Part | What it does here | By | Licence |
@@ -99,6 +111,6 @@ Everything we made ourselves, the maps, models and pictures, is free for all. Us
 
 ## Not connected, not endorsed
 
-Zero Hour Classic + is not connected to and not endorsed by Electronic Arts, Olcay Seygan and the contributors of Zero Hour Reforged, TheSuperHackers, ExiLe, ElevenLabs, GeneralsOnline, Beyond All Reason, Recoil, Creative Assembly, Intel, FAS, xezon, the makers of the parts and fonts above, or Anthropic. If something in this mod is bad, it is our fault and not theirs.
+Zero Hour Classic + is not connected to and not endorsed by Electronic Arts, Olcay Seygan and the contributors of Zero Hour Reforged, TheSuperHackers, ExiLe, ElevenLabs, EOX, Esri, Adobe, GeneralsOnline, Beyond All Reason, Recoil, Creative Assembly, Intel, FAS, xezon, the makers of the parts and fonts above, or Anthropic. If something in this mod is bad, it is our fault and not theirs.
 
 And thank you to everybody who still plays this game after more than twenty years.

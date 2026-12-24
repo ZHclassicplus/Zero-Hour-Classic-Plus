@@ -66,7 +66,6 @@ Put the diary files, `ReleaseCrashInfo.txt` and the `.rep` file into one zip fil
 - More than 8 people in a network game. Computer players can fill a big map up to 100 players. We tested that with two PCs and 98 computer players.
 - Big maps are not sent to other players. Copy the map's folder to every PC. The room says who does not have it.
 - The Online button only says that there is no online service yet.
-- Mirror Madness is not in this beta.
 - The first explosions of the first match can stop the picture for a moment.
 
 ## How to remove it
