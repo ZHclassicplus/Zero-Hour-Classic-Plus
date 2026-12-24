@@ -74,7 +74,7 @@ You find the complete source code of this version here: https://github.com/ZHcla
 
 Everything we made ourselves, the maps, models and pictures, is free for all. Use it, change it, make it better. You don't have to ask. If you build something good from it, we are happy.
 
-Many pictures, films and voices were made with AI. We do not claim to own them. Some of them began as pictures from others, and those keep their own terms: see [CREDITS.md](CREDITS.md), "Mirror Madness".
+The art is the work of a human and an AI together. Some of it began as Criteria's own sketches, the AI did a big part of the work, and both went back and forth until it looked right. The voices are made with AI, not by the original actors. We do not claim to own any of it. Some pictures began as pictures from others, and those keep their own terms: see [CREDITS.md](CREDITS.md), "Mirror Madness".
 
 What belongs to EA stays EA's. "Command & Conquer" is a trademark of Electronic Arts Inc. We name it only to say which game this mod is for.
 
