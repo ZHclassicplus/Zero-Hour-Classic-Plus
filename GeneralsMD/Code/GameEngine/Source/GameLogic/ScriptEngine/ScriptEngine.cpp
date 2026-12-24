@@ -1,0 +1,12124 @@
+/*
+**	Command & Conquer Generals Zero Hour(tm)
+**	Copyright 2025 Electronic Arts Inc.
+**
+**	This program is free software: you can redistribute it and/or modify
+**	it under the terms of the GNU General Public License as published by
+**	the Free Software Foundation, either version 3 of the License, or
+**	(at your option) any later version.
+**
+**	This program is distributed in the hope that it will be useful,
+**	but WITHOUT ANY WARRANTY; without even the implied warranty of
+**	MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+**	GNU General Public License for more details.
+**
+**	You should have received a copy of the GNU General Public License
+**	along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+// Modified 2025-2026 by Olcay Seygan for Zero Hour Reforged; see the git history.
+// Modified 2026 by İlyas Akın for the macOS/Linux port; see NOTICE.md and the git history.
+// Modified for Zero Hour Classic +, December 2026, by Criteria with Claude (AI by Anthropic)
+
+////////////////////////////////////////////////////////////////////////////////
+//																																						//
+//  (c) 2001-2003 Electronic Arts Inc.																				//
+//																																						//
+////////////////////////////////////////////////////////////////////////////////
+
+// FILE: ScriptEngine.cpp /////////////////////////////////////////////////////////////////////////
+// The game scripting engine.  Interprets scripts.
+// Author: John Ahlquist, Nov. 2001
+///////////////////////////////////////////////////////////////////////////////////////////////////
+#include "PreRTS.h"	// This must go first in EVERY cpp file int the GameEngine
+#if defined(_MSC_VER)
+	#include <intrin.h>
+	#define SCRIPT_PREFETCH(addr) _mm_prefetch( (const char *)(addr), _MM_HINT_T0 )		// (G115h)
+#else
+	#define SCRIPT_PREFETCH(addr) __builtin_prefetch( (addr) )
+#endif
+static void ScriptEngine_forgetSideScripts( void );		// (G115h) defined before ScriptEngine::update
+extern UnsignedInt TheScriptStats[ 6 ];		// (G115f) logging only, defined with executeScript
+#include <algorithm>
+#include <string>
+#include <vector>
+#include "Lib/Clock.h"
+
+#include "Common/DataChunk.h"
+#include "Common/file.h"
+#include "Common/FileSystem.h"
+#include "Common/GameEngine.h"
+#include "Common/GameState.h"
+#include "Common/LatchRestore.h"
+#include "Common/MessageStream.h"
+#include "Common/PerfTimer.h"
+#include "Common/Player.h"
+#include "Common/PlayerList.h"
+#include "Common/Team.h"
+#include "Common/ThingFactory.h"
+#include "Common/ThingTemplate.h"
+#include "Common/Xfer.h"
+#include "Common/XferLoad.h"		// (G52) the profile's round trip of the sequential queues
+#include "Common/XferSave.h"
+
+#include "GameClient/MessageBox.h"
+#include "GameClient/Shell.h"
+#include "GameClient/View.h"
+#include "GameClient/CampaignManager.h"
+
+#include "GameLogic/GameLogic.h"
+#include "GameNetwork/GameInfo.h"		// (G90c) RULES_GENERATION_G90
+#include "GameLogic/Module/AIUpdate.h"
+#include "GameLogic/ObjectTypes.h"
+#include "GameLogic/PartitionManager.h"
+#include "GameLogic/ScriptActions.h"
+#include "GameLogic/ScriptConditions.h"
+#include "GameLogic/ScriptEngine.h"
+#include "GameLogic/SidesList.h"
+
+#ifdef _INTERNAL
+// for occasional debugging...
+//#pragma optimize("", off)
+//#pragma MESSAGE("************************************** WARNING, optimization disabled for debugging purposes")
+#endif
+
+// These are for debugger window
+static int st_LastCurrentFrame;
+static int st_CurrentFrame;
+static Bool st_CanAppCont;
+static Bool st_AppIsFast = false;
+static void _appendMessage(const AsciiString& str, Bool isTrueMessage = true, Bool shouldPause = false);
+static void _adjustVariable(const AsciiString& str, Int value, Bool shouldPause = false);
+static void _updateFrameNumber( void );
+/* The script debugger and the particle editor are Windows developer tools, DebugWindow.dll and
+	 ParticleEditor.dll (and vtuneapi.dll in _INTERNAL builds), loaded only when -scriptDebug or
+	 -particleEdit asks.  On Windows these are LoadLibrary, GetProcAddress and FreeLibrary, as they
+	 always were.  Off Windows there is no such DLL: loadToolDLL answers NULL, and every call into a
+	 tool below is skipped, exactly as on Windows without those flags. */
+#if defined(_WIN32)
+typedef HMODULE ToolModule;
+typedef FARPROC ToolProc;
+static ToolModule loadToolDLL( const char *name ) { return ::LoadLibrary( name ); }
+static ToolProc findToolProc( ToolModule module, const char *name ) { return ::GetProcAddress( module, name ); }
+static void freeToolDLL( ToolModule module ) { ::FreeLibrary( module ); }
+#else
+typedef void *ToolModule;
+typedef void (*ToolProc)( void );
+static ToolModule loadToolDLL( const char * ) { return NULL; }
+static ToolProc findToolProc( ToolModule, const char * ) { return NULL; }
+static void freeToolDLL( ToolModule ) {}
+#endif
+
+static ToolModule st_DebugDLL;
+// That's it for debugger window
+
+// These are for particle editor
+#define DEFINE_PARTICLE_SYSTEM_NAMES 1
+#include "GameClient/ParticleSys.h"
+#include "Common/MapObject.h"
+#include "../../GameEngineDevice/Include/W3DDevice/GameClient/W3DAssetManagerExposed.h"
+
+static void _addUpdatedParticleSystem( AsciiString particleSystemName );
+static void _appendAllParticleSystems( void );
+static void _appendAllThingTemplates( void );
+static int _getEditorBehavior( void );
+static int _getNewCurrentParticleCap( void );
+static AsciiString _getParticleSystemName( void );
+static void _reloadParticleSystemFromINI( AsciiString particleSystemName );
+static void _updateAndSetCurrentSystem( void );
+extern void _updateAsciiStringParmsFromSystem( ParticleSystemTemplate *particleTemplate );
+extern void _updateAsciiStringParmsToSystem( ParticleSystemTemplate *particleTemplate );
+static void _updateCurrentParticleCap( void );
+static void _updateCurrentParticleCount( void );
+static void _updatePanelParameters( ParticleSystemTemplate *particleTemplate );
+static void _writeOutINI( void );
+extern void _writeSingleParticleSystem( File *out, ParticleSystemTemplate *particleTemplate );
+static void _reloadTextures( void );
+
+static ToolModule st_ParticleDLL;
+ParticleSystem *st_particleSystem;
+Bool st_particleSystemNeedsStopping = FALSE; ///< Set along with st_particleSystem if the particle system has infinite life
+#define ARBITRARY_BUFF_SIZE	128
+#define FORMAT_STRING "%.2f"
+#define FORMAT_STRING_LEADING_STRING		"%s%.2f"
+// That's it for particle editor
+
+#if defined(_INTERNAL)
+	#define DO_VTUNE_STUFF
+#endif
+
+#ifdef DO_VTUNE_STUFF
+
+//typedef __declspec(dllimport) void __cdecl (*VTProc)();
+	typedef void (*VTProc)();
+	
+	static Bool						st_EnableVTune = false;
+	static ToolModule				st_vTuneDLL = NULL;
+	static VTProc VTPause = NULL;
+	static VTProc VTResume = NULL;
+
+	static void _initVTune( void );
+	static void _updateVTune ( void );
+	static void _cleanUpVTune( void );
+
+#endif
+
+
+enum { K_SCRIPTS_DATA_VERSION_1 = 1 };
+enum { MAX_SPIN_COUNT = 20 };
+#define NONE_STRING "<none>"
+
+static const Int FRAMES_TO_SHOW_WIN_LOSE_MESSAGE = ConvertRetailFrames(120);
+
+static const Int FRAMES_TO_FADE_IN_AT_START = ConvertRetailFrames(33);
+
+
+//------------------------------------------------------------------------------ Performance Timers 
+//#include "Common/PerfMetrics.h"
+//#include "Common/PerfTimer.h"
+
+// GLOBALS ////////////////////////////////////////////////////////////////////////////////////////
+ScriptEngine *TheScriptEngine = NULL;
+
+/// Local classes 
+/// AttackPriorityInfo class
+
+static const Int ATTACK_PRIORITY_DEFAULT = 1;
+//-------------------------------------------------------------------------------------------------
+/** Ctor */
+//-------------------------------------------------------------------------------------------------
+AttackPriorityInfo::AttackPriorityInfo() :m_defaultPriority(ATTACK_PRIORITY_DEFAULT), m_priorityMap(NULL) 
+{
+	m_name.clear();
+}
+
+//-------------------------------------------------------------------------------------------------
+/** dtor */
+//-------------------------------------------------------------------------------------------------
+AttackPriorityInfo::~AttackPriorityInfo()
+{
+	if (m_priorityMap) delete m_priorityMap;
+	m_priorityMap = NULL;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** set a priority for a thing template. */
+//-------------------------------------------------------------------------------------------------
+void AttackPriorityInfo::setPriority(const ThingTemplate *tThing, Int priority)
+{
+	if (tThing==NULL) return;
+	if (m_priorityMap==NULL) {
+		m_priorityMap = NEW AttackPriorityMap;	// STL type, so impractical to use memorypool
+	}
+	tThing = (const ThingTemplate *)tThing->getFinalOverride();
+	Int &thePriority = (*m_priorityMap)[tThing];
+	thePriority = priority;
+}
+
+/** set a priority for a thing template. */
+//-------------------------------------------------------------------------------------------------
+Int AttackPriorityInfo::getPriority(const ThingTemplate *tThing) const
+{
+	Int priority = m_defaultPriority;
+	if (tThing==NULL) return priority;
+	tThing = (const ThingTemplate *)tThing->getFinalOverride();
+	if (m_priorityMap && !m_priorityMap->empty()) {
+		AttackPriorityMap::const_iterator it = m_priorityMap->find(tThing);
+		if (it != m_priorityMap->end()) 
+		{
+			priority = (*it).second;
+		}
+	}
+	return priority;
+}
+
+//-------------------------------------------------------------------------------------------------
+Int AttackPriorityInfo::getHighestPriority(void) const
+{
+	Int highest = m_defaultPriority;
+	if (m_priorityMap)
+	{
+		for (AttackPriorityMap::const_iterator it = m_priorityMap->begin(); it != m_priorityMap->end(); ++it)
+		{
+			if ((*it).second > highest)
+				highest = (*it).second;
+		}
+	}
+	return highest;
+}
+
+#ifdef _DEBUG
+/** Dump the info. */
+//-------------------------------------------------------------------------------------------------
+void AttackPriorityInfo::dumpPriorityInfo(void)
+{
+#ifdef DEBUG_LOGGING
+	DEBUG_LOG(("Attack priority '%s', default %d\n", m_name.str(), m_defaultPriority));
+	if (m_priorityMap==NULL) return;
+	for (AttackPriorityMap::const_iterator it = m_priorityMap->begin(); it != m_priorityMap->end(); ++it) 
+    {
+		const ThingTemplate *tThing = (*it).first;
+		Int priority = (*it).second;
+		DEBUG_LOG(("  Thing '%s' priority %d\n",tThing->getName().str(), priority));
+	}
+#endif
+}
+#endif
+
+// ------------------------------------------------------------------------------------------------
+/** Reset to default state */
+// ------------------------------------------------------------------------------------------------
+void AttackPriorityInfo::reset( void )
+{
+
+	// clear name just to be clean
+	m_name.clear();
+
+	// go back to default priority
+	m_defaultPriority = ATTACK_PRIORITY_DEFAULT;
+
+	// delete the priority map if present
+	if( m_priorityMap )
+	{
+
+		delete m_priorityMap;
+		m_priorityMap = NULL;
+
+	}  // end if
+
+}  // end reset
+
+// ------------------------------------------------------------------------------------------------
+/** CRC */
+// ------------------------------------------------------------------------------------------------
+void AttackPriorityInfo::crc( Xfer *xfer )
+{
+
+}  // end crc
+
+// ------------------------------------------------------------------------------------------------
+/** Xfer method
+	* Version Info:
+	* 1: Initial version */
+// ------------------------------------------------------------------------------------------------
+void AttackPriorityInfo::xfer( Xfer *xfer )
+{
+
+	// version
+	XferVersion currentVersion = 1;
+	XferVersion version = currentVersion;
+	xfer->xferVersion( &version, currentVersion );
+
+	// name
+	xfer->xferAsciiString( &m_name );
+
+	xfer->xferInt( &m_defaultPriority );
+
+	//
+	// priority map count, note there is question to the following code that is
+	// commented out in that we're not sure it returns the correct number of elements
+	// in the map.  To be safe, we're getting the count by manually counting the
+	// elements ourselves as we iterate through them
+	//
+	// Please KEEP the below code here for reference
+	// UnsignedShort priorityMapCount = m_priorityMap ? m_priorityMap->size() : 0;
+	//
+	UnsignedShort priorityMapCount = 0;
+	if( m_priorityMap )
+	{
+		AttackPriorityMap::const_iterator it;
+		
+		for( it = m_priorityMap->begin(); it != m_priorityMap->end(); ++it )
+			++priorityMapCount;
+	
+	}  // end if
+	xfer->xferUnsignedShort( &priorityMapCount );
+
+	// priority map
+	AsciiString thingTemplateName;
+	const ThingTemplate *thingTemplate;
+	Int priority;
+	if( xfer->getXferMode() == XFER_SAVE )
+	{
+
+		if( m_priorityMap )
+		{
+
+			//
+			// 2026-12-02: in the order of the names.  The map is ordered by the templates' addresses,
+			// which one run of the game need not lay out as another does; the save of a match and of its
+			// replay would differ for no difference in the game.
+			//
+			AttackPriorityMap::const_iterator it;
+			std::vector< std::pair< std::string, Int > > inNameOrder;
+			for( it = m_priorityMap->begin(); it != m_priorityMap->end(); ++it )
+			{
+				thingTemplate = (*it).first;
+				inNameOrder.push_back( std::make_pair( std::string( thingTemplate->getName().str() ), (*it).second ) );
+			}
+			std::sort( inNameOrder.begin(), inNameOrder.end() );
+
+			// iterate all the entries
+			UnsignedShort count = 0;
+			for( size_t i = 0; i < inNameOrder.size(); ++i )
+			{
+
+				// keep a count for sanity
+				++count;
+
+				// write thing template name
+				thingTemplateName = inNameOrder[ i ].first.c_str();
+				DEBUG_ASSERTCRASH( thingTemplateName.isEmpty() == FALSE, 
+													 ("AttackPriorityInfo::xfer - Writing an empty thing template name\n") );
+				xfer->xferAsciiString( &thingTemplateName );
+
+				// write priority
+				priority = inNameOrder[ i ].second;
+				xfer->xferInt( &priority );
+
+			}  // end for i
+
+			// sanity
+			DEBUG_ASSERTCRASH( count == priorityMapCount, 
+												("AttackPriorityInfo::xfer - Mismatch in priority map size.  Size() method returned '%d' but actual iteration count was '%d'\n",
+												 priorityMapCount, count) );
+
+		}  // end if
+
+	}  // end if, save
+	else
+	{
+
+		// read all entries
+		for( UnsignedShort i = 0; i < priorityMapCount; ++i )
+		{
+
+			// read thing template name, and get template
+			xfer->xferAsciiString( &thingTemplateName );
+			thingTemplate = TheThingFactory->findTemplate( thingTemplateName );
+			if( thingTemplate == NULL )
+			{
+
+				DEBUG_CRASH(( "AttackPriorityInfo::xfer - Unable to find thing template '%s'\n",
+											thingTemplateName.str() ));
+				throw SC_INVALID_DATA;
+
+			}  // end if
+
+			// read priority
+			xfer->xferInt( &priority );
+
+			// set priority (this will allocate the map on the first call as well)
+			setPriority( thingTemplate, priority );
+
+		}  // end for
+
+	}  // end else, load
+
+}  // end xfer
+
+// ------------------------------------------------------------------------------------------------
+/** Load post process */
+// ------------------------------------------------------------------------------------------------
+void AttackPriorityInfo::loadPostProcess( void )
+{
+
+}  // end loadPostProcess
+
+// ScriptEngine class
+static const FieldParse TheTemplateFieldParseTable[] = 
+{																	 
+	{ "InternalName",	INI::parseAsciiString,NULL,		offsetof( Template, m_internalName ) },
+	{ "UIName",				INI::parseAsciiString,NULL,		offsetof( Template, m_uiName ) },
+	{ "UIName2",			INI::parseAsciiString,NULL,		offsetof( Template, m_uiName2 ) },
+	{ "HelpText",			INI::parseAsciiString,NULL,		offsetof( Template, m_helpText ) },
+	{ NULL,						NULL,									NULL, 0 }  // keep this last
+};
+
+//-------------------------------------------------------------------------------------------------
+/** Parse script action entry.  The InternalName has to match the action's internal name, and then it
+overrides the ui name and help text.  If no entry is present in the ini file, the default code 
+initialized value in ScriptEngine::init() is used. jba*/
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::parseScriptAction( INI* ini )
+{
+	// parse the ini weapon definition
+	ActionTemplate scriptTemplate;
+	ini->initFromINI( &scriptTemplate, TheTemplateFieldParseTable );
+	if (TheScriptEngine) {
+		TheScriptEngine->addActionTemplateInfo(&scriptTemplate);
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Update the info from a script action's .ini entry.  The InternalName has to match the action's 
+internal name, and then it
+overrides the ui name and help text.  If no entry is present in the ini file, the default code 
+initialized value in ScriptEngine::init() is used. jba*/
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::addActionTemplateInfo( Template *actionTemplate)
+{
+	Int i;
+	for (i=0; i<ScriptAction::NUM_ITEMS; i++) {
+		if (m_actionTemplates[i].m_internalName == actionTemplate->m_internalName) {
+			m_actionTemplates[i].m_uiName = actionTemplate->m_uiName;
+			m_actionTemplates[i].m_uiName2 = actionTemplate->m_uiName2;
+			m_actionTemplates[i].m_helpText = actionTemplate->m_helpText;
+			return;
+		}
+	}
+	DEBUG_LOG(("Couldn't find script action named %s\n", actionTemplate->m_internalName.str()));
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Parse script condition entry.  The InternalName has to match the condition's internal name, and then it
+overrides the ui name and help text.  If no entry is present in the ini file, the default code 
+initialized value in ScriptEngine::init() is used. jba*/
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::parseScriptCondition( INI* ini )
+{
+	// parse the ini weapon definition			 
+	ActionTemplate scriptTemplate;
+	ini->initFromINI( &scriptTemplate, TheTemplateFieldParseTable );
+	if (TheScriptEngine) {
+		TheScriptEngine->addConditionTemplateInfo(&scriptTemplate);
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Update the info from a script action's .ini entry.  The InternalName has to match the action's 
+internal name, and then it
+overrides the ui name and help text.  If no entry is present in the ini file, the default code 
+initialized value in ScriptEngine::init() is used. jba*/
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::addConditionTemplateInfo( Template *actionTemplate)
+{
+	Int i;
+	for (i=0; i<Condition::NUM_ITEMS; i++) {
+		if (m_conditionTemplates[i].m_internalName == actionTemplate->m_internalName) {
+			m_conditionTemplates[i].m_uiName = actionTemplate->m_uiName;
+			m_conditionTemplates[i].m_uiName2 = actionTemplate->m_uiName2;
+			m_conditionTemplates[i].m_helpText = actionTemplate->m_helpText;
+			return;
+		}
+	}
+	DEBUG_LOG(("Couldn't find script condition named %s", actionTemplate->m_internalName.str()));
+}
+
+
+
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+ScriptEngine::ScriptEngine():
+m_scriptNameCacheValid(FALSE),
+m_numCounters(0),
+m_numFlags(0),
+m_flagsByNameValid(FALSE),
+m_teamFlagIndicesValid(FALSE),
+m_teamFlagIndicesNumFlags(0),
+m_teamFlagIndicesSlots(0),
+m_countersByNameValid(FALSE),
+m_callingTeam(NULL),
+m_callingObject(NULL),
+m_conditionTeam(NULL),
+m_conditionObject(NULL),
+m_currentPlayer(NULL),
+m_skirmishHumanPlayer(NULL),
+m_fade(FADE_NONE),
+m_freezeByScript(FALSE),
+m_inputHeldByScript(FALSE),
+m_inputHoldKnown(TRUE),
+m_inputHeldSinceFrame(0),
+m_runWinFrame(0),
+m_frameObjectCountChanged(0),
+m_loadedFrameObjectCountChanged(0),
+m_hasLoadedFrameObjectCountChanged(FALSE),
+//Added By Sadullah Nader
+//Initializations inserted
+m_closeWindowTimer(0),
+m_curFadeFrame(0),
+m_curFadeValue(0.0f),
+m_endGameTimer(0),
+m_fadeFramesDecrease(0),
+m_fadeFramesHold(0),
+m_fadeFramesIncrease(0),
+m_firstUpdate(TRUE),
+m_askedAheadFor(0xffffffff),		// (G164)
+m_askedAheadCount(0),
+m_actionsRun(0),
+m_maxFade(0.0f),
+m_minFade(0.0f),
+m_numAttackInfo(0),
+m_shownMPLocalDefeatWindow(FALSE),
+m_objectsShouldReceiveDifficultyBonus(TRUE),
+m_ChooseVictimAlwaysUsesNormal(false)
+//
+{
+	st_CanAppCont = true;
+	st_LastCurrentFrame = st_CurrentFrame = 0;
+	// By default, difficulty should be normal.
+	setGlobalDifficulty(DIFFICULTY_NORMAL);
+
+}  // end ScriptEngine
+
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+ScriptEngine::~ScriptEngine()
+{
+	if (st_DebugDLL) {
+		ToolProc proc = findToolProc(st_DebugDLL, "DestroyDebugDialog");
+		if (proc) {
+			proc();
+		}
+
+		freeToolDLL(st_DebugDLL);
+		st_DebugDLL = NULL;
+	}
+
+	if (st_ParticleDLL) {
+		ToolProc proc = findToolProc(st_ParticleDLL, "DestroyParticleSystemDialog");
+		if (proc) {
+			proc();
+		}
+
+		freeToolDLL(st_ParticleDLL);
+		st_ParticleDLL = NULL;
+	}
+
+#ifdef DO_VTUNE_STUFF
+	_cleanUpVTune();
+#endif
+
+	reset(); // just in case.
+#ifdef COUNT_SCRIPT_USAGE
+	Int i;
+	for (i=0; i<ScriptAction::NUM_ITEMS; i++) {
+		DEBUG_LOG(("ScriptAction%d, %4d, %s, %s, %s\n", i, m_actionTemplates[i].m_numTimesUsed, 
+			m_actionTemplates[i].m_internalName.str(), m_actionTemplates[i].m_firstMapUsed.str(),
+			m_actionTemplates[i].m_uiName.str()));
+	}
+	for (i=0; i<Condition::NUM_ITEMS; i++) {
+		DEBUG_LOG(("ScriptCondition%d, %4d, %s, %s, %s\n", i, m_conditionTemplates[i].m_numTimesUsed, 
+			m_conditionTemplates[i].m_internalName.str(), m_conditionTemplates[i].m_firstMapUsed.str(),
+			m_conditionTemplates[i].m_uiName.str()));
+	}
+#endif
+
+}  // end ~ScriptEngine
+
+//-------------------------------------------------------------------------------------------------
+/** Init */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::init( void )
+{
+	if (TheGlobalData->m_windowed)
+		if (TheGlobalData->m_scriptDebug) {
+			st_DebugDLL = loadToolDLL("DebugWindow.dll");
+		} else {
+			st_DebugDLL = NULL;
+		}
+		
+		if (TheGlobalData->m_particleEdit) {
+			st_ParticleDLL = loadToolDLL("ParticleEditor.dll");
+		} else {
+			st_ParticleDLL = NULL;
+		}
+
+		if (st_DebugDLL) {
+			ToolProc proc = findToolProc(st_DebugDLL, "CreateDebugDialog");
+			if (proc) {
+				proc();
+			}
+		}
+
+	if (st_ParticleDLL) {
+		ToolProc proc = findToolProc(st_ParticleDLL, "CreateParticleSystemDialog");
+		if (proc) {
+			proc();
+		}
+	}
+
+#ifdef DO_VTUNE_STUFF
+	_initVTune();
+#endif
+
+#ifdef SPECIAL_SCRIPT_PROFILING
+#ifdef DEBUG_LOGGING
+	m_numFrames=0;
+	m_totalUpdateTime=0;
+	m_maxUpdateTime=0;
+#endif
+#endif
+	
+	if (TheScriptActions) {
+		TheScriptActions->init();
+	}
+	if (TheScriptConditions) {
+		TheScriptConditions->init();
+	}
+	/* Recipe for adding an action:
+			1. In Scripts.h, add an enum element to enum ScriptActionType just before NUM_ITEMS.
+			2. Go to the end of this section of templates, and create a template.
+			3. Go to ScriptActions.h and add a protected method.
+			4. Go to ScriptActions.cpp, and add your enum to the 
+					switch in ScriptActions::executeAction to call your method in 3 above.
+	*/
+
+	// Set up the script action templates.
+	Template *curTemplate = &m_actionTemplates[ScriptAction::DEBUG_MESSAGE_BOX];
+	curTemplate->m_internalName = "DEBUG_MESSAGE_BOX";
+	curTemplate->m_uiName = "Scripting_/Debug/Display message and pause";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::TEXT_STRING;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Show debug string and pause: ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::DEBUG_STRING];
+	curTemplate->m_internalName = "DEBUG_STRING";
+	curTemplate->m_uiName = "Scripting_/Debug/Display string";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::TEXT_STRING;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Show debug string without pausing: ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::DEBUG_CRASH_BOX];
+	curTemplate->m_internalName = "DEBUG_CRASH_BOX";
+	curTemplate->m_uiName = "{INTERNAL}_/Debug/Display a crash box (debug/internal builds only).";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::TEXT_STRING;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Display a crash box with the text: ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::SET_FLAG];
+	curTemplate->m_internalName = "SET_FLAG";
+	curTemplate->m_uiName = "Scripting_/Flags/Set flag to value";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::FLAG;
+	curTemplate->m_parameters[1] = Parameter::BOOLEAN;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Set ";
+	curTemplate->m_uiStrings[1] = " to ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::SET_COUNTER];
+	curTemplate->m_internalName = "SET_COUNTER";
+	curTemplate->m_uiName = "Scripting_/Counters/Set counter to a value";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::COUNTER;
+	curTemplate->m_parameters[1] = Parameter::INT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Set ";
+	curTemplate->m_uiStrings[1] = " to ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::SET_TREE_SWAY];
+	curTemplate->m_internalName = "SET_TREE_SWAY";
+	curTemplate->m_uiName = "Map_/Environment/Set wind sway amount and direction.";
+	curTemplate->m_numParameters = 5;
+	curTemplate->m_parameters[0] = Parameter::ANGLE;
+	curTemplate->m_parameters[1] = Parameter::ANGLE;
+	curTemplate->m_parameters[2] = Parameter::ANGLE;
+	curTemplate->m_parameters[3] = Parameter::INT;
+	curTemplate->m_parameters[4] = Parameter::REAL;
+	curTemplate->m_numUiStrings = 6;
+	curTemplate->m_uiStrings[0] = "Set wind direction to ";
+	curTemplate->m_uiStrings[1] = ", amount to sway ";
+	curTemplate->m_uiStrings[2] = ", amount to lean with the wind ";
+	curTemplate->m_uiStrings[3] = ", frames to take to sway once ";
+	curTemplate->m_uiStrings[4] = ", randomness ";
+	curTemplate->m_uiStrings[5] = "(0=lock step, 1=large random variation).";
+
+	curTemplate = &m_actionTemplates[ScriptAction::SET_INFANTRY_LIGHTING_OVERRIDE];
+	curTemplate->m_internalName = "SET_INFANTRY_LIGHTING_OVERRIDE";
+	curTemplate->m_uiName = "Map_/Environment/Infantry Lighting - Set.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::REAL;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Set lighting percent on infantry to ";
+	curTemplate->m_uiStrings[1] = " (0.0==min, 1.0==normal day, 2.0==max (which is normal night).)";
+
+	curTemplate = &m_actionTemplates[ScriptAction::RESET_INFANTRY_LIGHTING_OVERRIDE];
+	curTemplate->m_internalName = "RESET_INFANTRY_LIGHTING_OVERRIDE";
+	curTemplate->m_uiName = "Map_/Environment/Infantry Lighting - Reset.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Reset infantry lighting to the normal setting. 1.0 for the two day states, 2.0 for the two night states. (Look in GamesData.ini)";
+
+	curTemplate = &m_actionTemplates[ScriptAction::QUICKVICTORY];
+	curTemplate->m_internalName = "QUICKVICTORY";
+	curTemplate->m_uiName = "User_/ Announce quick win";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "End game in victory immediately.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::VICTORY];
+	curTemplate->m_internalName = "VICTORY";
+	curTemplate->m_uiName = "User_/ Announce win";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Announce win.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::DEFEAT];
+	curTemplate->m_internalName = "DEFEAT";
+	curTemplate->m_uiName = "User_/ Announce lose";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Announce lose.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::NO_OP];
+	curTemplate->m_internalName = "NO_OP";
+	curTemplate->m_uiName = "Scripting_/Debug/Null operation.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Null operation. (Does nothing.)";
+
+	curTemplate = &m_actionTemplates[ScriptAction::SET_TIMER];
+	curTemplate->m_internalName = "SET_TIMER";
+	curTemplate->m_uiName = "Scripting_/Timer/Frame countdown timer -- set.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::COUNTER;
+	curTemplate->m_parameters[1] = Parameter::INT;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Set timer ";
+	curTemplate->m_uiStrings[1] = " to expire in ";
+	curTemplate->m_uiStrings[2] = " frames.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::SET_RANDOM_TIMER];
+	curTemplate->m_internalName = "SET_RANDOM_TIMER";
+	curTemplate->m_uiName = "Scripting_/Timer/Frame countdown timer -- set random.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::COUNTER;
+	curTemplate->m_parameters[1] = Parameter::INT;
+	curTemplate->m_parameters[2] = Parameter::INT;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = "Set timer ";
+	curTemplate->m_uiStrings[1] = " to expire between ";
+	curTemplate->m_uiStrings[2] = " and ";
+	curTemplate->m_uiStrings[3] = " frames.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::STOP_TIMER];
+	curTemplate->m_internalName = "STOP_TIMER";
+	curTemplate->m_uiName = "Scripting_/Timer/Timer -- stop.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::COUNTER;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Stop timer ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::RESTART_TIMER];
+	curTemplate->m_internalName = "RESTART_TIMER";
+	curTemplate->m_uiName = "Scripting_/Timer/Timer -- restart stopped.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::COUNTER;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Restart timer ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::PLAY_SOUND_EFFECT];
+	curTemplate->m_internalName = "PLAY_SOUND_EFFECT";
+	curTemplate->m_uiName = "Multimedia_/Sound Effect/Play sound effect.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::SOUND;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Play ";
+	curTemplate->m_uiStrings[1] = ".";
+
+	curTemplate = &m_actionTemplates[ScriptAction::ENABLE_SCRIPT];
+	curTemplate->m_internalName = "ENABLE_SCRIPT";
+	curTemplate->m_uiName = "Scripting_/Script/Enable Script.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::SCRIPT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Enable ";
+	curTemplate->m_uiStrings[1] = ".";
+
+	curTemplate = &m_actionTemplates[ScriptAction::DISABLE_SCRIPT];
+	curTemplate->m_internalName = "DISABLE_SCRIPT";
+	curTemplate->m_uiName = "Scripting_/Script/Disable script.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::SCRIPT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Disable ";
+	curTemplate->m_uiStrings[1] = ".";
+
+	curTemplate = &m_actionTemplates[ScriptAction::CALL_SUBROUTINE];
+	curTemplate->m_internalName = "CALL_SUBROUTINE";
+	curTemplate->m_uiName = "Scripting_/Script/Run subroutine script.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::SCRIPT_SUBROUTINE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Run ";
+	curTemplate->m_uiStrings[1] = ".";
+
+	curTemplate = &m_actionTemplates[ScriptAction::PLAY_SOUND_EFFECT_AT];
+	curTemplate->m_internalName = "PLAY_SOUND_EFFECT_AT";
+	curTemplate->m_uiName = "Multimedia_/Sound Effect/Play sound effect at waypoint.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::SOUND;
+	curTemplate->m_parameters[1] = Parameter::WAYPOINT;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Play ";
+	curTemplate->m_uiStrings[1] = " at ";
+	curTemplate->m_uiStrings[2] = ".";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::DAMAGE_MEMBERS_OF_TEAM];
+	curTemplate->m_internalName = "DAMAGE_MEMBERS_OF_TEAM";
+	curTemplate->m_uiName = "Team_/Damage/Damage the members of a team.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::REAL;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Damage ";
+	curTemplate->m_uiStrings[1] = ", amount=";
+	curTemplate->m_uiStrings[2] = " (-1==kill).";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::MOVE_TEAM_TO];
+	curTemplate->m_internalName = "MOVE_TEAM_TO";
+	curTemplate->m_uiName = "Team_/Move/Set to move to a location.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::WAYPOINT;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Move ";
+	curTemplate->m_uiStrings[1] = " to ";
+	curTemplate->m_uiStrings[2] = ".";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::TEAM_FOLLOW_WAYPOINTS];
+	curTemplate->m_internalName = "TEAM_FOLLOW_WAYPOINTS";
+	curTemplate->m_uiName = "Team_/Move/Set to follow a waypoint path.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::WAYPOINT_PATH;
+	curTemplate->m_parameters[2] = Parameter::BOOLEAN;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Have ";
+	curTemplate->m_uiStrings[1] = " follow ";
+	curTemplate->m_uiStrings[2] = " , as a team is ";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::TEAM_FOLLOW_WAYPOINTS_EXACT];
+	curTemplate->m_internalName = "TEAM_FOLLOW_WAYPOINTS_EXACT";
+	curTemplate->m_uiName = "Team_/Move/Set to EXACTLY follow a waypoint path.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::WAYPOINT_PATH;
+	curTemplate->m_parameters[2] = Parameter::BOOLEAN;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Have ";
+	curTemplate->m_uiStrings[1] = " EXACTLY follow ";
+	curTemplate->m_uiStrings[2] = " , as a team is ";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::TEAM_WANDER_IN_PLACE];
+	curTemplate->m_internalName = "TEAM_WANDER_IN_PLACE";
+	curTemplate->m_uiName = "Team_/Move/Set to wander around current location.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Have ";
+	curTemplate->m_uiStrings[1] = " wander around it's current location.";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::TEAM_INCREASE_PRIORITY];
+	curTemplate->m_internalName = "TEAM_INCREASE_PRIORITY";
+	curTemplate->m_uiName = "Team_/AI/Increase priority by Success Priority Increase amount.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Increase the AI priority for";
+	curTemplate->m_uiStrings[1] = "  by its Success Priority Increase amount.";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::TEAM_DECREASE_PRIORITY];
+	curTemplate->m_internalName = "TEAM_DECREASE_PRIORITY";
+	curTemplate->m_uiName = "Team_/AI/Reduce priority by Failure Priority Decrease amount.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Reduce the AI priority for";
+	curTemplate->m_uiStrings[1] = "  by its Failure Priority Decrease amount.";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::TEAM_WANDER];
+	curTemplate->m_internalName = "TEAM_WANDER";
+	curTemplate->m_uiName = "Team_/Move/Set to follow a waypoint path -- wander.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::WAYPOINT_PATH;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Have ";
+	curTemplate->m_uiStrings[1] = " wander along ";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::TEAM_PANIC];
+	curTemplate->m_internalName = "TEAM_PANIC";
+	curTemplate->m_uiName = "Team_/Move/Set to follow a waypoint path -- panic.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::WAYPOINT_PATH;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Have ";
+	curTemplate->m_uiStrings[1] = " move in panic along ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::MOVE_NAMED_UNIT_TO];
+	curTemplate->m_internalName = "MOVE_NAMED_UNIT_TO";
+	curTemplate->m_uiName = "Unit_/Move/Move a specific unit to a location.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::WAYPOINT;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Move ";
+	curTemplate->m_uiStrings[1] = " to ";
+	curTemplate->m_uiStrings[2] = ".";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::TEAM_SET_STATE];
+	curTemplate->m_internalName = "TEAM_SET_STATE";
+	curTemplate->m_uiName = "Team_/Misc/Team custom state - set state.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::TEAM_STATE;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Set ";
+	curTemplate->m_uiStrings[1] = " to ";
+	curTemplate->m_uiStrings[2] = ".";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::CREATE_REINFORCEMENT_TEAM];
+	curTemplate->m_internalName = "CREATE_REINFORCEMENT_TEAM";
+	curTemplate->m_uiName = "Team_/ Spawn a reinforcement team.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::WAYPOINT;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Spawn an instance of ";
+	curTemplate->m_uiStrings[1] = " at ";
+	curTemplate->m_uiStrings[2] = ".";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::SKIRMISH_BUILD_BUILDING];
+	curTemplate->m_internalName = "SKIRMISH_BUILD_BUILDING";
+	curTemplate->m_uiName = "Skirmish Only_/ Build a building.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::OBJECT_TYPE;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Build a building of type ";
+	curTemplate->m_uiStrings[1] = ".";
+
+  curTemplate = &m_actionTemplates[ScriptAction::AI_PLAYER_BUILD_SUPPLY_CENTER];
+	curTemplate->m_internalName = "AI_PLAYER_BUILD_SUPPLY_CENTER";
+	curTemplate->m_uiName = "Player_/AI/AI player build near a supply source.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::OBJECT_TYPE;
+	curTemplate->m_parameters[2] = Parameter::INT;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = "Have AI ";
+	curTemplate->m_uiStrings[1] = " build a ";
+	curTemplate->m_uiStrings[2] = " near a supply src with at least ";
+	curTemplate->m_uiStrings[3] = " available resources.";
+
+  curTemplate = &m_actionTemplates[ScriptAction::AI_PLAYER_BUILD_TYPE_NEAREST_TEAM];
+	curTemplate->m_internalName = "AI_PLAYER_BUILD_TYPE_NEAREST_TEAM";
+	curTemplate->m_uiName = "Player_/AI/AI player build nearest specified team.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::OBJECT_TYPE;
+	curTemplate->m_parameters[2] = Parameter::TEAM;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = "Have AI ";
+	curTemplate->m_uiStrings[1] = " build a ";
+	curTemplate->m_uiStrings[2] = " nearest team ";
+	curTemplate->m_uiStrings[3] = ".";
+
+  curTemplate = &m_actionTemplates[ScriptAction::TEAM_GUARD_SUPPLY_CENTER];
+	curTemplate->m_internalName = "TEAM_GUARD_SUPPLY_CENTER";
+	curTemplate->m_uiName = "Team_/Guard/Set to guard a supply source.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::INT;
+	curTemplate->m_numUiStrings = 3;									  
+	curTemplate->m_uiStrings[0] = "Have Team ";
+	curTemplate->m_uiStrings[1] = " guard attacked or closest supply src with at least ";
+	curTemplate->m_uiStrings[2] = " available resources";
+
+  curTemplate = &m_actionTemplates[ScriptAction::AI_PLAYER_BUILD_UPGRADE];
+	curTemplate->m_internalName = "AI_PLAYER_BUILD_UPGRADE";
+	curTemplate->m_uiName = "Player_/AI/AI player build an upgrade.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::UPGRADE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Have AI ";
+	curTemplate->m_uiStrings[1] = " build this upgrade: ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::SKIRMISH_FOLLOW_APPROACH_PATH	];
+	curTemplate->m_internalName = "SKIRMISH_FOLLOW_APPROACH_PATH";
+	curTemplate->m_uiName = "Skirmish Only_/Move/Team follow approach path.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::SKIRMISH_WAYPOINT_PATH;
+	curTemplate->m_parameters[2] = Parameter::BOOLEAN;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Have ";
+	curTemplate->m_uiStrings[1] = " approach the enemy using path ";
+	curTemplate->m_uiStrings[2] = ", as a team is ";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::SKIRMISH_MOVE_TO_APPROACH_PATH	];
+	curTemplate->m_internalName = "SKIRMISH_MOVE_TO_APPROACH_PATH";
+	curTemplate->m_uiName = "Skirmish Only_/Move/Team move to approach path.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::SKIRMISH_WAYPOINT_PATH;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Have ";
+	curTemplate->m_uiStrings[1] = " move to the start of enemy path ";
+	curTemplate->m_uiStrings[2] = ".";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::SKIRMISH_BUILD_BASE_DEFENSE_FRONT];
+	curTemplate->m_internalName = "SKIRMISH_BUILD_BASE_DEFENSE_FRONT";
+	curTemplate->m_uiName = "Skirmish Only_/Build/Build base defense on front perimeter.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Build one additional perimeter base defenses, on the front.";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::SKIRMISH_BUILD_BASE_DEFENSE_FLANK];
+	curTemplate->m_internalName = "SKIRMISH_BUILD_BASE_DEFENSE_FLANK";
+	curTemplate->m_uiName = "Skirmish Only_/Build/Build base defense on flank perimeter.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Build one additional perimeter base defenses, on the flank.";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::SKIRMISH_BUILD_STRUCTURE_FRONT];
+	curTemplate->m_internalName = "SKIRMISH_BUILD_STRUCTURE_FRONT";
+	curTemplate->m_uiName = "Skirmish Only_/Build/Build structure on front perimeter.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::OBJECT_TYPE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Build one additional ";
+	curTemplate->m_uiStrings[1] = ", on the front.";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::SKIRMISH_BUILD_STRUCTURE_FLANK];
+	curTemplate->m_internalName = "SKIRMISH_BUILD_STRUCTURE_FLANK";
+	curTemplate->m_uiName = "Skirmish Only_/Build/Build structure on flank perimeter.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::OBJECT_TYPE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Build one additional ";
+	curTemplate->m_uiStrings[1] = ", on the flank.";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::RECRUIT_TEAM];
+	curTemplate->m_internalName = "RECRUIT_TEAM";
+	curTemplate->m_uiName = "Team_/Create/Recruit a team.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::REAL;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Recruit an instance of ";
+	curTemplate->m_uiStrings[1] = ", maximum recruiting distance (feet):";
+	curTemplate->m_uiStrings[2] = ".";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::MOVE_CAMERA_TO];
+	curTemplate->m_internalName = "MOVE_CAMERA_TO";
+	curTemplate->m_uiName = "Camera_/Move/Move the camera to a location.";
+	curTemplate->m_numParameters = 5;
+	curTemplate->m_parameters[0] = Parameter::WAYPOINT;
+	curTemplate->m_parameters[1] = Parameter::REAL;
+	curTemplate->m_parameters[2] = Parameter::REAL;
+	curTemplate->m_parameters[3] = Parameter::REAL;
+	curTemplate->m_parameters[4] = Parameter::REAL;
+	curTemplate->m_numUiStrings = 6;
+	curTemplate->m_uiStrings[0] = "Move camera to ";
+	curTemplate->m_uiStrings[1] = " in ";
+	curTemplate->m_uiStrings[2] = " seconds, camera shutter ";
+	curTemplate->m_uiStrings[3] = " seconds, ease-in ";
+	curTemplate->m_uiStrings[4] = " seconds, ease-out ";
+	curTemplate->m_uiStrings[5] = " seconds.";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::ZOOM_CAMERA];
+	curTemplate->m_internalName = "ZOOM_CAMERA";
+	curTemplate->m_uiName = "Camera_/Adjust/Change the camera zoom.";
+	curTemplate->m_numParameters = 4;
+	curTemplate->m_parameters[0] = Parameter::REAL;
+	curTemplate->m_parameters[1] = Parameter::REAL;
+	curTemplate->m_parameters[2] = Parameter::REAL;
+	curTemplate->m_parameters[3] = Parameter::REAL;
+	curTemplate->m_numUiStrings = 5;
+	curTemplate->m_uiStrings[0] = "Change camera zoom to ";
+	curTemplate->m_uiStrings[1] = " in ";
+	curTemplate->m_uiStrings[2] = " seconds, ease-in ";
+	curTemplate->m_uiStrings[3] = " seconds, ease-out ";
+	curTemplate->m_uiStrings[4] = " seconds.";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::CAMERA_FADE_ADD];
+	curTemplate->m_internalName = "CAMERA_FADE_ADD";
+	curTemplate->m_uiName = "Camera_/Fade Effects/Fade using an add blend to white.";
+	curTemplate->m_numParameters = 5;
+	curTemplate->m_parameters[0] = Parameter::REAL;
+	curTemplate->m_parameters[1] = Parameter::REAL;
+	curTemplate->m_parameters[2] = Parameter::INT;
+	curTemplate->m_parameters[3] = Parameter::INT;
+	curTemplate->m_parameters[4] = Parameter::INT;
+	curTemplate->m_numUiStrings = 6;
+	curTemplate->m_uiStrings[0] = "Fade (0-1) from ";
+	curTemplate->m_uiStrings[1] = " to ";
+	curTemplate->m_uiStrings[2] = " adding toward white. Take ";
+	curTemplate->m_uiStrings[3] = " frames to increase, hold for ";
+	curTemplate->m_uiStrings[4] = " fames, and decrease ";
+	curTemplate->m_uiStrings[5] = " frames.";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::CAMERA_FADE_SUBTRACT];
+	curTemplate->m_internalName = "CAMERA_FADE_SUBTRACT";
+	curTemplate->m_uiName = "Camera_/Fade Effects/Fade using a subtractive blend to black.";
+	curTemplate->m_numParameters = 5;
+	curTemplate->m_parameters[0] = Parameter::REAL;
+	curTemplate->m_parameters[1] = Parameter::REAL;
+	curTemplate->m_parameters[2] = Parameter::INT;
+	curTemplate->m_parameters[3] = Parameter::INT;
+	curTemplate->m_parameters[4] = Parameter::INT;
+	curTemplate->m_numUiStrings = 6;
+	curTemplate->m_uiStrings[0] = "Fade (0-1) from ";
+	curTemplate->m_uiStrings[1] = " to ";
+	curTemplate->m_uiStrings[2] = " subtracting toward black. Take ";
+	curTemplate->m_uiStrings[3] = " frames to increase, hold for ";
+	curTemplate->m_uiStrings[4] = " fames, and decrease ";
+	curTemplate->m_uiStrings[5] = " frames.";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::CAMERA_FADE_MULTIPLY];
+	curTemplate->m_internalName = "CAMERA_FADE_MULTIPLY";
+	curTemplate->m_uiName = "Camera_/Fade Effects/Fade using a multiply blend to black.";
+	curTemplate->m_numParameters = 5;
+	curTemplate->m_parameters[0] = Parameter::REAL;
+	curTemplate->m_parameters[1] = Parameter::REAL;
+	curTemplate->m_parameters[2] = Parameter::INT;
+	curTemplate->m_parameters[3] = Parameter::INT;
+	curTemplate->m_parameters[4] = Parameter::INT;
+	curTemplate->m_numUiStrings = 6;
+	curTemplate->m_uiStrings[0] = "Fade (1-0) from ";
+	curTemplate->m_uiStrings[1] = " to ";
+	curTemplate->m_uiStrings[2] = " multiplying toward black. Take ";
+	curTemplate->m_uiStrings[3] = " frames to increase, hold for ";
+	curTemplate->m_uiStrings[4] = " fames, and decrease ";
+	curTemplate->m_uiStrings[5] = " frames.";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::CAMERA_FADE_SATURATE];
+	curTemplate->m_internalName = "CAMERA_FADE_SATURATE";
+	curTemplate->m_uiName = "Camera_/Fade Effects/Fade using a saturate blend.";
+	curTemplate->m_numParameters = 5;
+	curTemplate->m_parameters[0] = Parameter::REAL;
+	curTemplate->m_parameters[1] = Parameter::REAL;
+	curTemplate->m_parameters[2] = Parameter::INT;
+	curTemplate->m_parameters[3] = Parameter::INT;
+	curTemplate->m_parameters[4] = Parameter::INT;
+	curTemplate->m_numUiStrings = 6;
+	curTemplate->m_uiStrings[0] = "Fade (0.5-1) from ";
+	curTemplate->m_uiStrings[1] = " to ";
+	curTemplate->m_uiStrings[2] = " increasing saturation. Take ";
+	curTemplate->m_uiStrings[3] = " frames to increase, hold for ";
+	curTemplate->m_uiStrings[4] = " fames, and decrease ";
+	curTemplate->m_uiStrings[5] = " frames.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::PITCH_CAMERA];
+	curTemplate->m_internalName = "PITCH_CAMERA";
+	curTemplate->m_uiName = "Camera_/Adjust/Change the camera pitch.";
+	curTemplate->m_numParameters = 4;
+	curTemplate->m_parameters[0] = Parameter::REAL;
+	curTemplate->m_parameters[1] = Parameter::REAL;
+	curTemplate->m_parameters[2] = Parameter::REAL;
+	curTemplate->m_parameters[3] = Parameter::REAL;
+	curTemplate->m_numUiStrings = 5;
+	curTemplate->m_uiStrings[0] = "Change camera pitch to ";
+	curTemplate->m_uiStrings[1] = " in ";
+	curTemplate->m_uiStrings[2] = " seconds, ease-in ";
+	curTemplate->m_uiStrings[3] = " seconds, ease-out ";
+	curTemplate->m_uiStrings[4] = " seconds.";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::CAMERA_FOLLOW_NAMED];
+	curTemplate->m_internalName = "CAMERA_FOLLOW_NAMED";
+	curTemplate->m_uiName = "Camera_/Move/Follow a specific unit.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::BOOLEAN;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Have the camera follow ";
+	curTemplate->m_uiStrings[1] = ".  Snap camera to object is ";
+	curTemplate->m_uiStrings[2] = ".";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::CAMERA_STOP_FOLLOW];
+	curTemplate->m_internalName = "CAMERA_STOP_FOLLOW";
+	curTemplate->m_uiName = "Camera_/Move/Stop following any units.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Stop following any units.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::SETUP_CAMERA];
+	curTemplate->m_internalName = "SETUP_CAMERA";
+	curTemplate->m_uiName = "Camera_/Adjust/Set up the camera.";
+	curTemplate->m_numParameters = 4;
+	curTemplate->m_parameters[0] = Parameter::WAYPOINT;
+	curTemplate->m_parameters[1] = Parameter::REAL;
+	curTemplate->m_parameters[2] = Parameter::REAL;
+	curTemplate->m_parameters[3] = Parameter::WAYPOINT;
+	curTemplate->m_numUiStrings = 5;
+	curTemplate->m_uiStrings[0] = "Position camera at ";
+	curTemplate->m_uiStrings[1] = ", zoom = ";
+	curTemplate->m_uiStrings[2] = "(0.0 to 1.0), pitch = ";
+	curTemplate->m_uiStrings[3] = "(1.0==default), looking towards ";
+	curTemplate->m_uiStrings[4] = ".";
+
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::INCREMENT_COUNTER];
+	curTemplate->m_internalName = "INCREMENT_COUNTER";
+	curTemplate->m_uiName = "Scripting_/Counters/Increment counter.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::INT;
+	curTemplate->m_parameters[1] = Parameter::COUNTER;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Add ";
+	curTemplate->m_uiStrings[1] = " to counter ";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::DECREMENT_COUNTER];
+	curTemplate->m_internalName = "DECREMENT_COUNTER";
+	curTemplate->m_uiName = "Scripting_/Counters/Decrement counter.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::INT;
+	curTemplate->m_parameters[1] = Parameter::COUNTER;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Subtract ";
+	curTemplate->m_uiStrings[1] = " from counter ";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::MOVE_CAMERA_ALONG_WAYPOINT_PATH];
+	curTemplate->m_internalName = "MOVE_CAMERA_ALONG_WAYPOINT_PATH";
+	curTemplate->m_uiName = "Camera_/Move/Move along a waypoint path.";
+	curTemplate->m_numParameters = 5;
+	curTemplate->m_parameters[0] = Parameter::WAYPOINT;
+	curTemplate->m_parameters[1] = Parameter::REAL;
+	curTemplate->m_parameters[2] = Parameter::REAL;
+	curTemplate->m_parameters[3] = Parameter::REAL;
+	curTemplate->m_parameters[4] = Parameter::REAL;
+	curTemplate->m_numUiStrings = 6;
+	curTemplate->m_uiStrings[0] = "Move along path starting with ";
+	curTemplate->m_uiStrings[1] = " in ";
+	curTemplate->m_uiStrings[2] = " seconds, camera shutter ";
+	curTemplate->m_uiStrings[3] = " seconds, ease-in ";
+	curTemplate->m_uiStrings[4] = " seconds, ease-out ";
+	curTemplate->m_uiStrings[5] = " seconds.";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::ROTATE_CAMERA];
+	curTemplate->m_internalName = "ROTATE_CAMERA";
+	curTemplate->m_uiName = "Camera_/Rotate/ Rotate around the current viewpoint.";
+	curTemplate->m_numParameters = 4;
+	curTemplate->m_parameters[0] = Parameter::REAL;
+	curTemplate->m_parameters[1] = Parameter::REAL;
+	curTemplate->m_parameters[2] = Parameter::REAL;
+	curTemplate->m_parameters[3] = Parameter::REAL;
+	curTemplate->m_numUiStrings = 5;
+	curTemplate->m_uiStrings[0] = "Rotate ";
+	curTemplate->m_uiStrings[1] = " times, taking ";
+	curTemplate->m_uiStrings[2] = " seconds, ease-in ";
+	curTemplate->m_uiStrings[3] = " seconds, ease-out ";
+	curTemplate->m_uiStrings[4] = " seconds.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::RESET_CAMERA];
+	curTemplate->m_internalName = "RESET_CAMERA";
+	curTemplate->m_uiName = "Camera_/Move/ Reset to the default view.";
+	curTemplate->m_numParameters = 4;
+	curTemplate->m_parameters[0] = Parameter::WAYPOINT;
+	curTemplate->m_parameters[1] = Parameter::REAL;
+	curTemplate->m_parameters[2] = Parameter::REAL;
+	curTemplate->m_parameters[3] = Parameter::REAL;
+	curTemplate->m_numUiStrings = 5;
+	curTemplate->m_uiStrings[0] = "Reset to ";
+	curTemplate->m_uiStrings[1] = ", taking ";
+	curTemplate->m_uiStrings[2] = " seconds, ease-in ";
+	curTemplate->m_uiStrings[3] = " seconds, ease-out ";
+	curTemplate->m_uiStrings[4] = " seconds.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::MOVE_CAMERA_TO_SELECTION];
+	curTemplate->m_internalName = "MOVE_CAMERA_TO_SELECTION";
+	curTemplate->m_uiName = "Camera_/Move/Modify/ End movement at selected unit.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "End movement at selected unit.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::SET_MILLISECOND_TIMER];
+	curTemplate->m_internalName = "SET_MILLISECOND_TIMER";
+	curTemplate->m_uiName = "Scripting_/Timer/Seconds countdown timer -- set.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::COUNTER;
+	curTemplate->m_parameters[1] = Parameter::REAL;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Set timer ";
+	curTemplate->m_uiStrings[1] = " to expire in ";
+	curTemplate->m_uiStrings[2] = " seconds.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::SET_RANDOM_MSEC_TIMER];
+	curTemplate->m_internalName = "SET_RANDOM_MSEC_TIMER";
+	curTemplate->m_uiName = "Scripting_/Timer/Seconds countdown timer -- set random.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::COUNTER;
+	curTemplate->m_parameters[1] = Parameter::REAL;
+	curTemplate->m_parameters[2] = Parameter::REAL;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = "Set timer ";
+	curTemplate->m_uiStrings[1] = " to expire between ";
+	curTemplate->m_uiStrings[2] = " and ";
+	curTemplate->m_uiStrings[3] = " seconds.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::ADD_TO_MSEC_TIMER];
+	curTemplate->m_internalName = "ADD_TO_MSEC_TIMER";
+	curTemplate->m_uiName = "Scripting_/Timer/Seconds countdown timer -- add seconds.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::REAL;
+	curTemplate->m_parameters[1] = Parameter::COUNTER;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Add ";
+	curTemplate->m_uiStrings[1] = " seconds to timer ";
+	curTemplate->m_uiStrings[2] = " .";
+
+	curTemplate = &m_actionTemplates[ScriptAction::SUB_FROM_MSEC_TIMER];
+	curTemplate->m_internalName = "SUB_FROM_MSEC_TIMER";
+	curTemplate->m_uiName = "Scripting_/Timer/Seconds countdown timer -- subtract seconds.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::REAL;
+	curTemplate->m_parameters[1] = Parameter::COUNTER;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Subtract ";
+	curTemplate->m_uiStrings[1] = " seconds from timer ";
+	curTemplate->m_uiStrings[2] = " .";
+
+	curTemplate = &m_actionTemplates[ScriptAction::CAMERA_MOD_FREEZE_TIME];
+	curTemplate->m_internalName = "CAMERA_MOD_FREEZE_TIME";
+	curTemplate->m_uiName = "Camera_/Move/Modify/ Freeze time during the camera movement.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Freeze time during the camera movement.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::CAMERA_MOD_FREEZE_ANGLE];
+	curTemplate->m_internalName = "CAMERA_MOD_FREEZE_ANGLE";
+	curTemplate->m_uiName = "Camera_/Move/Modify/ Freeze camera angle during the camera movement.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Freeze camera angle during the camera movement.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::SUSPEND_BACKGROUND_SOUNDS];
+	curTemplate->m_internalName = "SUSPEND_BACKGROUND_SOUNDS";
+	curTemplate->m_uiName = "Multimedia_/All Sounds/Suspend all sounds.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Suspend background sounds.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::RESUME_BACKGROUND_SOUNDS];
+	curTemplate->m_internalName = "RESUME_BACKGROUND_SOUNDS";
+	curTemplate->m_uiName = "Multimedia_/All Sounds/Resume all sounds.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Resume background sounds.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::CAMERA_MOD_SET_FINAL_ZOOM];
+	curTemplate->m_internalName = "CAMERA_MOD_SET_FINAL_ZOOM";
+	curTemplate->m_uiName = "Camera_/Move/Modify/Set Final zoom for camera movement.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::REAL;
+	curTemplate->m_parameters[1] = Parameter::PERCENT;
+	curTemplate->m_parameters[2] = Parameter::PERCENT;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = "Adjust zoom to ";
+	curTemplate->m_uiStrings[1] = " (1.0==max height, 0.0==in the ground) ";
+	curTemplate->m_uiStrings[2] = " ease-in ";
+	curTemplate->m_uiStrings[3] = " ease-out.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::CAMERA_MOD_SET_FINAL_PITCH];
+	curTemplate->m_internalName = "CAMERA_MOD_SET_FINAL_PITCH";
+	curTemplate->m_uiName = "Camera_/Move/Modify/Set Final pitch for camera movement.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::REAL;
+	curTemplate->m_parameters[1] = Parameter::PERCENT;
+	curTemplate->m_parameters[2] = Parameter::PERCENT;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = "Adjust pitch to ";
+	curTemplate->m_uiStrings[1] = " (1.0==default, 0.0==toward horizon, >1 = toward ground) ";
+	curTemplate->m_uiStrings[2] = " ease-in ";
+	curTemplate->m_uiStrings[3] = " ease-out.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::SET_VISUAL_SPEED_MULTIPLIER];
+	curTemplate->m_internalName = "SET_VISUAL_SPEED_MULTIPLIER";
+	curTemplate->m_uiName = "{Compatibility}_/Multimedia/Modify visual game time.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::INT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Make visual time ";
+	curTemplate->m_uiStrings[1] = " time normal (1=normal, 2 = twice as fast, ...).";
+
+	curTemplate = &m_actionTemplates[ScriptAction::CAMERA_MOD_SET_FINAL_SPEED_MULTIPLIER];
+	curTemplate->m_internalName = "CAMERA_MOD_SET_FINAL_SPEED_MULTIPLIER";
+	curTemplate->m_uiName = "{Compatibility}_/Camera/Modify/Final visual game time for camera movement.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::INT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Adjust game time to";
+	curTemplate->m_uiStrings[1] = " times normal (1=normal, 2 = twice as fast, ...).";
+
+	curTemplate = &m_actionTemplates[ScriptAction::CAMERA_MOD_SET_ROLLING_AVERAGE];
+	curTemplate->m_internalName = "CAMERA_MOD_SET_ROLLING_AVERAGE";
+	curTemplate->m_uiName = "Camera_/Move/Modify/ Number of frames to average movements.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::INT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Average position and angle changes over";
+	curTemplate->m_uiStrings[1] = " frames. (1=no smoothing, 5 = very smooth)";
+
+	curTemplate = &m_actionTemplates[ScriptAction::CAMERA_MOD_FINAL_LOOK_TOWARD];
+	curTemplate->m_internalName = "CAMERA_MOD_FINAL_LOOK_TOWARD";
+	curTemplate->m_uiName = "{Compatibility}_/Camera/Modify/Move/ Final camera look toward point.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::WAYPOINT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Look toward";
+	curTemplate->m_uiStrings[1] = " at the end of the camera movement.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::CAMERA_MOD_LOOK_TOWARD];
+	curTemplate->m_internalName = "CAMERA_MOD_LOOK_TOWARD";
+	curTemplate->m_uiName = "Camera_/Modify/Move/Camera look toward point while moving.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::WAYPOINT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Look toward";
+	curTemplate->m_uiStrings[1] = " during the camera movement.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::CREATE_OBJECT];
+	curTemplate->m_internalName = "CREATE_OBJECT";
+	curTemplate->m_uiName = "Unit_/Spawn/Spawn object.";
+	curTemplate->m_numParameters = 4;
+	curTemplate->m_parameters[0] = Parameter::OBJECT_TYPE;
+	curTemplate->m_parameters[1] = Parameter::TEAM;
+	curTemplate->m_parameters[2] = Parameter::COORD3D;
+	curTemplate->m_parameters[3] = Parameter::ANGLE;
+	curTemplate->m_numUiStrings = 5;
+	curTemplate->m_uiStrings[0] = "Spawn object ";
+	curTemplate->m_uiStrings[1] = " in ";
+	curTemplate->m_uiStrings[2] = " at position (";
+	curTemplate->m_uiStrings[3] = "), rotated ";
+	curTemplate->m_uiStrings[4] = " .";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_ATTACK_TEAM];
+	curTemplate->m_internalName = "TEAM_ATTACK_TEAM";
+	curTemplate->m_uiName = "Team_/Attack/Set to attack -- another team.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::TEAM;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " begin attack on ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::NAMED_ATTACK_NAMED];
+	curTemplate->m_internalName = "NAMED_ATTACK_NAMED";
+	curTemplate->m_uiName = "Unit_/Attack/Set unit to attack another unit.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " begin attack on ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::CREATE_NAMED_ON_TEAM_AT_WAYPOINT];
+	curTemplate->m_internalName = "CREATE_NAMED_ON_TEAM_AT_WAYPOINT";
+	curTemplate->m_uiName = "Unit_/Spawn/Spawn -- named unit on a team at a waypoint.";
+	curTemplate->m_numParameters = 4;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::OBJECT_TYPE;
+	curTemplate->m_parameters[2] = Parameter::TEAM;
+	curTemplate->m_parameters[3] = Parameter::WAYPOINT;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = "Spawn ";
+	curTemplate->m_uiStrings[1] = " of type ";
+	curTemplate->m_uiStrings[2] = " on ";
+	curTemplate->m_uiStrings[3] = " at waypoint ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::CREATE_UNNAMED_ON_TEAM_AT_WAYPOINT];
+	curTemplate->m_internalName = "CREATE_UNNAMED_ON_TEAM_AT_WAYPOINT";
+	curTemplate->m_uiName = "Unit_/Spawn/Spawn -- unnamed unit on a team at a waypoint.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::OBJECT_TYPE;
+	curTemplate->m_parameters[1] = Parameter::TEAM;
+	curTemplate->m_parameters[2] = Parameter::WAYPOINT;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Spawn unit of type ";
+	curTemplate->m_uiStrings[1] = " on ";
+	curTemplate->m_uiStrings[2] = " at waypoint ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::NAMED_APPLY_ATTACK_PRIORITY_SET];
+	curTemplate->m_internalName = "NAMED_APPLY_ATTACK_PRIORITY_SET";
+	curTemplate->m_uiName = "AttackPrioritySet_/Apply/Unit/Apply unit's attack priority set.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::ATTACK_PRIORITY_SET;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Have ";
+	curTemplate->m_uiStrings[1] = " use ";
+	curTemplate->m_uiStrings[2] = ".";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_APPLY_ATTACK_PRIORITY_SET];
+	curTemplate->m_internalName = "TEAM_APPLY_ATTACK_PRIORITY_SET";
+	curTemplate->m_uiName = "AttackPrioritySet_/Apply/Team/Apply a team's attack priority set.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::ATTACK_PRIORITY_SET;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Have ";
+	curTemplate->m_uiStrings[1] = " use ";
+	curTemplate->m_uiStrings[2] = ".";
+
+	curTemplate = &m_actionTemplates[ScriptAction::SET_ATTACK_PRIORITY_THING];
+	curTemplate->m_internalName = "SET_ATTACK_PRIORITY_THING";
+	curTemplate->m_uiName = "AttackPrioritySet_/Set/Modify a set's priority for a single unit type.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::ATTACK_PRIORITY_SET;
+	curTemplate->m_parameters[1] = Parameter::OBJECT_TYPE;
+	curTemplate->m_parameters[2] = Parameter::INT;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "For ";
+	curTemplate->m_uiStrings[1] = " set the priority of object type ";
+	curTemplate->m_uiStrings[2] = " to ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::SET_ATTACK_PRIORITY_KIND_OF];
+	curTemplate->m_internalName = "SET_ATTACK_PRIORITY_KIND_OF";
+	curTemplate->m_uiName = "AttackPrioritySet_/Set/Modify a set's priorities for all of a kind.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::ATTACK_PRIORITY_SET;
+	curTemplate->m_parameters[1] = Parameter::KIND_OF_PARAM;
+	curTemplate->m_parameters[2] = Parameter::INT;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "For ";
+	curTemplate->m_uiStrings[1] = " set the priority of object type ";
+	curTemplate->m_uiStrings[2] = " to ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::SET_DEFAULT_ATTACK_PRIORITY];
+	curTemplate->m_internalName = "SET_DEFAULT_ATTACK_PRIORITY";
+	curTemplate->m_uiName = "AttackPrioritySet_/Set/Specify the set's default priority.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::ATTACK_PRIORITY_SET;
+	curTemplate->m_parameters[1] = Parameter::INT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "For ";
+	curTemplate->m_uiStrings[1] = " set the default priority to ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::PLAYER_ADD_SKILLPOINTS];
+	curTemplate->m_internalName = "PLAYER_ADD_SKILLPOINTS";
+	curTemplate->m_uiName = "Player_/Experience/Add or Subtract Skill Points.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::INT;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " is given ";
+	curTemplate->m_uiStrings[2] = " Skill Points.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::PLAYER_ADD_RANKLEVEL];
+	curTemplate->m_internalName = "PLAYER_ADD_RANKLEVEL";
+	curTemplate->m_uiName = "Player_/Experience/Add or Subtract Rank Levels.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::INT;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " is given ";
+	curTemplate->m_uiStrings[2] = " Rank Levels.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::PLAYER_SET_RANKLEVEL];
+	curTemplate->m_internalName = "PLAYER_SET_RANKLEVEL";
+	curTemplate->m_uiName = "Player_/Experience/Set Rank Level.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::INT;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " is given a Rank Level of ";
+	curTemplate->m_uiStrings[2] = ".";
+
+	curTemplate = &m_actionTemplates[ScriptAction::PLAYER_SET_RANKLEVELLIMIT];
+	curTemplate->m_internalName = "PLAYER_SET_RANKLEVELLIMIT";
+	curTemplate->m_uiName = "Map_/Experience/Set Rank Level Limit for current Map.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::INT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "The current map is given a Rank Level Limit of ";
+	curTemplate->m_uiStrings[1] = ".";
+
+	curTemplate = &m_actionTemplates[ScriptAction::PLAYER_GRANT_SCIENCE];
+	curTemplate->m_internalName = "PLAYER_GRANT_SCIENCE";
+	curTemplate->m_uiName = "Player_/Science/Grant a Science to a given Player (ignoring prerequisites).";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::SCIENCE;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " is granted ";
+	curTemplate->m_uiStrings[2] = ".";
+
+	curTemplate = &m_actionTemplates[ScriptAction::PLAYER_PURCHASE_SCIENCE];
+	curTemplate->m_internalName = "PLAYER_PURCHASE_SCIENCE";
+	curTemplate->m_uiName = "Player_/Science/Player attempts to purchase a Science.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::SCIENCE;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " attempts to purchase Science ";
+	curTemplate->m_uiStrings[2] = ".";
+	
+	curTemplate = &m_actionTemplates[ScriptAction::PLAYER_SCIENCE_AVAILABILITY];
+	curTemplate->m_internalName = "PLAYER_SCIENCE_AVAILABILITY";
+	curTemplate->m_uiName = "Player_/Science/Set science availability.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::SCIENCE;
+	curTemplate->m_parameters[2] = Parameter::SCIENCE_AVAILABILITY;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " set ";
+	curTemplate->m_uiStrings[2] = " availability to ";
+	curTemplate->m_uiStrings[3] = ".";
+	
+	curTemplate = &m_actionTemplates[ScriptAction::SET_BASE_CONSTRUCTION_SPEED];
+	curTemplate->m_internalName = "SET_BASE_CONSTRUCTION_SPEED";
+	curTemplate->m_uiName = "Player_/AI/Set the delay between building teams.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::INT;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " will delay ";
+	curTemplate->m_uiStrings[1] = " seconds between building teams.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::NAMED_SET_ATTITUDE];
+	curTemplate->m_internalName = "NAMED_SET_ATTITUDE";
+	curTemplate->m_uiName = "Unit_/Mood/Set the general attitude of a specific unit.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::AI_MOOD;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " changes his attitude to ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_SET_ATTITUDE];
+	curTemplate->m_internalName = "TEAM_SET_ATTITUDE";
+	curTemplate->m_uiName = "Team_/Mood/Set the general attitude of a team.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::AI_MOOD;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " change their attitude to ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::NAMED_SET_REPULSOR];
+	curTemplate->m_internalName = "NAMED_SET_REPULSOR";
+	curTemplate->m_uiName = "Unit_/Internal/Repulsor/Set the REPULSOR flag of a specific unit.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::BOOLEAN;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " REPULSOR flag is ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_SET_REPULSOR];
+	curTemplate->m_internalName = "TEAM_SET_REPULSOR";
+	curTemplate->m_uiName = "Team_/Internal/Repulsor/Set the REPULSOR flag of a team.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::BOOLEAN;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " REPULSOR flag is ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::NAMED_ATTACK_AREA];
+	curTemplate->m_internalName = "NAMED_ATTACK_AREA";
+	curTemplate->m_uiName = "Unit_/Attack/Set a specific unit to attack a specific trigger area.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::TRIGGER_AREA;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " attacks anything in ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::NAMED_ATTACK_TEAM];
+	curTemplate->m_internalName = "NAMED_ATTACK_TEAM";
+	curTemplate->m_uiName = "Unit_/Attack/Set a specific unit to attack a team.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::TEAM;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " attacks ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_ATTACK_AREA];
+	curTemplate->m_internalName = "TEAM_ATTACK_AREA";
+	curTemplate->m_uiName = "Team_/Attack/Set to attack -- trigger area.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::TRIGGER_AREA;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " attack anything in ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_ATTACK_NAMED];
+	curTemplate->m_internalName = "TEAM_ATTACK_NAMED";
+	curTemplate->m_uiName = "Team_/Attack/Set to attack -- specific unit.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " attacks ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_LOAD_TRANSPORTS];
+	curTemplate->m_internalName = "TEAM_LOAD_TRANSPORTS";
+	curTemplate->m_uiName = "Team_/Transport/Transport -- automatically load.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " load into transports.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::NAMED_ENTER_NAMED];
+	curTemplate->m_internalName = "NAMED_ENTER_NAMED";
+	curTemplate->m_uiName = "Unit_/Transport/Transport -- load unit into specific.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " loads into ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_ENTER_NAMED];
+	curTemplate->m_internalName = "TEAM_ENTER_NAMED";
+	curTemplate->m_uiName = "Team_/Transport/Transport -- load team into specific.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " attempt to load into ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::NAMED_EXIT_ALL];
+	curTemplate->m_internalName = "NAMED_EXIT_ALL";
+	curTemplate->m_uiName = "Unit_/Transport/Transport -- unload units from specific.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " unloads.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_EXIT_ALL];
+	curTemplate->m_internalName = "TEAM_EXIT_ALL";
+	curTemplate->m_uiName = "Team_/Transport/Transport -- unload team from all.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " unload.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::NAMED_FOLLOW_WAYPOINTS];
+	curTemplate->m_internalName = "NAMED_FOLLOW_WAYPOINTS";
+	curTemplate->m_uiName = "Unit_/Move/Set a specific unit to follow a waypoint path.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::WAYPOINT_PATH;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " follows waypoints, beginning at ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::NAMED_FOLLOW_WAYPOINTS_EXACT];
+	curTemplate->m_internalName = "NAMED_FOLLOW_WAYPOINTS_EXACT";
+	curTemplate->m_uiName = "Unit_/Move/Set a specific unit to EXACTLY follow a waypoint path.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::WAYPOINT_PATH;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " EXACTLY follows waypoints, beginning at ";
+
+		curTemplate = &m_actionTemplates[ScriptAction::NAMED_GUARD];
+		curTemplate->m_internalName = "NAMED_GUARD";
+	curTemplate->m_uiName = "Unit_/Move/Set to guard.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " begins guarding.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_GUARD];
+	curTemplate->m_internalName = "TEAM_GUARD";
+	curTemplate->m_uiName = "Team_/Guard/Set to guard -- current location.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " begins guarding.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_GUARD_POSITION];
+	curTemplate->m_internalName = "TEAM_GUARD_POSITION";
+	curTemplate->m_uiName = "Team_/Guard/Set to guard -- location.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::WAYPOINT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " begins guarding at ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_GUARD_OBJECT];
+	curTemplate->m_internalName = "TEAM_GUARD_OBJECT";
+	curTemplate->m_uiName = "Team_/Guard/Set to guard -- specific unit.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " begins guarding ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_GUARD_AREA];
+	curTemplate->m_internalName = "TEAM_GUARD_AREA";
+	curTemplate->m_uiName = "Team_/Guard/Set to guard -- area.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::TRIGGER_AREA;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " begins guarding ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::NAMED_HUNT];
+	curTemplate->m_internalName = "NAMED_HUNT";
+	curTemplate->m_uiName = "Unit_/Hunt/Set a specific unit to hunt.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " begins hunting.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_HUNT_WITH_COMMAND_BUTTON];
+	curTemplate->m_internalName = "TEAM_HUNT_WITH_COMMAND_BUTTON";
+	curTemplate->m_uiName = "Team_/Hunt/Set to hunt using commandbutton ability.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::COMMANDBUTTON_ALL_ABILITIES;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " begins hunting using ";
+	curTemplate->m_uiStrings[2] = ".";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_HUNT];
+	curTemplate->m_internalName = "TEAM_HUNT";
+	curTemplate->m_uiName = "Team_/Hunt/Set to hunt.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " begins hunting.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::PLAYER_HUNT];
+	curTemplate->m_internalName = "PLAYER_HUNT";
+	curTemplate->m_uiName = "Player_/Hunt/Set all of a player's units to hunt.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " begins hunting.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::PLAYER_SELL_EVERYTHING];
+	curTemplate->m_internalName = "PLAYER_SELL_EVERYTHING";
+	curTemplate->m_uiName = "Player_/Set/Set a player to sell everything.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " sells everything.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::PLAYER_DISABLE_BASE_CONSTRUCTION];
+	curTemplate->m_internalName = "PLAYER_DISABLE_BASE_CONSTRUCTION";
+	curTemplate->m_uiName = "Player_/Build/Set a player to be unable to build buildings.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " is unable to build buildings.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::PLAYER_DISABLE_FACTORIES];
+	curTemplate->m_internalName = "PLAYER_DISABLE_FACTORIES";
+	curTemplate->m_uiName = "Player_/Build/Set a player to be unable to build from a specific building.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::OBJECT_TYPE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " is unable to build from ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::PLAYER_DISABLE_UNIT_CONSTRUCTION];
+	curTemplate->m_internalName = "PLAYER_DISABLE_UNIT_CONSTRUCTION";
+	curTemplate->m_uiName = "Player_/Build/Set a player to be unable to build units.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " is unable to build units.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::PLAYER_ENABLE_BASE_CONSTRUCTION];
+	curTemplate->m_internalName = "PLAYER_ENABLE_BASE_CONSTRUCTION";
+	curTemplate->m_uiName = "Player_/Build/Set a player to be able to build buildings.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " is able to build buildings.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::PLAYER_ENABLE_FACTORIES];
+	curTemplate->m_internalName = "PLAYER_ENABLE_FACTORIES";
+	curTemplate->m_uiName = "Player_/Build/Set a player to be able to build from a specific building.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::OBJECT_TYPE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " is able to build from ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::PLAYER_ENABLE_UNIT_CONSTRUCTION];
+	curTemplate->m_internalName = "PLAYER_ENABLE_UNIT_CONSTRUCTION";
+	curTemplate->m_uiName = "Player_/Build/Set a player to be able to build units.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " is able to build units.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::CAMERA_MOVE_HOME];
+	curTemplate->m_internalName = "CAMERA_MOVE_HOME";
+	curTemplate->m_uiName = "Camera_/Move/Move the camera to the home position.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "The camera moves to the home base.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::OVERSIZE_TERRAIN];
+	curTemplate->m_internalName = "OVERSIZE_TERRAIN";
+	curTemplate->m_uiName = "Camera_/Terrain/Oversize the terrain.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::INT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Oversize the terrain ";
+	curTemplate->m_uiStrings[1] = " tiles on each side [0 = reset to normal].";
+
+	curTemplate = &m_actionTemplates[ScriptAction::BUILD_TEAM];
+	curTemplate->m_internalName = "BUILD_TEAM";
+	curTemplate->m_uiName = "Team_/AI/Start building a team.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Start building team ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::NAMED_DAMAGE];
+	curTemplate->m_internalName = "NAMED_DAMAGE";
+	curTemplate->m_uiName = "Unit_/Damage/Deal damage to a specific unit.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::INT;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " takes ";
+	curTemplate->m_uiStrings[2] = " points of damage.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::NAMED_DELETE];
+	curTemplate->m_internalName = "NAMED_DELETE";
+	curTemplate->m_uiName = "Unit_/Damage or Remove/Delete a specific unit.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " is removed from the world.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_DELETE];
+	curTemplate->m_internalName = "TEAM_DELETE";
+	curTemplate->m_uiName = "Team_/Damage or Remove/Delete a team.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " is removed from the world.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_DELETE_LIVING];
+	curTemplate->m_internalName = "TEAM_DELETE_LIVING";
+	curTemplate->m_uiName = "Team_/Damage or Remove/Delete a team, but ignore dead guys.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Each living member of team ";
+	curTemplate->m_uiStrings[1] = " is removed from the world.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::NAMED_KILL];
+	curTemplate->m_internalName = "NAMED_KILL";
+	curTemplate->m_uiName = "Unit_/Damage or Remove/Kill a specific unit.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = "is dealt a lethal amount of damage.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_KILL];
+	curTemplate->m_internalName = "TEAM_KILL";
+	curTemplate->m_uiName = "Team_/Damage or Remove/Kill an entire team.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " is dealt a lethal amount of damage.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::PLAYER_KILL];
+	curTemplate->m_internalName = "PLAYER_KILL";
+	curTemplate->m_uiName = "Player_/Damage or Remove/Kill a player.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "All of ";
+	curTemplate->m_uiStrings[1] = "'s buildings and units are dealt a lethal amount of damage.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::DISPLAY_TEXT];
+	curTemplate->m_internalName = "DISPLAY_TEXT";
+	curTemplate->m_uiName = "User_/String/Display a string.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::LOCALIZED_TEXT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Displays ";
+	curTemplate->m_uiStrings[1] = " in the text log and message area.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::DISPLAY_CINEMATIC_TEXT];
+	curTemplate->m_internalName = "DISPLAY_CINEMATIC_TEXT";
+	curTemplate->m_uiName = "User_/String/Display a cinematic string.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::LOCALIZED_TEXT;
+	curTemplate->m_parameters[1] = Parameter::FONT_NAME;
+	curTemplate->m_parameters[2] = Parameter::INT;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = "Displays ";
+	curTemplate->m_uiStrings[1] = " with font type ";
+	curTemplate->m_uiStrings[2] = " in the bottom letterbox for ";
+	curTemplate->m_uiStrings[3] = " seconds.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::CAMEO_FLASH];
+	curTemplate->m_internalName = "CAMEO_FLASH";
+	curTemplate->m_uiName = "User_/Flash/Flash a cameo for a specified amount of time.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::COMMAND_BUTTON;
+	curTemplate->m_parameters[1] = Parameter::INT;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " flashes for ";
+	curTemplate->m_uiStrings[2] = " seconds.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::NAMED_FLASH];
+	curTemplate->m_internalName = "NAMED_FLASH";
+	curTemplate->m_uiName = "User_/Flash/Flash a specific unit for a specified amount of time.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::INT;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " flashes for ";
+	curTemplate->m_uiStrings[2] = " seconds.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_FLASH];
+	curTemplate->m_internalName = "TEAM_FLASH";
+	curTemplate->m_uiName = "User_/Flash/Flash a team for a specified amount of time.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::INT;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " flashes for ";
+	curTemplate->m_uiStrings[2] = " seconds.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::NAMED_CUSTOM_COLOR];
+	curTemplate->m_internalName = "NAMED_CUSTOM_COLOR";
+	curTemplate->m_uiName = "User_/Flash/Set a specific unit to use a special indicator color.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::COLOR;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " uses the color ";
+	curTemplate->m_uiStrings[2] = " .";
+
+	curTemplate = &m_actionTemplates[ScriptAction::NAMED_FLASH_WHITE];
+	curTemplate->m_internalName = "NAMED_FLASH_WHITE";
+	curTemplate->m_uiName = "User_/Flash/Flash a specific unit white for a specified amount of time.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::INT;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " flashes white for ";
+	curTemplate->m_uiStrings[2] = " seconds.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_FLASH_WHITE];
+	curTemplate->m_internalName = "TEAM_FLASH_WHITE";
+	curTemplate->m_uiName = "User_/Flash/Flash a team white for a specified amount of time.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::INT;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " flashes white for ";
+	curTemplate->m_uiStrings[2] = " seconds.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::INGAME_POPUP_MESSAGE];
+	curTemplate->m_internalName = "INGAME_POPUP_MESSAGE";
+	curTemplate->m_uiName = "User_/String/Display Popup Message Box.";
+	curTemplate->m_numParameters = 5;
+	curTemplate->m_parameters[0] = Parameter::LOCALIZED_TEXT;
+	curTemplate->m_parameters[1] = Parameter::INT;
+	curTemplate->m_parameters[2] = Parameter::INT;
+	curTemplate->m_parameters[3] = Parameter::INT;
+	curTemplate->m_parameters[4] = Parameter::BOOLEAN;
+	curTemplate->m_numUiStrings = 6;
+	curTemplate->m_uiStrings[0] = "Displays ";
+	curTemplate->m_uiStrings[1] = " at ";
+	curTemplate->m_uiStrings[2] = " percent of the screen Width ";
+	curTemplate->m_uiStrings[3] = " percent of the screen Height and a width of ";
+	curTemplate->m_uiStrings[4] = " pixels and pauses the game (";
+	curTemplate->m_uiStrings[5] = " )";
+
+	curTemplate = &m_actionTemplates[ScriptAction::MOVIE_PLAY_FULLSCREEN];
+	curTemplate->m_internalName = "MOVIE_PLAY_FULLSCREEN";
+	curTemplate->m_uiName = "Multimedia_/Movie/Play a movie in fullscreen mode.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::MOVIE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " plays fullscreen.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::MOVIE_PLAY_RADAR];
+	curTemplate->m_internalName = "MOVIE_PLAY_RADAR";
+	curTemplate->m_uiName = "Multimedia_/Movie/Play a movie in the radar.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::MOVIE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " plays in the radar window.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::SOUND_PLAY_NAMED];
+	curTemplate->m_internalName = "SOUND_PLAY_NAMED";
+	curTemplate->m_uiName = "Multimedia_/Sound Effects/Play a sound as though coming from a specific unit.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEXT_STRING;
+	curTemplate->m_parameters[1] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " plays as though coming from ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::SPEECH_PLAY];
+	curTemplate->m_internalName = "SPEECH_PLAY";
+	curTemplate->m_uiName = "Multimedia_/Sound Effects/Play a speech file.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::DIALOG;
+	curTemplate->m_parameters[1] = Parameter::BOOLEAN;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " plays, allowing overlap ";
+	curTemplate->m_uiStrings[2] = " (true to allow, false to disallow).";
+
+	curTemplate = &m_actionTemplates[ScriptAction::PLAYER_TRANSFER_OWNERSHIP_PLAYER];
+	curTemplate->m_internalName = "PLAYER_TRANSFER_OWNERSHIP_PLAYER";
+	curTemplate->m_uiName = "Player_/Transfer/Transfer assets from one player to another player.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::SIDE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "All assets of ";
+	curTemplate->m_uiStrings[1] = " are transferred to ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::NAMED_TRANSFER_OWNERSHIP_PLAYER];
+	curTemplate->m_internalName = "NAMED_TRANSFER_OWNERSHIP_PLAYER";
+	curTemplate->m_uiName = "Player_/Transfer/Transfer a specific unit to the control of a player.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::SIDE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " is transferred to the command of ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::PLAYER_EXCLUDE_FROM_SCORE_SCREEN];
+	curTemplate->m_internalName = "PLAYER_EXCLUDE_FROM_SCORE_SCREEN";
+	curTemplate->m_uiName = "Player_/Score/Exclude this player from the score screen.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Exclude ";
+	curTemplate->m_uiStrings[1] = " from the score screen.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::ENABLE_SCORING];
+	curTemplate->m_internalName = "ENABLE_SCORING";
+	curTemplate->m_uiName = "Player_/Score/Turn on scoring.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Turn on scoring.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::DISABLE_SCORING];
+	curTemplate->m_internalName = "DISABLE_SCORING";
+	curTemplate->m_uiName = "Player_/Score/Turn off scoring.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Turn off scoring.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::PLAYER_RELATES_PLAYER];
+	curTemplate->m_internalName = "PLAYER_RELATES_PLAYER";
+	curTemplate->m_uiName = "Player_/Alliances/Change how a player relates to another player.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::SIDE;
+	curTemplate->m_parameters[2] = Parameter::RELATION;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " considers ";
+	curTemplate->m_uiStrings[2] = " to be ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::RADAR_CREATE_EVENT];
+	curTemplate->m_internalName = "RADAR_CREATE_EVENT";
+	curTemplate->m_uiName = "Radar_/Create Event/Create a radar event at a specified location.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::COORD3D;
+	curTemplate->m_parameters[1] = Parameter::RADAR_EVENT_TYPE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "A radar event occurs at ";
+	curTemplate->m_uiStrings[1] = " of type ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::OBJECT_CREATE_RADAR_EVENT];
+	curTemplate->m_internalName = "OBJECT_CREATE_RADAR_EVENT";
+	curTemplate->m_uiName = "Radar_/Create Event/Create  a radar event at a specific object.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::RADAR_EVENT_TYPE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "A radar event occurs at ";
+	curTemplate->m_uiStrings[1] = " of type ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_CREATE_RADAR_EVENT];
+	curTemplate->m_internalName = "TEAM_CREATE_RADAR_EVENT";
+	curTemplate->m_uiName = "Radar_/Create Event/Create  a radar event at a specific team.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::RADAR_EVENT_TYPE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "A radar event occurs at ";
+	curTemplate->m_uiStrings[1] = " of type ";
+	
+	curTemplate = &m_actionTemplates[ScriptAction::RADAR_DISABLE];
+	curTemplate->m_internalName = "RADAR_DISABLE";
+	curTemplate->m_uiName = "Radar_/Control/Disable the radar.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "The radar is disabled.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::RADAR_ENABLE];
+	curTemplate->m_internalName = "RADAR_ENABLE";
+	curTemplate->m_uiName = "Radar_/Control/Enable the radar.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "The radar is enabled.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::NAMED_SET_STEALTH_ENABLED];
+	curTemplate->m_internalName = "NAMED_SET_STEALTH_ENABLED";
+	curTemplate->m_uiName = "Unit_/Status/Stealth set enabled or disabled.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::BOOLEAN;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Set ";
+	curTemplate->m_uiStrings[1] = " stealth ability to ";
+	curTemplate->m_uiStrings[2] = ".";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_SET_STEALTH_ENABLED];
+	curTemplate->m_internalName = "TEAM_SET_STEALTH_ENABLED";
+	curTemplate->m_uiName = "Team_/Status/Stealth set enabled or disabled.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::BOOLEAN;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Set ";
+	curTemplate->m_uiStrings[1] = " stealth ability to ";
+	curTemplate->m_uiStrings[2] = ".";
+
+	curTemplate = &m_actionTemplates[ScriptAction::NAMED_SET_UNMANNED_STATUS];
+	curTemplate->m_internalName = "NAMED_SET_UNMANNED_STATUS";
+	curTemplate->m_uiName = "Unit_/Status/Make unmanned.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Make ";
+	curTemplate->m_uiStrings[1] = " unmanned.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_SET_UNMANNED_STATUS];
+	curTemplate->m_internalName = "TEAM_SET_UNMANNED_STATUS";
+	curTemplate->m_uiName = "Team_/Status/Make unmanned.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Make ";
+	curTemplate->m_uiStrings[1] = " unmanned.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::NAMED_SET_BOOBYTRAPPED];
+	curTemplate->m_internalName = "NAMED_SET_BOOBYTRAPPED";
+	curTemplate->m_uiName = "Unit_/Status/Add boobytrap.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::OBJECT_TYPE;
+	curTemplate->m_parameters[1] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Add boobytrap of type ";
+	curTemplate->m_uiStrings[1] = " to ";
+	curTemplate->m_uiStrings[2] = ".";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_SET_BOOBYTRAPPED];
+	curTemplate->m_internalName = "TEAM_SET_BOOBYTRAPPED";
+	curTemplate->m_uiName = "Team_/Status/Add boobytrap.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::OBJECT_TYPE;
+	curTemplate->m_parameters[1] = Parameter::TEAM;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Add boobytrap of type ";
+	curTemplate->m_uiStrings[1] = " to team ";
+	curTemplate->m_uiStrings[2] = ".";
+
+	curTemplate = &m_actionTemplates[ScriptAction::MAP_REVEAL_AT_WAYPOINT];
+	curTemplate->m_internalName = "MAP_REVEAL_AT_WAYPOINT";
+	curTemplate->m_uiName = "Map_/Shroud or Reveal/Reveal map at waypoint -- fog.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::WAYPOINT;
+	curTemplate->m_parameters[1] = Parameter::REAL;
+	curTemplate->m_parameters[2] = Parameter::SIDE;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = "The map is revealed at ";
+	curTemplate->m_uiStrings[1] = " with a radius of ";
+	curTemplate->m_uiStrings[2] = " feet for ";
+	curTemplate->m_uiStrings[3] = ".";
+
+	curTemplate = &m_actionTemplates[ScriptAction::MAP_SHROUD_AT_WAYPOINT];
+	curTemplate->m_internalName = "MAP_SHROUD_AT_WAYPOINT";
+	curTemplate->m_uiName = "Map_/Shroud or Reveal/Shroud map at waypoint -- add fog.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::WAYPOINT;
+	curTemplate->m_parameters[1] = Parameter::REAL;
+	curTemplate->m_parameters[2] = Parameter::SIDE;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = "The map is shrouded at ";
+	curTemplate->m_uiStrings[1] = " with a radius of ";
+	curTemplate->m_uiStrings[2] = " feet for ";
+	curTemplate->m_uiStrings[3] = ".";
+
+	curTemplate = &m_actionTemplates[ScriptAction::MAP_REVEAL_ALL];
+	curTemplate->m_internalName = "MAP_REVEAL_ALL";
+	curTemplate->m_uiName = "Map_/Shroud or Reveal/Reveal the entire map for a player.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "The world is revealed for ";
+	curTemplate->m_uiStrings[1] = ".";
+
+	curTemplate = &m_actionTemplates[ScriptAction::MAP_REVEAL_ALL_PERM];
+	curTemplate->m_internalName = "MAP_REVEAL_ALL_PERM";
+	curTemplate->m_uiName = "Map_/Shroud or Reveal/Reveal the entire map permanently for a player.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "The world is revealed permanently for ";
+	curTemplate->m_uiStrings[1] = ".";
+
+	curTemplate = &m_actionTemplates[ScriptAction::MAP_REVEAL_ALL_UNDO_PERM];
+	curTemplate->m_internalName = "MAP_REVEAL_ALL_UNDO_PERM";
+	curTemplate->m_uiName = "Map_/Shroud or Reveal/Un-Reveal the entire map permanently for a player.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Undo the permanent reveal for ";
+	curTemplate->m_uiStrings[1] = ".  This will mess things up badly if called when there has been no permanent reveal.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::MAP_SHROUD_ALL];
+	curTemplate->m_internalName = "MAP_SHROUD_ALL";
+	curTemplate->m_uiName = "Map_/Shroud or Reveal/Shroud the entire map for a player.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "The world is shrouded for ";
+	curTemplate->m_uiStrings[1] = ".";
+
+	curTemplate = &m_actionTemplates[ScriptAction::DISABLE_BORDER_SHROUD];
+	curTemplate->m_internalName = "DISABLE_BORDER_SHROUD";
+	curTemplate->m_uiName = "Map_/Shroud or Reveal/Border Shroud is turned off.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Shroud off the map edges is turned off.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::ENABLE_BORDER_SHROUD];
+	curTemplate->m_internalName = "ENABLE_BORDER_SHROUD";
+	curTemplate->m_uiName = "Map_/Shroud or Reveal/Border Shroud is turned on.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Shroud off the map edges is turned on.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_GARRISON_SPECIFIC_BUILDING];
+	curTemplate->m_internalName = "TEAM_GARRISON_SPECIFIC_BUILDING";
+	curTemplate->m_uiName = "Team_/Garrison/Garrison a specific building with a team.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " enters into building named ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::EXIT_SPECIFIC_BUILDING];
+	curTemplate->m_internalName = "EXIT_SPECIFIC_BUILDING";
+	curTemplate->m_uiName = "Unit_/Garrison/Empty a specific building.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " empties.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_GARRISON_NEAREST_BUILDING];
+	curTemplate->m_internalName = "TEAM_GARRISON_NEAREST_BUILDING";
+	curTemplate->m_uiName = "Team_/Garrison/Garrison a nearby building with a team.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " garrison a nearby building.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_EXIT_ALL_BUILDINGS];
+	curTemplate->m_internalName = "TEAM_EXIT_ALL_BUILDINGS";
+	curTemplate->m_uiName = "Team_/Garrison/Exit all buildings a team is in.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " exits all buildings.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::NAMED_GARRISON_SPECIFIC_BUILDING];
+	curTemplate->m_internalName = "NAMED_GARRISON_SPECIFIC_BUILDING";
+	curTemplate->m_uiName = "Unit_/Garrison/Garrison a specific building with a specific unit.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " garrison building ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::NAMED_GARRISON_NEAREST_BUILDING];
+	curTemplate->m_internalName = "NAMED_GARRISON_NEAREST_BUILDING";
+	curTemplate->m_uiName = "Unit_/Garrison/Garrison a nearby building with a specific unit.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " garrison a nearby building.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::NAMED_EXIT_BUILDING];
+	curTemplate->m_internalName = "NAMED_EXIT_BUILDING";
+	curTemplate->m_uiName = "Unit_/Garrison/Exit the building the unit is in.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " leaves the building.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::PLAYER_GARRISON_ALL_BUILDINGS];
+	curTemplate->m_internalName = "PLAYER_GARRISON_ALL_BUILDINGS";
+	curTemplate->m_uiName = "Player_/Garrison/Garrison as many buildings as player has units for.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " garrison buildings.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::PLAYER_EXIT_ALL_BUILDINGS];
+	curTemplate->m_internalName = "PLAYER_EXIT_ALL_BUILDINGS";
+	curTemplate->m_uiName = "Player_/Garrison/All units leave their garrisons.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " evacuate.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_AVAILABLE_FOR_RECRUITMENT];
+	curTemplate->m_internalName = "TEAM_AVAILABLE_FOR_RECRUITMENT";
+	curTemplate->m_uiName = "Team_/AI/Set whether members of a team can be recruited into another team.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::BOOLEAN;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " sets their willingness to join teams to ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_COLLECT_NEARBY_FOR_TEAM];
+	curTemplate->m_internalName = "TEAM_COLLECT_NEARBY_FOR_TEAM";
+	curTemplate->m_uiName = "Team_/AI/Set to collect nearby units.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " attempts to collect nearby units for a team.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_MERGE_INTO_TEAM];
+	curTemplate->m_internalName = "TEAM_MERGE_INTO_TEAM";
+	curTemplate->m_uiName = "Team_/Merge/Merge a team into another team.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::TEAM;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " merges onto ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::IDLE_ALL_UNITS];
+	curTemplate->m_internalName = "IDLE_ALL_UNITS";
+	curTemplate->m_uiName = "Scripting_/Idle or Restart/Idle all units for all players.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Idle all units for all players.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::RESUME_SUPPLY_TRUCKING];
+	curTemplate->m_internalName = "RESUME_SUPPLY_TRUCKING";
+	curTemplate->m_uiName = "Scripting_/Idle or Restart/All idle Supply Trucks attempt to resume supply routes.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "All idle Supply Trucks attempt to resume supply routes.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::DISABLE_INPUT];
+	curTemplate->m_internalName = "DISABLE_INPUT";
+	curTemplate->m_uiName = "User_/Input/User input -- disable.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Disable mouse and keyboard input.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::ENABLE_INPUT];
+	curTemplate->m_internalName = "ENABLE_INPUT";
+	curTemplate->m_uiName = "User_/Input/User input -- enable.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Enable mouse and keyboard input.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::SOUND_AMBIENT_PAUSE];
+	curTemplate->m_internalName = "SOUND_AMBIENT_PAUSE";
+	curTemplate->m_uiName = "Multimedia_/SoundEffects/Pause the ambient sounds.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Pause the ambient sounds.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::SOUND_AMBIENT_RESUME];
+	curTemplate->m_internalName = "SOUND_AMBIENT_RESUME";
+	curTemplate->m_uiName = "Multimedia_/SoundEffects/Resume the ambient sounds.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Resume the ambient sounds.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::MUSIC_SET_TRACK];
+	curTemplate->m_internalName = "MUSIC_SET_TRACK";
+	curTemplate->m_uiName = "Multimedia_/Music/Play a music track.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::MUSIC;
+	curTemplate->m_parameters[1] = Parameter::BOOLEAN;
+	curTemplate->m_parameters[2] = Parameter::BOOLEAN;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = "Play ";
+	curTemplate->m_uiStrings[1] = " using fadeout (";
+	curTemplate->m_uiStrings[2] = ") and fadein (";
+	curTemplate->m_uiStrings[3] = ").";
+
+	curTemplate = &m_actionTemplates[ScriptAction::CAMERA_LETTERBOX_BEGIN];
+	curTemplate->m_internalName = "CAMERA_LETTERBOX_BEGIN";
+	curTemplate->m_uiName = "Camera_/Letterbox/Start letterbox mode.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Start letterbox mode (hide UI, add border).";
+
+	curTemplate = &m_actionTemplates[ScriptAction::CAMERA_LETTERBOX_END];
+	curTemplate->m_internalName = "CAMERA_LETTERBOX_END";
+	curTemplate->m_uiName = "Camera_/ End letterbox mode.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "End letterbox mode (show UI, remove border).";
+
+	curTemplate = &m_actionTemplates[ScriptAction::CAMERA_BW_MODE_BEGIN];
+	curTemplate->m_internalName = "CAMERA_BW_MODE_BEGIN";
+	curTemplate->m_uiName = "Camera_/Fade Effects/Start black & white mode.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::INT;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Frames to fade into black & white mode = ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::CAMERA_BW_MODE_END];
+	curTemplate->m_internalName = "CAMERA_BW_MODE_END";
+	curTemplate->m_uiName = "Camera_/Fade Effects/End black & white mode.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Frames to fade into color mode = ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::CAMERA_MOTION_BLUR];
+	curTemplate->m_internalName = "CAMERA_MOTION_BLUR";
+	curTemplate->m_uiName = "Camera_/Fade Effects/Motion blur zoom.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::BOOLEAN;
+	curTemplate->m_parameters[1] = Parameter::BOOLEAN;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Blur zoom, zoom in = ";
+	curTemplate->m_uiStrings[1] = " (true=zoom in, false = zoom out), saturate colors = ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::CAMERA_MOTION_BLUR_JUMP];
+	curTemplate->m_internalName = "CAMERA_MOTION_BLUR_JUMP";
+	curTemplate->m_uiName = "Camera_/Fade Effects/Motion blur zoom with jump cut.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::WAYPOINT;
+	curTemplate->m_parameters[1] = Parameter::BOOLEAN;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Blur zoom, zoom in at current location, zoom out at ";
+	curTemplate->m_uiStrings[1] = ", saturate colors = ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::CAMERA_MOTION_BLUR_FOLLOW];
+	curTemplate->m_internalName = "CAMERA_MOTION_BLUR_FOLLOW";
+	curTemplate->m_uiName = "Camera_/Fade Effects/Start motion blur as the camera moves.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[1] = Parameter::INT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Start motion blur as the camera moves, amount= ";
+	curTemplate->m_uiStrings[1] = " (start with 30 and adjust up or down). ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::CAMERA_MOTION_BLUR_END_FOLLOW];
+	curTemplate->m_internalName = "CAMERA_MOTION_BLUR_END_FOLLOW";
+	curTemplate->m_uiName = "Camera_/Fade Effects/End motion blur as the camera moves.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "End motion blur as the camera moves.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::DRAW_SKYBOX_BEGIN];
+	curTemplate->m_internalName = "DRAW_SKYBOX_BEGIN";
+	curTemplate->m_uiName = "Camera_/Skybox/Start skybox mode.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Start skybox mode (draw sky background).";
+
+	curTemplate = &m_actionTemplates[ScriptAction::DRAW_SKYBOX_END];
+	curTemplate->m_internalName = "DRAW_SKYBOX_END";
+	curTemplate->m_uiName = "Camera_/Skybox/End skybox mode.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "End skybox mode (draw black background).";
+
+	curTemplate = &m_actionTemplates[ScriptAction::FREEZE_TIME];
+	curTemplate->m_internalName = "FREEZE_TIME";
+	curTemplate->m_uiName = "Scripting_/Time/Freeze time.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Freeze time.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::UNFREEZE_TIME];
+	curTemplate->m_internalName = "UNFREEZE_TIME";
+	curTemplate->m_uiName = "Scripting_/Time/Unfreeze time.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Unfreeze time.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::SHOW_MILITARY_CAPTION];
+	curTemplate->m_internalName = "SHOW_MILITARY_CAPTION";
+	curTemplate->m_uiName = "Scripting_/Briefing/Show military briefing caption.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEXT_STRING;
+	curTemplate->m_parameters[1] = Parameter::INT;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Show military briefing ";
+	curTemplate->m_uiStrings[1] = " for ";
+	curTemplate->m_uiStrings[2] = " milliseconds.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::CAMERA_SET_AUDIBLE_DISTANCE];
+	curTemplate->m_internalName = "CAMERA_SET_AUDIBLE_DISTANCE";
+	curTemplate->m_uiName = "Camera_/Sounds/Set the audible distance for camera-up shots.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::REAL;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Set the audible range during camera-up shots to ";
+	
+	curTemplate = &m_actionTemplates[ScriptAction::NAMED_SET_HELD];
+	curTemplate->m_internalName = "NAMED_SET_HELD";
+	curTemplate->m_uiName = "Unit_/Move/Set unit to be held in place, ignoring Physics, Locomotors, etc.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::BOOLEAN;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Set Held status for ";
+	curTemplate->m_uiStrings[1] = " to ";
+	curTemplate->m_uiStrings[2] = ".";
+
+	curTemplate = &m_actionTemplates[ScriptAction::NAMED_SET_STOPPING_DISTANCE];
+	curTemplate->m_internalName = "NAMED_SET_STOPPING_DISTANCE";
+	curTemplate->m_uiName = "Unit_/Move/Set stopping distance for current locomotor.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::REAL;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Set stopping distance for ";
+	curTemplate->m_uiStrings[1] = " to ";
+	curTemplate->m_uiStrings[2] = ".";
+
+	curTemplate = &m_actionTemplates[ScriptAction::SET_STOPPING_DISTANCE];
+	curTemplate->m_internalName = "SET_STOPPING_DISTANCE";
+	curTemplate->m_uiName = "Team_/Move/Set stopping distance for each unit's current locomotor.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::REAL;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Set stopping distances for ";
+	curTemplate->m_uiStrings[1] = " to ";
+	curTemplate->m_uiStrings[2] = ".";
+
+	curTemplate = &m_actionTemplates[ScriptAction::SET_FPS_LIMIT];
+	curTemplate->m_internalName = "SET_FPS_LIMIT";
+	curTemplate->m_uiName = "Scripting_/ Set max frames per second.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::INT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Set max FPS to ";
+	curTemplate->m_uiStrings[1] = ".  (0 sets to default.)";
+
+	curTemplate = &m_actionTemplates[ScriptAction::DISABLE_SPECIAL_POWER_DISPLAY];
+	curTemplate->m_internalName = "DISABLE_SPECIAL_POWER_DISPLAY";
+	curTemplate->m_uiName = "Scripting_/ Special power countdown display -- disable.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Disables special power countdown display.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::ENABLE_SPECIAL_POWER_DISPLAY];
+	curTemplate->m_internalName = "ENABLE_SPECIAL_POWER_DISPLAY";
+	curTemplate->m_uiName = "Scripting_/ Special power countdown display -- enable.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Enables special power countdown display.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::NAMED_HIDE_SPECIAL_POWER_DISPLAY];
+	curTemplate->m_internalName = "NAMED_HIDE_SPECIAL_POWER_DISPLAY";
+	curTemplate->m_uiName = "Unit_/ Special power countdown timer -- hide.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Hides special power countdowns for ";
+	curTemplate->m_uiStrings[1] = ".";
+
+	curTemplate = &m_actionTemplates[ScriptAction::NAMED_SHOW_SPECIAL_POWER_DISPLAY];
+	curTemplate->m_internalName = "NAMED_SHOW_SPECIAL_POWER_DISPLAY";
+	curTemplate->m_uiName = "Unit_/ Special power countdown timer -- display.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Shows special power countdowns for ";
+	curTemplate->m_uiStrings[1] = ".";
+
+	curTemplate = &m_actionTemplates[ScriptAction::MUSIC_SET_VOLUME];
+	curTemplate->m_internalName = "MUSIC_SET_VOLUME";
+	curTemplate->m_uiName = "Multimedia_/ Set the current music volume.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::REAL;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Set the desired music volume to ";
+	curTemplate->m_uiStrings[1] = "%. (0-100)";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_TRANSFER_TO_PLAYER];
+	curTemplate->m_internalName = "TEAM_TRANSFER_TO_PLAYER";
+	curTemplate->m_uiName = "Team_/ Transfer control of a team to a player.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::SIDE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Control of ";
+	curTemplate->m_uiStrings[1] = " transfers to ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::PLAYER_SET_MONEY];
+	curTemplate->m_internalName = "PLAYER_SET_MONEY";
+	curTemplate->m_uiName = "Player_/ Set player's money.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::INT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Set ";
+	curTemplate->m_uiStrings[1] = "'s money to $";
+
+	curTemplate = &m_actionTemplates[ScriptAction::PLAYER_GIVE_MONEY];
+	curTemplate->m_internalName = "PLAYER_GIVE_MONEY";
+	curTemplate->m_uiName = "Player_/ Gives/takes from player's money.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::INT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " gets $";
+
+	curTemplate = &m_actionTemplates[ScriptAction::DISPLAY_COUNTER];
+	curTemplate->m_internalName = "DISPLAY_COUNTER";
+	curTemplate->m_uiName = "Scripting_/ Counter -- display an individual counter to the user.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::COUNTER;
+	curTemplate->m_parameters[1] = Parameter::LOCALIZED_TEXT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Show ";
+	curTemplate->m_uiStrings[1] = " with text ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::HIDE_COUNTER];
+	curTemplate->m_internalName = "HIDE_COUNTER";
+	curTemplate->m_uiName = "Scripting_/ Counter -- hides an individual counter from the user.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::COUNTER;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Hide ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::DISPLAY_COUNTDOWN_TIMER];
+	curTemplate->m_internalName = "DISPLAY_COUNTDOWN_TIMER";
+	curTemplate->m_uiName = "Scripting_/ Timer -- display an individual timer to the user.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::COUNTER;
+	curTemplate->m_parameters[1] = Parameter::LOCALIZED_TEXT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Show ";
+	curTemplate->m_uiStrings[1] = " with text ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::HIDE_COUNTDOWN_TIMER];
+	curTemplate->m_internalName = "HIDE_COUNTDOWN_TIMER";
+	curTemplate->m_uiName = "Scripting_/ Timer -- hides an individual timer from the user.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::COUNTER;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Hide ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::DISABLE_COUNTDOWN_TIMER_DISPLAY];
+	curTemplate->m_internalName = "DISABLE_COUNTDOWN_TIMER_DISPLAY";
+	curTemplate->m_uiName = "Scripting_/ Timer -- hide all timers from the user.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Disables timer display.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::ENABLE_COUNTDOWN_TIMER_DISPLAY];
+	curTemplate->m_internalName = "ENABLE_COUNTDOWN_TIMER_DISPLAY";
+	curTemplate->m_uiName = "Scripting_/ Timer -- display all timers to the user.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Enables timer display.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::NAMED_STOP_SPECIAL_POWER_COUNTDOWN];
+	curTemplate->m_internalName = "NAMED_STOP_SPECIAL_POWER_COUNTDOWN";
+	curTemplate->m_uiName = "Unit_/ Special power countdown timer -- pause.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::SPECIAL_POWER;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Pause ";
+	curTemplate->m_uiStrings[1] = "'s ";
+	curTemplate->m_uiStrings[2] = " countdown.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::NAMED_START_SPECIAL_POWER_COUNTDOWN];
+	curTemplate->m_internalName = "NAMED_START_SPECIAL_POWER_COUNTDOWN";
+	curTemplate->m_uiName = "Unit_/ Special power countdown timer -- resume.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::SPECIAL_POWER;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Resume ";
+	curTemplate->m_uiStrings[1] = "'s ";
+	curTemplate->m_uiStrings[2] = " countdown.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::NAMED_SET_SPECIAL_POWER_COUNTDOWN];
+	curTemplate->m_internalName = "NAMED_SET_SPECIAL_POWER_COUNTDOWN";
+	curTemplate->m_uiName = "Unit_/ Special power countdown timer -- set.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::SPECIAL_POWER;
+	curTemplate->m_parameters[2] = Parameter::INT;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = "Set ";
+	curTemplate->m_uiStrings[1] = "'s ";
+	curTemplate->m_uiStrings[2] = " to ";
+	curTemplate->m_uiStrings[3] = " seconds.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::NAMED_ADD_SPECIAL_POWER_COUNTDOWN];
+	curTemplate->m_internalName = "NAMED_ADD_SPECIAL_POWER_COUNTDOWN";
+	curTemplate->m_uiName = "Unit_/ Special power countdown timer -- add seconds.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::SPECIAL_POWER;
+	curTemplate->m_parameters[2] = Parameter::INT;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = "'s ";
+	curTemplate->m_uiStrings[2] = " has ";
+	curTemplate->m_uiStrings[3] = " seconds added to it.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::SKIRMISH_FIRE_SPECIAL_POWER_AT_MOST_COST];
+	curTemplate->m_internalName = "SKIRMISH_FIRE_SPECIAL_POWER_AT_MOST_COST";
+	curTemplate->m_uiName = "Skirmish_/ Special power -- fire at enemy's highest cost area.";
+	// 2026-11-25: the third is the radius allied computer players spread a salvo by (Mirror Madness);
+	// a map EA made has none, gets 0 (Scripts.cpp) and aims as before
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::SPECIAL_POWER;
+	curTemplate->m_parameters[2] = Parameter::REAL;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " fire ";
+	curTemplate->m_uiStrings[2] = " at enemy's most costly area, spread from allied strikes by ";
+	curTemplate->m_uiStrings[3] = " (0 = not spread).";
+
+	curTemplate = &m_actionTemplates[ScriptAction::PLAYER_REPAIR_NAMED_STRUCTURE];
+	curTemplate->m_internalName = "PLAYER_REPAIR_NAMED_STRUCTURE";
+	curTemplate->m_uiName = "Player_/ Repair named bridge or structure.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Have ";
+	curTemplate->m_uiStrings[1] = " repair ";
+	curTemplate->m_uiStrings[2] = ".";
+
+	curTemplate = &m_actionTemplates[ScriptAction::NAMED_FIRE_SPECIAL_POWER_AT_WAYPOINT];
+	curTemplate->m_internalName = "NAMED_FIRE_SPECIAL_POWER_AT_WAYPOINT";
+	curTemplate->m_uiName = "Unit_/ Special power -- fire at location.";
+	// 2026-11-25 (Mirror Madness, mm8): the fourth shares the strike out with the allied computer players'
+	// (a superweapon's spread radius, minus a general power's radius); a map EA made has none, gets 0 (Scripts.cpp)
+	// and fires at the waypoint as before
+	curTemplate->m_numParameters = 4;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::SPECIAL_POWER;
+	curTemplate->m_parameters[2] = Parameter::WAYPOINT;
+	curTemplate->m_parameters[3] = Parameter::REAL;
+	curTemplate->m_numUiStrings = 5;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " fires ";
+	curTemplate->m_uiStrings[2] = " at ";
+	curTemplate->m_uiStrings[3] = ", shared out with allied strikes by ";
+	curTemplate->m_uiStrings[4] = " (0 = not shared).";
+
+	curTemplate = &m_actionTemplates[ScriptAction::NAMED_FIRE_SPECIAL_POWER_AT_NAMED];
+	curTemplate->m_internalName = "NAMED_FIRE_SPECIAL_POWER_AT_NAMED";
+	curTemplate->m_uiName = "Unit_/ Special power -- fire at unit.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::SPECIAL_POWER;
+	curTemplate->m_parameters[2] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " fires ";
+	curTemplate->m_uiStrings[2] = " at ";
+	curTemplate->m_uiStrings[3] = ".";
+
+	curTemplate = &m_actionTemplates[ScriptAction::REFRESH_RADAR];
+	curTemplate->m_internalName = "REFRESH_RADAR";
+	curTemplate->m_uiName = "Scripting_/ Refresh radar terrain.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Refresh radar terrain.";
+	
+	curTemplate = &m_actionTemplates[ScriptAction::NAMED_STOP];
+	curTemplate->m_internalName = "NAMED_STOP";
+	curTemplate->m_uiName = "Unit_/ Set a specific unit to stop.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " stops.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_STOP];
+	curTemplate->m_internalName = "TEAM_STOP";
+	curTemplate->m_uiName = "Team_/ Set to stop.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " stops.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_STOP_AND_DISBAND];
+	curTemplate->m_internalName = "TEAM_STOP_AND_DISBAND";
+	curTemplate->m_uiName = "Team_/ Set to stop, then disband.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " stops, then disbands.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_SET_OVERRIDE_RELATION_TO_TEAM];
+	curTemplate->m_internalName = "TEAM_SET_OVERRIDE_RELATION_TO_TEAM";
+	curTemplate->m_uiName = "Team_/ Override a team's relationship to another team.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::TEAM;
+	curTemplate->m_parameters[2] = Parameter::RELATION;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " considers ";
+	curTemplate->m_uiStrings[2] = " to be ";
+	curTemplate->m_uiStrings[3] = " (rather than using the the player relationship).";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_REMOVE_OVERRIDE_RELATION_TO_TEAM];
+	curTemplate->m_internalName = "TEAM_REMOVE_OVERRIDE_RELATION_TO_TEAM";
+	curTemplate->m_uiName = "Team_/ Remove an override to a team's relationship to another team.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::TEAM;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " uses the player relationship to ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_REMOVE_ALL_OVERRIDE_RELATIONS];
+	curTemplate->m_internalName = "TEAM_REMOVE_ALL_OVERRIDE_RELATIONS";
+	curTemplate->m_uiName = "Team_/ Remove all overrides to team's relationship to teams and/or players.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " uses the player relationship to all other teams and players.";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::CAMERA_TETHER_NAMED];
+	curTemplate->m_internalName = "CAMERA_TETHER_NAMED";
+	curTemplate->m_uiName = "Camera_/ Tether camera to a specific unit.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::BOOLEAN;
+	curTemplate->m_parameters[2] = Parameter::REAL;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = "Have the camera tethered to ";
+	curTemplate->m_uiStrings[1] = ".  Snap camera to object is ";
+	curTemplate->m_uiStrings[2] = ".  Amount of play is ";
+	curTemplate->m_uiStrings[3] = ".";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::CAMERA_STOP_TETHER_NAMED];
+	curTemplate->m_internalName = "CAMERA_STOP_TETHER_NAMED";
+	curTemplate->m_uiName = "Camera_/ Stop tether to any units.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Stop tether to any units.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::CAMERA_SET_DEFAULT];
+	curTemplate->m_internalName = "CAMERA_SET_DEFAULT";
+	curTemplate->m_uiName = "Camera_/ Set default camera.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::REAL;
+	curTemplate->m_parameters[1] = Parameter::REAL;
+	curTemplate->m_parameters[2] = Parameter::REAL;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = "Camera Pitch = ";
+	curTemplate->m_uiStrings[1] = "(0.0==default), angle = ";
+	curTemplate->m_uiStrings[2] = "(0.0 is N, 90.0 is W, etc), height = ";
+	curTemplate->m_uiStrings[3] = "(1.0==default).";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::CAMERA_LOOK_TOWARD_OBJECT];
+	curTemplate->m_internalName = "CAMERA_LOOK_TOWARD_OBJECT";
+	curTemplate->m_uiName = "Camera (R)_/ Rotate toward unit.";
+	curTemplate->m_numParameters = 5;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::REAL;
+	curTemplate->m_parameters[2] = Parameter::REAL;
+	curTemplate->m_parameters[3] = Parameter::REAL;
+	curTemplate->m_parameters[4] = Parameter::REAL;
+	curTemplate->m_numUiStrings = 6;
+	curTemplate->m_uiStrings[0] = "Rotate toward ";
+	curTemplate->m_uiStrings[1] = ", taking ";
+	curTemplate->m_uiStrings[2] = " seconds and holding ";
+	curTemplate->m_uiStrings[3] = " seconds, ease-in ";
+	curTemplate->m_uiStrings[4] = " seconds, ease-out ";
+	curTemplate->m_uiStrings[5] = " seconds.";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::CAMERA_LOOK_TOWARD_WAYPOINT];
+	curTemplate->m_internalName = "CAMERA_LOOK_TOWARD_WAYPOINT";
+	curTemplate->m_uiName = "Camera (R)_/ Rotate to look at a waypoint.";
+	curTemplate->m_numParameters = 5;
+	curTemplate->m_parameters[0] = Parameter::WAYPOINT;
+	curTemplate->m_parameters[1] = Parameter::REAL;
+	curTemplate->m_parameters[2] = Parameter::REAL;
+	curTemplate->m_parameters[3] = Parameter::REAL;
+	curTemplate->m_parameters[4] = Parameter::BOOLEAN;
+	curTemplate->m_numUiStrings = 6;
+	curTemplate->m_uiStrings[0] = "Rotate to look at ";
+	curTemplate->m_uiStrings[1] = ", taking ";
+	curTemplate->m_uiStrings[2] = " seconds, ease-in ";
+	curTemplate->m_uiStrings[3] = " seconds, ease-out ";
+	curTemplate->m_uiStrings[4] = " seconds, reverse rotation ";
+	curTemplate->m_uiStrings[5] = ".";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::UNIT_DESTROY_ALL_CONTAINED];
+	curTemplate->m_internalName = "UNIT_DESTROY_ALL_CONTAINED";
+	curTemplate->m_uiName = "Unit_/ Kill all units contained within a specific transport or structure.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+//	curTemplate->m_parameters[1] = Parameter::INT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "All units inside ";
+	curTemplate->m_uiStrings[1] = " are killed.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::NAMED_FIRE_WEAPON_FOLLOWING_WAYPOINT_PATH];
+	curTemplate->m_internalName = "NAMED_FIRE_WEAPON_FOLLOWING_WAYPOINT_PATH";
+	curTemplate->m_uiName = "Unit_/ Fire waypoint-weapon following waypoint path.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::WAYPOINT_PATH;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " fire waypoint-weapon following waypoints starting at ";
+	curTemplate->m_uiStrings[2] = ".";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_SET_OVERRIDE_RELATION_TO_PLAYER];
+	curTemplate->m_internalName = "TEAM_SET_OVERRIDE_RELATION_TO_PLAYER";
+	curTemplate->m_uiName = "Team_/ Override a team's relationship to another player.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::SIDE;
+	curTemplate->m_parameters[2] = Parameter::RELATION;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " considers ";
+	curTemplate->m_uiStrings[2] = " to be ";
+	curTemplate->m_uiStrings[3] = " (rather than using the the player relationship).";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_REMOVE_OVERRIDE_RELATION_TO_PLAYER];
+	curTemplate->m_internalName = "TEAM_REMOVE_OVERRIDE_RELATION_TO_PLAYER";
+	curTemplate->m_uiName = "Team_/ Remove an override to a team's relationship to another player.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::SIDE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " uses the player relationship to ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::PLAYER_SET_OVERRIDE_RELATION_TO_TEAM];
+	curTemplate->m_internalName = "PLAYER_SET_OVERRIDE_RELATION_TO_TEAM";
+	curTemplate->m_uiName = "Player_/ Override a player's relationship to another team.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::TEAM;
+	curTemplate->m_parameters[2] = Parameter::RELATION;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " considers ";
+	curTemplate->m_uiStrings[2] = " to be ";
+	curTemplate->m_uiStrings[3] = " (rather than using the the player relationship).";
+
+	curTemplate = &m_actionTemplates[ScriptAction::PLAYER_REMOVE_OVERRIDE_RELATION_TO_TEAM];
+	curTemplate->m_internalName = "PLAYER_REMOVE_OVERRIDE_RELATION_TO_TEAM";
+	curTemplate->m_uiName = "Player_/ Remove an override to a player's relationship to another team.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::TEAM;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " uses the player relationship to ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::UNIT_EXECUTE_SEQUENTIAL_SCRIPT];
+	curTemplate->m_internalName = "UNIT_EXECUTE_SEQUENTIAL_SCRIPT";
+	curTemplate->m_uiName = "Unit_/ Set a specific unit to execute a script sequentially.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::SCRIPT;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " executes ";
+	curTemplate->m_uiStrings[2] = " sequentially.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::UNIT_EXECUTE_SEQUENTIAL_SCRIPT_LOOPING];
+	curTemplate->m_internalName = "UNIT_EXECUTE_SEQUENTIAL_SCRIPT_LOOPING";
+	curTemplate->m_uiName = "Unit_/ Set a specific unit to execute a looping sequential script.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::SCRIPT;
+	curTemplate->m_parameters[2] = Parameter::INT;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " executes ";
+	curTemplate->m_uiStrings[2] = " sequentially, ";
+	curTemplate->m_uiStrings[3] = " times. (0=forever)";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_EXECUTE_SEQUENTIAL_SCRIPT];
+	curTemplate->m_internalName = "TEAM_EXECUTE_SEQUENTIAL_SCRIPT";
+	curTemplate->m_uiName = "Team_/ Execute script sequentially -- start.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::SCRIPT;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " executes ";
+	curTemplate->m_uiStrings[2] = " sequentially.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_EXECUTE_SEQUENTIAL_SCRIPT_LOOPING];
+	curTemplate->m_internalName = "TEAM_EXECUTE_SEQUENTIAL_SCRIPT_LOOPING";
+	curTemplate->m_uiName = "Team_/ Execute script sequentially -- looping.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::SCRIPT;
+	curTemplate->m_parameters[2] = Parameter::INT;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " executes ";
+	curTemplate->m_uiStrings[2] = " sequentially, ";
+	curTemplate->m_uiStrings[3] = " times. (0=forever)";
+
+	curTemplate = &m_actionTemplates[ScriptAction::UNIT_STOP_SEQUENTIAL_SCRIPT];
+	curTemplate->m_internalName = "UNIT_STOP_SEQUENTIAL_SCRIPT";
+	curTemplate->m_uiName = "Unit_/ Set a specific unit to stop executing a sequential script.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " stops executing.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_STOP_SEQUENTIAL_SCRIPT];
+	curTemplate->m_internalName = "TEAM_STOP_SEQUENTIAL_SCRIPT";
+	curTemplate->m_uiName = "Team_/ Execute script sequentially -- stop.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " stops executing.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::UNIT_GUARD_FOR_FRAMECOUNT];
+	curTemplate->m_internalName = "UNIT_GUARD_FOR_FRAMECOUNT";
+	curTemplate->m_uiName = "Unit_/ Set to guard for some number of frames.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::INT;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " guards for ";
+	curTemplate->m_uiStrings[2] = " frames.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::UNIT_IDLE_FOR_FRAMECOUNT];
+	curTemplate->m_internalName = "UNIT_IDLE_FOR_FRAMECOUNT";
+	curTemplate->m_uiName = "Unit_/ Set to idle for some number of frames.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::INT;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " idles for ";
+	curTemplate->m_uiStrings[2] = " frames.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_GUARD_FOR_FRAMECOUNT];
+	curTemplate->m_internalName = "TEAM_GUARD_FOR_FRAMECOUNT";
+	curTemplate->m_uiName = "Team_/ Set to guard -- number of frames.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::INT;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " guards for ";
+	curTemplate->m_uiStrings[2] = " frames.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_IDLE_FOR_FRAMECOUNT];
+	curTemplate->m_internalName = "TEAM_IDLE_FOR_FRAMECOUNT";
+	curTemplate->m_uiName = "Team_/ Set to idle for some number of frames.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::INT;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " idles for ";
+	curTemplate->m_uiStrings[2] = " frames.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::WATER_CHANGE_HEIGHT];
+	curTemplate->m_internalName = "WATER_CHANGE_HEIGHT";
+	curTemplate->m_uiName = "Map_/ Adjust water height to a new level";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TRIGGER_AREA;
+	curTemplate->m_parameters[1] = Parameter::REAL;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " changes altitude to ";
+
+	curTemplate = &m_actionTemplates[ ScriptAction::WATER_CHANGE_HEIGHT_OVER_TIME ];
+	curTemplate->m_internalName = "WATER_CHANGE_HEIGHT_OVER_TIME";
+	curTemplate->m_uiName = "Map_/ Adjust water height to a new level with damage over time";
+	curTemplate->m_numParameters = 4;
+	curTemplate->m_parameters[0] = Parameter::TRIGGER_AREA;
+	curTemplate->m_parameters[1] = Parameter::REAL;
+	curTemplate->m_parameters[2] = Parameter::REAL;
+	curTemplate->m_parameters[3] = Parameter::REAL;
+	curTemplate->m_numUiStrings = 5;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " changes altitude to ";
+	curTemplate->m_uiStrings[2] = " in ";
+	curTemplate->m_uiStrings[3] = " seconds doing ";
+	curTemplate->m_uiStrings[4] = " dam_/sec.";
+
+	curTemplate = &m_actionTemplates[ ScriptAction::NAMED_USE_COMMANDBUTTON_ABILITY ];
+	curTemplate->m_internalName = "NAMED_USE_COMMANDBUTTON_ABILITY";
+	curTemplate->m_uiName = "Unit_/ Use commandbutton ability.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::COMMANDBUTTON_ABILITY;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " use ";
+	curTemplate->m_uiStrings[2] = ".";
+
+	curTemplate = &m_actionTemplates[ ScriptAction::NAMED_USE_COMMANDBUTTON_ABILITY_ON_NAMED ];
+	curTemplate->m_internalName = "NAMED_USE_COMMANDBUTTON_ABILITY_ON_NAMED";
+	curTemplate->m_uiName = "Unit_/ Use commandbutton ability on an object.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::COMMANDBUTTON_ABILITY;
+	curTemplate->m_parameters[2] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " use ";
+	curTemplate->m_uiStrings[2] = " on ";
+	curTemplate->m_uiStrings[3] = ".";
+
+	curTemplate = &m_actionTemplates[ ScriptAction::NAMED_USE_COMMANDBUTTON_ABILITY_AT_WAYPOINT ];
+	curTemplate->m_internalName = "NAMED_USE_COMMANDBUTTON_ABILITY_AT_WAYPOINT";
+	curTemplate->m_uiName = "Unit_/ Use commandbutton ability at a waypoint.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::COMMANDBUTTON_ABILITY;
+	curTemplate->m_parameters[2] = Parameter::WAYPOINT;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " use ";
+	curTemplate->m_uiStrings[2] = " at ";
+	curTemplate->m_uiStrings[3] = ".";
+
+	curTemplate = &m_actionTemplates[ ScriptAction::NAMED_USE_COMMANDBUTTON_ABILITY_USING_WAYPOINT_PATH ];
+	curTemplate->m_internalName = "NAMED_USE_COMMANDBUTTON_ABILITY_USING_WAYPOINT_PATH";
+	curTemplate->m_uiName = "Unit_/ Use commandbutton ability using a waypoint path.";
+	// 2026-11-25 (Mirror Madness, mm8): the fourth, not 0, keeps a Particle Cannon's run off ground an allied
+	// beam is on; a map EA made has none, gets 0 (Scripts.cpp) and runs the path as before
+	curTemplate->m_numParameters = 4;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::COMMANDBUTTON_ABILITY;
+	curTemplate->m_parameters[2] = Parameter::WAYPOINT_PATH;
+	curTemplate->m_parameters[3] = Parameter::REAL;
+	curTemplate->m_numUiStrings = 5;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " use ";
+	curTemplate->m_uiStrings[2] = " to follow ";
+	curTemplate->m_uiStrings[3] = " path, clear of allied beams if ";
+	curTemplate->m_uiStrings[4] = " (0 = not).";
+
+	curTemplate = &m_actionTemplates[ ScriptAction::TEAM_USE_COMMANDBUTTON_ABILITY ];
+	curTemplate->m_internalName = "TEAM_USE_COMMANDBUTTON_ABILITY";
+	curTemplate->m_uiName = "Team_/ Use commandbutton ability.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::COMMANDBUTTON_ALL_ABILITIES;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " use ";
+	curTemplate->m_uiStrings[2] = ".";
+
+	curTemplate = &m_actionTemplates[ ScriptAction::TEAM_USE_COMMANDBUTTON_ABILITY_ON_NAMED ];
+	curTemplate->m_internalName = "TEAM_USE_COMMANDBUTTON_ABILITY_ON_NAMED";
+	curTemplate->m_uiName = "Team_/ Use commandbutton ability on an object.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::COMMANDBUTTON_ALL_ABILITIES;
+	curTemplate->m_parameters[2] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " use ";
+	curTemplate->m_uiStrings[2] = " on ";
+	curTemplate->m_uiStrings[3] = ".";
+
+	curTemplate = &m_actionTemplates[ ScriptAction::TEAM_USE_COMMANDBUTTON_ABILITY_AT_WAYPOINT ];
+	curTemplate->m_internalName = "TEAM_USE_COMMANDBUTTON_ABILITY_AT_WAYPOINT";
+	curTemplate->m_uiName = "Team_/ Use commandbutton ability at a waypoint.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::COMMANDBUTTON_ALL_ABILITIES;
+	curTemplate->m_parameters[2] = Parameter::WAYPOINT;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " use ";
+	curTemplate->m_uiStrings[2] = " at ";
+	curTemplate->m_uiStrings[3] = ".";
+
+	curTemplate = &m_actionTemplates[ScriptAction::MAP_SWITCH_BORDER];
+	curTemplate->m_internalName = "MAP_SWITCH_BORDER";
+	curTemplate->m_uiName = "Map_/ Change the active boundary.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::BOUNDARY;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " becomes the active border.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::OBJECT_FORCE_SELECT];
+	curTemplate->m_internalName = "OBJECT_FORCE_SELECT";
+	curTemplate->m_uiName = "Scripting_/ Select the first object type on a team.";
+	curTemplate->m_numParameters = 4;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::OBJECT_TYPE;
+	curTemplate->m_parameters[2] = Parameter::BOOLEAN;
+	curTemplate->m_parameters[3] = Parameter::DIALOG;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " 's first ";
+	curTemplate->m_uiStrings[2] = ", centers in view (";
+	curTemplate->m_uiStrings[3] = ") while playing ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::RADAR_FORCE_ENABLE];
+	curTemplate->m_internalName = "RADAR_FORCE_ENABLE";
+	curTemplate->m_uiName = "Radar_/ Force enable the radar.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "The radar is now forced to be enabled.";
+
+
+	curTemplate = &m_actionTemplates[ScriptAction::RADAR_REVERT_TO_NORMAL];
+	curTemplate->m_internalName = "RADAR_REVERT_TO_NORMAL";
+	curTemplate->m_uiName = "Radar_/ Revert radar to normal behavior.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "The radar is now reverting to its normal behavior.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::SCREEN_SHAKE];
+	curTemplate->m_internalName = "SCREEN_SHAKE";
+	curTemplate->m_uiName = "Camera_/ Shake Screen.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::SHAKE_INTENSITY;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "The screen will shake with ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TECHTREE_MODIFY_BUILDABILITY_OBJECT];
+	curTemplate->m_internalName = "TECHTREE_MODIFY_BUILDABILITY_OBJECT";
+	curTemplate->m_uiName = "Map_/ Adjust the tech tree for a specific object type.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::OBJECT_TYPE;
+	curTemplate->m_parameters[1] = Parameter::BUILDABLE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " becomes ";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::SET_CAVE_INDEX];
+	curTemplate->m_internalName = "SET_CAVE_INDEX";
+	curTemplate->m_uiName = "Unit_/ Set Cave connectivity index.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::INT;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Cave named ";
+	curTemplate->m_uiStrings[1] = " is set to being connected to all caves of index ";
+	curTemplate->m_uiStrings[2] = ", but only if both Cave listings have no occupants. ";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::WAREHOUSE_SET_VALUE];
+	curTemplate->m_internalName = "WAREHOUSE_SET_VALUE";
+	curTemplate->m_uiName = "Unit_/ Set cash value of Warehouse.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::INT;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Warehouse named ";
+	curTemplate->m_uiStrings[1] = " is set to having ";
+	curTemplate->m_uiStrings[2] = " dollars worth of boxes. ";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::SOUND_DISABLE_TYPE];
+	curTemplate->m_internalName = "SOUND_DISABLE_TYPE";
+	curTemplate->m_uiName = "Multimedia_/ Sound Events -- disable type.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::SOUND;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " is disabled.";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::SOUND_ENABLE_TYPE];
+	curTemplate->m_internalName = "SOUND_ENABLE_TYPE";
+	curTemplate->m_uiName = "Multimedia_/ Sound Events -- enable type.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::SOUND;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " is enabled.";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::SOUND_REMOVE_TYPE];
+	curTemplate->m_internalName = "SOUND_REMOVE_TYPE";
+	curTemplate->m_uiName = "Multimedia_/ Sound Events -- remove type.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::SOUND;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " is removed.";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::SOUND_REMOVE_ALL_DISABLED];
+	curTemplate->m_internalName = "SOUND_REMOVE_ALL_DISABLED";
+	curTemplate->m_uiName = "Multimedia_/ Sound Events -- remove all disabled.";
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Remove all disabled sound events.";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::SOUND_ENABLE_ALL];
+	curTemplate->m_internalName = "SOUND_ENABLE_ALL";
+	curTemplate->m_uiName = "Multimedia_/ Sound Events -- enable all.";
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Enable all sound events.";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::AUDIO_OVERRIDE_VOLUME_TYPE];
+	curTemplate->m_internalName = "AUDIO_OVERRIDE_VOLUME_TYPE";
+	curTemplate->m_uiName = "Multimedia_/ Sound Events -- override volume -- type.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::SOUND;
+	curTemplate->m_parameters[1] = Parameter::REAL;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " play at ";
+	curTemplate->m_uiStrings[2] = "% of full volume.";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::AUDIO_RESTORE_VOLUME_TYPE];
+	curTemplate->m_internalName = "AUDIO_RESTORE_VOLUME_TYPE";
+	curTemplate->m_uiName = "Multimedia_/ Sound Events -- restore volume -- type.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::SOUND;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " play at normal volume.";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::AUDIO_RESTORE_VOLUME_ALL_TYPE];
+	curTemplate->m_internalName = "AUDIO_RESTORE_VOLUME_ALL_TYPE";
+	curTemplate->m_uiName = "Multimedia_/ Sound Events -- restore volume -- all.";
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "All sound events play at normal volume.";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::NAMED_SET_TOPPLE_DIRECTION];
+	curTemplate->m_internalName = "NAMED_SET_TOPPLE_DIRECTION";
+	curTemplate->m_uiName = "Unit_/ Set topple direction.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::COORD3D;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " will topple towards ";
+	curTemplate->m_uiStrings[2] = " if destroyed.";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::UNIT_MOVE_TOWARDS_NEAREST_OBJECT_TYPE];
+	curTemplate->m_internalName = "UNIT_MOVE_TOWARDS_NEAREST_OBJECT_TYPE";
+	curTemplate->m_uiName = "Unit_/ Move unit towards the nearest object of a specific type.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::OBJECT_TYPE;
+	curTemplate->m_parameters[2] = Parameter::TRIGGER_AREA;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " will move towards the nearest ";
+	curTemplate->m_uiStrings[2] = " within ";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::TEAM_MOVE_TOWARDS_NEAREST_OBJECT_TYPE];
+	curTemplate->m_internalName = "TEAM_MOVE_TOWARDS_NEAREST_OBJECT_TYPE";
+	curTemplate->m_uiName = "Team_/ Move team towards the nearest object of a specific type.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::OBJECT_TYPE;
+	curTemplate->m_parameters[2] = Parameter::TRIGGER_AREA;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " will move towards the nearest ";
+	curTemplate->m_uiStrings[2] = " within ";
+	
+ 	curTemplate = &m_actionTemplates[ScriptAction::SKIRMISH_ATTACK_NEAREST_GROUP_WITH_VALUE];
+	curTemplate->m_internalName = "SKIRMISH_ATTACK_NEAREST_GROUP_WITH_VALUE";
+	curTemplate->m_uiName = "Skirmish_/ Team attacks nearest group matching value comparison.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::COMPARISON;
+	curTemplate->m_parameters[2] = Parameter::INT;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " attacks nearest group worth ";
+	curTemplate->m_uiStrings[2] = " ";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::SKIRMISH_PERFORM_COMMANDBUTTON_ON_MOST_VALUABLE_OBJECT];
+	curTemplate->m_internalName = "SKIRMISH_PERFORM_COMMANDBUTTON_ON_MOST_VALUABLE_OBJECT";
+	curTemplate->m_uiName = "Skirmish_/ Team performs command ability on most valuable object.";
+	curTemplate->m_numParameters = 4;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::COMMANDBUTTON_ALL_ABILITIES;
+	curTemplate->m_parameters[2] = Parameter::REAL;
+	curTemplate->m_parameters[3] = Parameter::BOOLEAN;
+	curTemplate->m_numUiStrings = 5;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " performs ";
+	curTemplate->m_uiStrings[2] = " on most expensive object within ";
+	curTemplate->m_uiStrings[3] = " ";
+	curTemplate->m_uiStrings[4] = " (true = all valid sources, false = first valid source).";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::SKIRMISH_WAIT_FOR_COMMANDBUTTON_AVAILABLE_ALL];
+	curTemplate->m_internalName = "SKIRMISH_WAIT_FOR_COMMANDBUTTON_AVAILABLE_ALL";
+	curTemplate->m_uiName = "Skirmish_/ Delay a sequential script until the specified command ability is ready - all.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::TEAM;
+	curTemplate->m_parameters[2] = Parameter::COMMANDBUTTON_ALL_ABILITIES;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " 's ";
+	curTemplate->m_uiStrings[2] = " all wait until ";
+	curTemplate->m_uiStrings[3] = " is ready.";
+	
+ 	curTemplate = &m_actionTemplates[ScriptAction::SKIRMISH_WAIT_FOR_COMMANDBUTTON_AVAILABLE_PARTIAL];
+	curTemplate->m_internalName = "SKIRMISH_WAIT_FOR_COMMANDBUTTON_AVAILABLE_PARTIAL";
+	curTemplate->m_uiName = "Skirmish_/ Delay a sequential script until the specified command ability is ready - partial.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::TEAM;
+	curTemplate->m_parameters[2] = Parameter::COMMANDBUTTON_ALL_ABILITIES;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " 's ";
+	curTemplate->m_uiStrings[2] = " wait until at least one member is ";
+	curTemplate->m_uiStrings[3] = " ready.";
+	
+ 	curTemplate = &m_actionTemplates[ScriptAction::TEAM_SPIN_FOR_FRAMECOUNT];
+	curTemplate->m_internalName = "TEAM_SPIN_FOR_FRAMECOUNT";
+	curTemplate->m_uiName = "Team_/ Set to continue current action for some number of frames.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::INT;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " continue their current action for at least ";
+	curTemplate->m_uiStrings[2] = " frames.";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::CAMERA_FADE_MULTIPLY];
+	curTemplate->m_internalName = "CAMERA_FADE_MULTIPLY";
+	curTemplate->m_uiName = "Camera_/Fade Effects/Fade using a multiply blend to black.";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::CAMERA_ENABLE_SLAVE_MODE];
+	curTemplate->m_internalName = "CAMERA_ENABLE_SLAVE_MODE";
+	curTemplate->m_uiName = "Camera_/Enable 3DSMax Camera Animation Playback mode.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_parameters[0] = Parameter::TEXT_STRING;
+	curTemplate->m_parameters[1] = Parameter::TEXT_STRING;
+	curTemplate->m_uiStrings[0] = "Enable 3DSMax Camera playback of animation with thing name ";
+	curTemplate->m_uiStrings[1] = " containing bone name ";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::CAMERA_DISABLE_SLAVE_MODE];
+	curTemplate->m_internalName = "CAMERA_DISABLE_SLAVE_MODE";
+	curTemplate->m_uiName = "Camera_/Disable 3DSMax Camera Animation Playback mode.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Disable camera playback mode.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::CAMERA_ADD_SHAKER_AT];
+	curTemplate->m_internalName = "CAMERA_ADD_SHAKER_AT";
+	curTemplate->m_uiName = "Camera_/Add Camera Shaker Effect at.";
+	curTemplate->m_numParameters = 4;
+	curTemplate->m_parameters[0] = Parameter::WAYPOINT;
+	curTemplate->m_parameters[1] = Parameter::REAL;
+	curTemplate->m_parameters[2] = Parameter::REAL;
+	curTemplate->m_parameters[3] = Parameter::REAL;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = "Add Camera Shaker Effect at waypoint ";
+	curTemplate->m_uiStrings[1] = " with Amplitude ";
+	curTemplate->m_uiStrings[2] = " Duration (seconds) ";
+	curTemplate->m_uiStrings[3] = " Radius.";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::TEAM_ALL_USE_COMMANDBUTTON_ON_NAMED];
+	curTemplate->m_internalName = "TEAM_ALL_USE_COMMANDBUTTON_ON_NAMED";
+	curTemplate->m_uiName = "Team_/ Use command ability -- all -- named enemy";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::COMMANDBUTTON_ALL_ABILITIES;
+	curTemplate->m_parameters[2] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " use ";
+	curTemplate->m_uiStrings[2] = "  on ";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::TEAM_ALL_USE_COMMANDBUTTON_ON_NEAREST_ENEMY_UNIT];
+	curTemplate->m_internalName = "TEAM_ALL_USE_COMMANDBUTTON_ON_NEAREST_ENEMY_UNIT";
+	curTemplate->m_uiName = "Team_/ Use command ability -- all -- nearest enemy unit";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::COMMANDBUTTON_ALL_ABILITIES;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " use ";
+	curTemplate->m_uiStrings[2] = "  on nearest enemy unit.";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::TEAM_ALL_USE_COMMANDBUTTON_ON_NEAREST_GARRISONED_BUILDING];
+	curTemplate->m_internalName = "TEAM_ALL_USE_COMMANDBUTTON_ON_NEAREST_GARRISONED_BUILDING";
+	curTemplate->m_uiName = "Team_/ Use command ability -- all -- nearest enemy garrisoned building.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::COMMANDBUTTON_ALL_ABILITIES;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " use ";
+	curTemplate->m_uiStrings[2] = "  on nearest enemy garrisoned building.";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::TEAM_ALL_USE_COMMANDBUTTON_ON_NEAREST_KINDOF];
+	curTemplate->m_internalName = "TEAM_ALL_USE_COMMANDBUTTON_ON_NEAREST_KINDOF";
+	curTemplate->m_uiName = "Team_/ Use command ability -- all -- nearest enemy object with kind of.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::COMMANDBUTTON_ALL_ABILITIES;
+	curTemplate->m_parameters[2] = Parameter::KIND_OF_PARAM;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " use ";
+	curTemplate->m_uiStrings[2] = "  on nearest enemy with ";
+	curTemplate->m_uiStrings[4] = ".";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::TEAM_ALL_USE_COMMANDBUTTON_ON_NEAREST_ENEMY_BUILDING];
+	curTemplate->m_internalName = "TEAM_ALL_USE_COMMANDBUTTON_ON_NEAREST_ENEMY_BUILDING";
+	curTemplate->m_uiName = "Team_/ Use command ability -- all -- nearest enemy building.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::COMMANDBUTTON_ALL_ABILITIES;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " use ";
+	curTemplate->m_uiStrings[2] = "  on nearest enemy building.";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::TEAM_ALL_USE_COMMANDBUTTON_ON_NEAREST_ENEMY_BUILDING_CLASS];
+	curTemplate->m_internalName = "TEAM_ALL_USE_COMMANDBUTTON_ON_NEAREST_ENEMY_BUILDING_CLASS";
+	curTemplate->m_uiName = "Team_/ Use command ability -- all -- nearest enemy building kindof.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::COMMANDBUTTON_ALL_ABILITIES;
+	curTemplate->m_parameters[2] = Parameter::KIND_OF_PARAM;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " use ";
+	curTemplate->m_uiStrings[2] = "  on nearest enemy building with ";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::TEAM_ALL_USE_COMMANDBUTTON_ON_NEAREST_OBJECTTYPE];
+	curTemplate->m_internalName = "TEAM_ALL_USE_COMMANDBUTTON_ON_NEAREST_OBJECTTYPE";
+	curTemplate->m_uiName = "Team_/ Use command ability -- all -- nearest object type.";
+	// 2026-11-25 (Mirror Madness, mm8): the fourth shares a special power's strike out with the allied
+	// computer players' (a superweapon's spread radius or a cannon's, minus a general power's radius); a map EA
+	// made has none, gets 0 (Scripts.cpp) and aims at the nearest as before
+	curTemplate->m_numParameters = 4;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::COMMANDBUTTON_ALL_ABILITIES;
+	curTemplate->m_parameters[2] = Parameter::OBJECT_TYPE;
+	curTemplate->m_parameters[3] = Parameter::REAL;
+	curTemplate->m_numUiStrings = 5;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " use ";
+	curTemplate->m_uiStrings[2] = " on nearest object of type ";
+	curTemplate->m_uiStrings[3] = ", shared out with allied strikes by ";
+	curTemplate->m_uiStrings[4] = " (0 = not shared).";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::TEAM_PARTIAL_USE_COMMANDBUTTON];
+	curTemplate->m_internalName = "TEAM_PARTIAL_USE_COMMANDBUTTON";
+	curTemplate->m_uiName = "Team_/ Use command ability -- partial -- self.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::REAL;
+	curTemplate->m_parameters[1] = Parameter::TEAM;
+	curTemplate->m_parameters[2] = Parameter::COMMANDBUTTON_ALL_ABILITIES;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = "% of ";
+	curTemplate->m_uiStrings[2] = " perform ";
+	curTemplate->m_uiStrings[3] = ".";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::TEAM_CAPTURE_NEAREST_UNOWNED_FACTION_UNIT];
+	curTemplate->m_internalName = "TEAM_CAPTURE_NEAREST_UNOWNED_FACTION_UNIT";
+	curTemplate->m_uiName = "Team_/ Capture unowned faction unit -- nearest.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " capture the nearest unowned faction unit.";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::PLAYER_CREATE_TEAM_FROM_CAPTURED_UNITS];
+	curTemplate->m_internalName = "PLAYER_CREATE_TEAM_FROM_CAPTURED_UNITS";
+	curTemplate->m_uiName = "Player_/ Create team from all captured units.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::TEAM;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " creates a new ";
+	curTemplate->m_uiStrings[2] = " from units it has captured. (There's nothing quite like being assaulted by your own captured units!)";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::TEAM_WAIT_FOR_NOT_CONTAINED_ALL];
+	curTemplate->m_internalName = "TEAM_WAIT_FOR_NOT_CONTAINED_ALL";
+	curTemplate->m_uiName = "Team_/ Delay a sequential script until the team is no longer contained - all";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " all delay until they are no longer contained.";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::TEAM_WAIT_FOR_NOT_CONTAINED_PARTIAL];
+	curTemplate->m_internalName = "TEAM_WAIT_FOR_NOT_CONTAINED_PARTIAL";
+	curTemplate->m_uiName = "Team_/ Delay a sequential script until the team is no longer contained - partial";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " delay until at least one of them is no longer contained.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_SET_EMOTICON];
+	curTemplate->m_internalName = "TEAM_SET_EMOTICON";
+	curTemplate->m_uiName = "Team_/ Set emoticon for duration (-1.0 permanent, otherwise duration in sec).";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::EMOTICON;
+	curTemplate->m_parameters[2] = Parameter::REAL;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " use ";
+	curTemplate->m_uiStrings[2] = " emoticon for ";
+	curTemplate->m_uiStrings[3] = " seconds.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::NAMED_SET_EMOTICON];
+	curTemplate->m_internalName = "NAMED_SET_EMOTICON";
+	curTemplate->m_uiName = "Unit_/ Set emoticon for duration (-1.0 permanent, otherwise duration in sec).";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::EMOTICON;
+	curTemplate->m_parameters[2] = Parameter::REAL;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " use ";
+	curTemplate->m_uiStrings[2] = " emoticon for ";
+	curTemplate->m_uiStrings[3] = " seconds.";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::OBJECTLIST_ADDOBJECTTYPE];
+	curTemplate->m_internalName = "OBJECTLIST_ADDOBJECTTYPE";
+	curTemplate->m_uiName = "Scripting_/ Object Type List -- Add Object Type.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::OBJECT_TYPE_LIST;
+	curTemplate->m_parameters[1] = Parameter::OBJECT_TYPE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " : add ";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::OBJECTLIST_REMOVEOBJECTTYPE];
+	curTemplate->m_internalName = "OBJECTLIST_REMOVEOBJECTTYPE";
+	curTemplate->m_uiName = "Scripting_/ Object Type List -- Remove Object Type.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::OBJECT_TYPE_LIST;
+	curTemplate->m_parameters[1] = Parameter::OBJECT_TYPE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " : remove ";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::MAP_REVEAL_PERMANENTLY_AT_WAYPOINT];
+	curTemplate->m_internalName = "MAP_REVEAL_PERMANENTLY_AT_WAYPOINT";
+	curTemplate->m_uiName = "Map_/ Reveal map at waypoint -- permanently.";
+	curTemplate->m_numParameters = 4;
+	curTemplate->m_parameters[0] = Parameter::WAYPOINT;
+	curTemplate->m_parameters[1] = Parameter::REAL;
+	curTemplate->m_parameters[2] = Parameter::SIDE;
+	curTemplate->m_parameters[3] = Parameter::REVEALNAME;
+	curTemplate->m_numUiStrings = 5;
+	curTemplate->m_uiStrings[0] = "The map is permanently revealed at ";
+	curTemplate->m_uiStrings[1] = " with a radius of ";
+	curTemplate->m_uiStrings[2] = " for ";
+	curTemplate->m_uiStrings[3] = ". (Afterwards referred to as ";
+	curTemplate->m_uiStrings[4] = ").";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::MAP_UNDO_REVEAL_PERMANENTLY_AT_WAYPOINT];
+	curTemplate->m_internalName = "MAP_UNDO_REVEAL_PERMANENTLY_AT_WAYPOINT";
+	curTemplate->m_uiName = "Map_/ Reveal map at waypoint -- undo permanently.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::REVEALNAME;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " is undone.";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::EVA_SET_ENABLED_DISABLED];
+	curTemplate->m_internalName = "EVA_SET_ENABLED_DISABLED";
+	curTemplate->m_uiName = "Scripting_/ Enable or Disable EVA.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::BOOLEAN;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Set EVA to be enabled ";
+	curTemplate->m_uiStrings[1] = " (False to disable.)";
+
+ 	curTemplate = &m_actionTemplates[ScriptAction::OPTIONS_SET_OCCLUSION_MODE];
+	curTemplate->m_internalName = "OPTIONS_SET_OCCLUSION_MODE";
+	curTemplate->m_uiName = "Scripting_/ Enable or Disable Occlusion (Drawing Behind Buildings).";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::BOOLEAN;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Set Occlusion to be enabled ";
+	curTemplate->m_uiStrings[1] = " (False to disable.)";
+
+	curTemplate = &m_actionTemplates[ScriptAction::OPTIONS_SET_DRAWICON_UI_MODE];
+	curTemplate->m_internalName = "OPTIONS_SET_DRAWICON_UI_MODE";
+	curTemplate->m_uiName = "Scripting_/ Enable or Disable Draw-icon UI.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::BOOLEAN;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Set Draw-icon UI to be enabled ";
+	curTemplate->m_uiStrings[1] = " (False to disable.)";
+
+	curTemplate = &m_actionTemplates[ScriptAction::OPTIONS_SET_PARTICLE_CAP_MODE];
+	curTemplate->m_internalName = "OPTIONS_SET_PARTICLE_CAP_MODE";
+	curTemplate->m_uiName = "Scripting_/ Enable or Disable Particle Cap.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::BOOLEAN;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Set Particle Cap to be enabled ";
+	curTemplate->m_uiStrings[1] = " (False to disable.)";
+
+	curTemplate = &m_actionTemplates[ScriptAction::UNIT_AFFECT_OBJECT_PANEL_FLAGS];
+	curTemplate->m_internalName = "UNIT_AFFECT_OBJECT_PANEL_FLAGS";
+	curTemplate->m_uiName = "Unit_/ Affect flags set on object panel.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::OBJECT_PANEL_FLAG;
+	curTemplate->m_parameters[2] = Parameter::BOOLEAN;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " changes the value of flag ";
+	curTemplate->m_uiStrings[2] = " to ";
+	curTemplate->m_uiStrings[3] = ".";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_AFFECT_OBJECT_PANEL_FLAGS];
+	curTemplate->m_internalName = "TEAM_AFFECT_OBJECT_PANEL_FLAGS";
+	curTemplate->m_uiName = "Team_/ Affect flags set on object panel - all.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::OBJECT_PANEL_FLAG;
+	curTemplate->m_parameters[2] = Parameter::BOOLEAN;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " change the value of flag ";
+	curTemplate->m_uiStrings[2] = " to ";
+	curTemplate->m_uiStrings[3] = ".";
+
+	curTemplate = &m_actionTemplates[ScriptAction::PLAYER_SELECT_SKILLSET];
+	curTemplate->m_internalName = "PLAYER_SELECT_SKILLSET";
+	curTemplate->m_uiName = "Player_/ Set the skillset for a computer player.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::INT;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " uses skillset number ";
+	curTemplate->m_uiStrings[2] = " (1-5).";
+
+	curTemplate = &m_actionTemplates[ScriptAction::SCRIPTING_OVERRIDE_HULK_LIFETIME ];
+	curTemplate->m_internalName = "SCRIPTING_OVERRIDE_HULK_LIFETIME";
+	curTemplate->m_uiName = "Scripting_/ Hulk set override lifetime.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::REAL;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Override hulk lifetime to ";
+	curTemplate->m_uiStrings[1] = " seconds. Negative value reverts to normal behavior.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::NAMED_FACE_NAMED];
+	curTemplate->m_internalName = "NAMED_FACE_NAMED";
+	curTemplate->m_uiName = "Unit_/ Set unit to face another unit.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " begin facing ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::NAMED_FACE_WAYPOINT];
+	curTemplate->m_internalName = "NAMED_FACE_WAYPOINT";
+	curTemplate->m_uiName = "Unit_/ Set unit to face a waypoint.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::WAYPOINT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " begin facing ";
+	
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_FACE_NAMED];
+	curTemplate->m_internalName = "TEAM_FACE_NAMED";
+	curTemplate->m_uiName = "Team_/ Set team to face another unit.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " begin facing ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_FACE_WAYPOINT];
+	curTemplate->m_internalName = "TEAM_FACE_WAYPOINT";
+	curTemplate->m_uiName = "Team_/ Set team to face a waypoint.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::WAYPOINT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " begin facing ";
+	
+	curTemplate = &m_actionTemplates[ScriptAction::COMMANDBAR_REMOVE_BUTTON_OBJECTTYPE];
+	curTemplate->m_internalName = "COMMANDBAR_REMOVE_BUTTON_OBJECTTYPE";
+	curTemplate->m_uiName = "Scripting_/ Remove a command button from an object type.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::COMMAND_BUTTON;
+	curTemplate->m_parameters[1] = Parameter::OBJECT_TYPE;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " is removed from all objects of type ";
+	curTemplate->m_uiStrings[2] = ".";
+
+	curTemplate = &m_actionTemplates[ScriptAction::COMMANDBAR_ADD_BUTTON_OBJECTTYPE_SLOT];
+	curTemplate->m_internalName = "COMMANDBAR_ADD_BUTTON_OBJECTTYPE_SLOT";
+	curTemplate->m_uiName = "Scripting_/ Add a command button to an object type.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::COMMAND_BUTTON;
+	curTemplate->m_parameters[1] = Parameter::OBJECT_TYPE;
+	curTemplate->m_parameters[2] = Parameter::INT;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " is added to all objects of type ";
+	curTemplate->m_uiStrings[2] = " in slot number ";
+	curTemplate->m_uiStrings[3] = " (1-12).";
+
+	curTemplate = &m_actionTemplates[ScriptAction::UNIT_SPAWN_NAMED_LOCATION_ORIENTATION];
+	curTemplate->m_internalName = "UNIT_SPAWN_NAMED_LOCATION_ORIENTATION";
+	curTemplate->m_uiName = "Unit_/ Spawn -- named unit on a team at a position with an orientation.";
+	curTemplate->m_numParameters = 5;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::OBJECT_TYPE;
+	curTemplate->m_parameters[2] = Parameter::TEAM;
+	curTemplate->m_parameters[3] = Parameter::COORD3D;
+	curTemplate->m_parameters[4] = Parameter::ANGLE;
+	curTemplate->m_numUiStrings = 6;
+	curTemplate->m_uiStrings[0] = "Spawn ";
+	curTemplate->m_uiStrings[1] = " of type ";
+	curTemplate->m_uiStrings[2] = " on team ";
+	curTemplate->m_uiStrings[3] = " at position (";
+	curTemplate->m_uiStrings[4] = "), rotated ";
+	curTemplate->m_uiStrings[5] = " .";
+
+	curTemplate = &m_actionTemplates[ScriptAction::PLAYER_AFFECT_RECEIVING_EXPERIENCE];
+	curTemplate->m_internalName = "PLAYER_AFFECT_RECEIVING_EXPERIENCE";
+	curTemplate->m_uiName = "Player_/ Change the modifier to generals experience that a player receives.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::REAL;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " gains experience at ";
+	curTemplate->m_uiStrings[2] = " times the usual rate (0.0 for no gain, 1.0 for normal rate)";
+
+	curTemplate = &m_actionTemplates[ScriptAction::SOUND_SET_VOLUME];
+	curTemplate->m_internalName = "SOUND_SET_VOLUME";
+	curTemplate->m_uiName = "Multimedia_/ Set the current sound volume.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::REAL;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Set the desired sound volume to ";
+	curTemplate->m_uiStrings[1] = "%. (0-100)";
+
+	curTemplate = &m_actionTemplates[ScriptAction::SPEECH_SET_VOLUME];
+	curTemplate->m_internalName = "SPEECH_SET_VOLUME";
+	curTemplate->m_uiName = "Multimedia_/ Set the current speech volume.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::REAL;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Set the desired speech volume to ";
+	curTemplate->m_uiStrings[1] = "%. (0-100)";
+
+	curTemplate = &m_actionTemplates[ScriptAction::OBJECT_ALLOW_BONUSES];
+	curTemplate->m_internalName = "OBJECT_ALLOW_BONUSES";
+	curTemplate->m_uiName = "Map_/ Adjust Object Bonuses based on difficulty.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::BOOLEAN;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Enable Object Bonuses based on difficulty ";
+	curTemplate->m_uiStrings[1] = " (true to enable, false to disable).";
+	
+	curTemplate = &m_actionTemplates[ScriptAction::TEAM_GUARD_IN_TUNNEL_NETWORK];
+	curTemplate->m_internalName = "TEAM_GUARD_IN_TUNNEL_NETWORK";
+	curTemplate->m_uiName = "Team_/ Set to guard - from inside tunnel network.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " Enter and guard from tunnel network.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::LOCALDEFEAT];
+	curTemplate->m_internalName = "LOCALDEFEAT";
+	curTemplate->m_uiName = "Multiplayer_/ Announce local defeat.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Show 'Game Over' window";
+
+	curTemplate = &m_actionTemplates[ScriptAction::VICTORY];
+	curTemplate->m_internalName = "VICTORY";
+	curTemplate->m_uiName = "Multiplayer_/ Announce victory.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Show 'Victorious' window and end game";
+
+	curTemplate = &m_actionTemplates[ScriptAction::DEFEAT];
+	curTemplate->m_internalName = "DEFEAT";
+	curTemplate->m_uiName = "Multiplayer_/ Announce defeat.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Show 'Defeated' window and end game";
+
+	curTemplate = &m_actionTemplates[ScriptAction::RESIZE_VIEW_GUARDBAND];
+	curTemplate->m_internalName = "RESIZE_VIEW_GUARDBAND";
+	curTemplate->m_uiName = "Map_/ Resize view guardband.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::REAL;
+	curTemplate->m_parameters[1] = Parameter::REAL;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Allow bigger objects to be perceived as onscreen near the edge (" ;
+	curTemplate->m_uiStrings[1] = ",";
+	curTemplate->m_uiStrings[2] = ") Width then height, in world units.";
+
+	curTemplate = &m_actionTemplates[ScriptAction::DELETE_ALL_UNMANNED];
+	curTemplate->m_internalName = "DELETE_ALL_UNMANNED";
+	curTemplate->m_uiName = "Scripting_/ Delete all unmanned (sniped) vehicles.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Delete all unmanned (sniped) vehicles." ;
+
+	curTemplate = &m_actionTemplates[ScriptAction::CHOOSE_VICTIM_ALWAYS_USES_NORMAL];
+	curTemplate->m_internalName = "CHOOSE_VICTIM_ALWAYS_USES_NORMAL";
+	curTemplate->m_uiName = "Map_/ Force ChooseVictim to ignore game difficulty and always use Normal setting.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::BOOLEAN;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Force ChooseVictim to ignore game difficulty and always use Normal setting ";
+	curTemplate->m_uiStrings[1] = " (true to enable, false to disable).";
+
+	curTemplate = &m_actionTemplates[ScriptAction::SET_TRAIN_HELD];
+	curTemplate->m_internalName = "SET_TRAIN_HELD";
+	curTemplate->m_uiName = "Unit/ Set a train to stay at a station. TRUE = stay. FALSE = go-ahead.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::BOOLEAN;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " sets its held status to ";
+
+	curTemplate = &m_actionTemplates[ScriptAction::NAMED_SET_EVAC_LEFT_OR_RIGHT];
+	curTemplate->m_internalName = "NAMED_SET_EVAC_LEFT_OR_RIGHT";
+	curTemplate->m_uiName = "Unit/ Set which side of a container (likely a train) you want the riders to exit on.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+  curTemplate->m_parameters[1] = Parameter::LEFT_OR_RIGHT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " will exit its riders on its ";
+ 
+  curTemplate = &m_actionTemplates[ScriptAction::ENABLE_OBJECT_SOUND];
+  curTemplate->m_internalName = "ENABLE_OBJECT_SOUND";
+  curTemplate->m_uiName = "Multimedia_/Sound Effect/Enable object's ambient sound";
+  curTemplate->m_numParameters = 1;
+  curTemplate->m_parameters[0] = Parameter::UNIT;
+  curTemplate->m_numUiStrings = 2;
+  curTemplate->m_uiStrings[0] = "Enable (or trigger) ";
+  curTemplate->m_uiStrings[1] = "'s ambient sound.";
+  
+  curTemplate = &m_actionTemplates[ScriptAction::DISABLE_OBJECT_SOUND];
+  curTemplate->m_internalName = "DISABLE_OBJECT_SOUND";
+  curTemplate->m_uiName = "Multimedia_/Sound Effect/Disable object's ambient sound";
+  curTemplate->m_numParameters = 1;
+  curTemplate->m_parameters[0] = Parameter::UNIT;
+  curTemplate->m_numUiStrings = 2;
+  curTemplate->m_uiStrings[0] = "Disable ";
+  curTemplate->m_uiStrings[1] = "'s ambient sound.";
+  
+
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+
+	/* Recipe for adding a condition:
+			1. In Scripts.h, add an enum element to enum ConditionType just before NUM_ITEMS.
+			2. Go to the end of this section of templates, and create a template.
+			3. Go to ScriptConditions.h and add a protected method.
+			4. Go to ScriptConditions.cpp, and add your enum to the 
+					switch in ScriptConditions::evaluateCondition to call your method in 3 above.
+	*/
+
+	// Set up condition templates.
+	curTemplate = &m_conditionTemplates[Condition::CONDITION_FALSE];
+	curTemplate->m_internalName = "CONDITION_FALSE";
+	curTemplate->m_uiName = "Scripting_/ False.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "False.";
+
+	curTemplate = &m_conditionTemplates[Condition::COUNTER];
+	curTemplate->m_internalName = "COUNTER";
+	curTemplate->m_uiName = "Scripting_/ Counter compared to a value.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::COUNTER;
+	curTemplate->m_parameters[1] = Parameter::COMPARISON;
+	curTemplate->m_parameters[2] = Parameter::INT;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Counter ";
+	curTemplate->m_uiStrings[1] = " IS ";
+	curTemplate->m_uiStrings[2] = " ";
+
+	curTemplate = &m_conditionTemplates[Condition::UNIT_HEALTH];
+	curTemplate->m_internalName = "UNIT_HEALTH";
+	curTemplate->m_uiName = "Unit_/ Unit health % compared to a value.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::COMPARISON;
+	curTemplate->m_parameters[2] = Parameter::INT;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " Health IS ";
+	curTemplate->m_uiStrings[2] = " ";
+	curTemplate->m_uiStrings[3] = " percent.";
+
+	curTemplate = &m_conditionTemplates[Condition::FLAG];
+	curTemplate->m_internalName = "FLAG";
+	curTemplate->m_uiName = "Scripting_/ Flag compared to a value.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::FLAG;
+	curTemplate->m_parameters[1] = Parameter::BOOLEAN;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " IS ";
+
+	curTemplate = &m_conditionTemplates[Condition::TEAM_STATE_IS];
+	curTemplate->m_internalName = "TEAM_STATE_IS";
+	curTemplate->m_uiName = "Team_/ Team state is.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::TEAM_STATE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " state IS ";
+
+	curTemplate = &m_conditionTemplates[Condition::TEAM_STATE_IS_NOT];
+	curTemplate->m_internalName = "TEAM_STATE_IS_NOT";
+	curTemplate->m_uiName = "Team_/ Team state is not.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::TEAM_STATE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " state IS NOT ";
+																										 
+	curTemplate = &m_conditionTemplates[Condition::CONDITION_TRUE];
+	curTemplate->m_internalName = "CONDITION_TRUE";
+	curTemplate->m_uiName = "Scripting_/ True.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "True.";
+
+	curTemplate = &m_conditionTemplates[Condition::TIMER_EXPIRED];
+	curTemplate->m_internalName = "TIMER_EXPIRED";
+	curTemplate->m_uiName = "Scripting_/ Timer expired.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::COUNTER;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Timer ";
+	curTemplate->m_uiStrings[1] = " has expired.";
+
+	curTemplate = &m_conditionTemplates[Condition::PLAYER_ALL_DESTROYED];
+	curTemplate->m_internalName = "PLAYER_ALL_DESTROYED";
+	curTemplate->m_uiName = "Player_/ All destroyed.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "Everything belonging to  ";
+	curTemplate->m_uiStrings[1] = " has been destroyed.";
+
+	curTemplate = &m_conditionTemplates[Condition::PLAYER_ALL_BUILDFACILITIES_DESTROYED];
+	curTemplate->m_internalName = "PLAYER_ALL_BUILDFACILITIES_DESTROYED";
+	curTemplate->m_uiName = "Player_/ All factories destroyed.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = "All factories belonging to  ";
+	curTemplate->m_uiStrings[1] = " have been destroyed.";
+
+
+	curTemplate = &m_conditionTemplates[Condition::TEAM_INSIDE_AREA_PARTIALLY];
+	curTemplate->m_internalName = "TEAM_INSIDE_AREA_PARTIALLY";
+	curTemplate->m_uiName = "Team_/ Team has units in an area.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::TRIGGER_AREA;
+	curTemplate->m_parameters[2] = Parameter::SURFACES_ALLOWED;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+ 	curTemplate->m_uiStrings[1] = " has one or more units in ";
+	curTemplate->m_uiStrings[2] = " (";
+	curTemplate->m_uiStrings[3] = ").";
+
+	curTemplate = &m_conditionTemplates[Condition::NAMED_INSIDE_AREA];
+	curTemplate->m_internalName = "NAMED_INSIDE_AREA";
+	curTemplate->m_uiName = "Unit_/ Unit entered area.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::TRIGGER_AREA;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+ 	curTemplate->m_uiStrings[1] = " is in ";
+	curTemplate->m_uiStrings[2] = " (";
+	curTemplate->m_uiStrings[3] = ").";
+
+
+	curTemplate = &m_conditionTemplates[Condition::TEAM_DESTROYED];
+	curTemplate->m_internalName = "TEAM_DESTROYED";
+	curTemplate->m_uiName = "Team_/ Team is destroyed.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has been destroyed.";
+
+	curTemplate = &m_conditionTemplates[Condition::NAMED_DESTROYED];
+	curTemplate->m_internalName = "NAMED_DESTROYED";
+	curTemplate->m_uiName = "Unit_/ Unit is destroyed.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has been destroyed.";
+
+	curTemplate = &m_conditionTemplates[Condition::NAMED_DYING];
+	curTemplate->m_internalName = "NAMED_DYING";
+	curTemplate->m_uiName = "Unit_/ Unit is dying.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has been killed, but still on screen.";
+
+	curTemplate = &m_conditionTemplates[Condition::NAMED_TOTALLY_DEAD];
+	curTemplate->m_internalName = "NAMED_TOTALLY_DEAD";
+	curTemplate->m_uiName = "Unit_/ Unit is finished dying.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has been killed, and is finished dying.";
+
+	curTemplate = &m_conditionTemplates[Condition::BRIDGE_BROKEN];
+	curTemplate->m_internalName = "BRIDGE_BROKEN";
+	curTemplate->m_uiName = "Unit_/ Bridge is broken.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::BRIDGE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has been broken.";
+
+	curTemplate = &m_conditionTemplates[Condition::BRIDGE_REPAIRED];
+	curTemplate->m_internalName = "BRIDGE_REPAIRED";
+	curTemplate->m_uiName = "Unit_/ Bridge is repaired.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::BRIDGE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has been repaired.";
+
+	curTemplate = &m_conditionTemplates[Condition::NAMED_NOT_DESTROYED];
+	curTemplate->m_internalName = "NAMED_NOT_DESTROYED";
+	curTemplate->m_uiName = "Unit_/ Unit exists and is alive.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " exists and is alive.";
+
+	curTemplate = &m_conditionTemplates[Condition::TEAM_HAS_UNITS];
+	curTemplate->m_internalName = "TEAM_HAS_UNITS";
+	curTemplate->m_uiName = "Team_/ Team has units.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has one or more units.";
+
+	curTemplate = &m_conditionTemplates[Condition::CAMERA_MOVEMENT_FINISHED];
+	curTemplate->m_internalName = "CAMERA_MOVEMENT_FINISHED";
+	curTemplate->m_uiName = "Camera_/ Camera movement finished.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "The camera movement has finished.";
+
+	curTemplate = &m_conditionTemplates[Condition::NAMED_INSIDE_AREA];
+	curTemplate->m_internalName = "NAMED_INSIDE_AREA";
+	curTemplate->m_uiName = "Unit_/ Unit inside an area.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::TRIGGER_AREA;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " is inside ";
+
+	curTemplate = &m_conditionTemplates[Condition::NAMED_OUTSIDE_AREA];
+	curTemplate->m_internalName = "NAMED_OUTSIDE_AREA";
+	curTemplate->m_uiName = "Unit_/ Unit outside an area.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::TRIGGER_AREA;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " is outside ";
+
+	curTemplate = &m_conditionTemplates[Condition::TEAM_INSIDE_AREA_ENTIRELY];
+	curTemplate->m_internalName = "TEAM_INSIDE_AREA_ENTIRELY";
+	curTemplate->m_uiName = "Team_/ Team completely inside an area.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::TRIGGER_AREA;
+	curTemplate->m_parameters[2] = Parameter::SURFACES_ALLOWED;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " is all inside ";
+	curTemplate->m_uiStrings[2] = " (";
+	curTemplate->m_uiStrings[3] = ").";
+
+	curTemplate = &m_conditionTemplates[Condition::TEAM_OUTSIDE_AREA_ENTIRELY];
+	curTemplate->m_internalName = "TEAM_OUTSIDE_AREA_ENTIRELY";
+	curTemplate->m_uiName = "Team_/ Team is completely outside an area.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::TRIGGER_AREA;
+	curTemplate->m_parameters[2] = Parameter::SURFACES_ALLOWED;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " is completely outside ";
+	curTemplate->m_uiStrings[2] = " (";
+	curTemplate->m_uiStrings[3] = ").";
+
+	curTemplate = &m_conditionTemplates[Condition::NAMED_ATTACKED_BY_OBJECTTYPE];
+	curTemplate->m_internalName = "NAMED_ATTACKED_BY_OBJECTTYPE";
+	curTemplate->m_uiName = "Unit_/ Unit is attacked by a specific unit type.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::OBJECT_TYPE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has been attacked by a(n) ";
+
+	curTemplate = &m_conditionTemplates[Condition::TEAM_ATTACKED_BY_OBJECTTYPE];
+	curTemplate->m_internalName = "TEAM_ATTACKED_BY_OBJECTTYPE";
+	curTemplate->m_uiName = "Team_/ Team is attacked by a specific unit type.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::OBJECT_TYPE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has been attacked by a(n) ";
+
+	curTemplate = &m_conditionTemplates[Condition::NAMED_ATTACKED_BY_PLAYER];
+	curTemplate->m_internalName = "NAMED_ATTACKED_BY_PLAYER";
+	curTemplate->m_uiName = "Unit_/ Unit has been attacked by a player.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::SIDE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has been attacked by ";
+
+	curTemplate = &m_conditionTemplates[Condition::TEAM_ATTACKED_BY_PLAYER];
+	curTemplate->m_internalName = "TEAM_ATTACKED_BY_PLAYER";
+	curTemplate->m_uiName = "Team_/ Team has been attacked by a player.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::SIDE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has been attacked by ";
+
+	curTemplate = &m_conditionTemplates[Condition::BUILT_BY_PLAYER];
+	curTemplate->m_internalName = "BUILT_BY_PLAYER";
+	curTemplate->m_uiName = "Player_/ Player has built an object type.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::OBJECT_TYPE;
+	curTemplate->m_parameters[1] = Parameter::SIDE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has been built by ";
+
+	curTemplate = &m_conditionTemplates[Condition::NAMED_CREATED];
+	curTemplate->m_internalName = "NAMED_CREATED";
+	curTemplate->m_uiName = "Unit_/ Unit has been created.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has been created.";
+
+	curTemplate = &m_conditionTemplates[Condition::TEAM_CREATED];
+	curTemplate->m_internalName = "TEAM_CREATED";
+	curTemplate->m_uiName = "Team_/ Team has been created.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has been created.";
+
+	curTemplate = &m_conditionTemplates[Condition::PLAYER_HAS_CREDITS];
+	curTemplate->m_internalName = "PLAYER_HAS_CREDITS";
+	curTemplate->m_uiName = "Player_/ Player has (comparison) to a number of credits.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::INT;
+	curTemplate->m_parameters[1] = Parameter::COMPARISON;
+	curTemplate->m_parameters[2] = Parameter::SIDE;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " is ";
+	curTemplate->m_uiStrings[2] = " the number of credits possessed by ";
+
+	curTemplate = &m_conditionTemplates[Condition::NAMED_DISCOVERED];
+	curTemplate->m_internalName = "NAMED_DISCOVERED";
+	curTemplate->m_uiName = "Player_/ Player has discovered a specific unit.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::SIDE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has been discovered by ";
+
+	curTemplate = &m_conditionTemplates[Condition::NAMED_BUILDING_IS_EMPTY];
+	curTemplate->m_internalName = "NAMED_BUILDING_IS_EMPTY";
+	curTemplate->m_uiName = "Unit_/ A specific building is empty.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+ 	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " is empty.";
+
+	curTemplate = &m_conditionTemplates[Condition::BUILDING_ENTERED_BY_PLAYER];
+	curTemplate->m_internalName = "BUILDING_ENTERED_BY_PLAYER";
+	curTemplate->m_uiName = "Player_/ Player has entered a specific building.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::UNIT;
+ 	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has entered building named ";
+
+	curTemplate = &m_conditionTemplates[Condition::ENEMY_SIGHTED];
+	curTemplate->m_internalName = "ENEMY_SIGHTED";
+	curTemplate->m_uiName = "Unit_/ Unit has sighted a(n) friendly/neutral/enemy unit belonging to a side.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::RELATION;
+	curTemplate->m_parameters[2] = Parameter::SIDE;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " sees a(n) ";
+	curTemplate->m_uiStrings[2] = " unit belonging to ";
+	curTemplate->m_uiStrings[3] = ".";
+
+	curTemplate = &m_conditionTemplates[Condition::TYPE_SIGHTED];
+	curTemplate->m_internalName = "TYPE_SIGHTED";
+	curTemplate->m_uiName = "Unit_/ Unit has sighted a type of unit belonging to a side.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::OBJECT_TYPE;
+	curTemplate->m_parameters[2] = Parameter::SIDE;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " sees a(n) ";
+	curTemplate->m_uiStrings[2] = " belonging to ";
+	curTemplate->m_uiStrings[3] = ".";
+
+	curTemplate = &m_conditionTemplates[Condition::TEAM_DISCOVERED];
+	curTemplate->m_internalName = "TEAM_DISCOVERED";
+	curTemplate->m_uiName = "Player_/ Player has discovered a team.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::SIDE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has been discovered by ";
+
+	curTemplate = &m_conditionTemplates[Condition::MISSION_ATTEMPTS];
+	curTemplate->m_internalName = "MISSION_ATTEMPTS";
+	curTemplate->m_uiName = "Player_/ Player has attempted the mission a number of times.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::COMPARISON;
+	curTemplate->m_parameters[2] = Parameter::INT;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has attempted the mission ";
+	curTemplate->m_uiStrings[2] = " ";
+	curTemplate->m_uiStrings[3] = " times.";
+
+	curTemplate = &m_conditionTemplates[Condition::NAMED_OWNED_BY_PLAYER];
+	curTemplate->m_internalName = "NAMED_OWNED_BY_PLAYER";
+	curTemplate->m_uiName = "Player_/ Player owns the specific Unit.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::SIDE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " is owned by ";
+
+	curTemplate = &m_conditionTemplates[Condition::TEAM_OWNED_BY_PLAYER];
+	curTemplate->m_internalName = "TEAM_OWNED_BY_PLAYER";
+	curTemplate->m_uiName = "Player_/ Player owns a specific team.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::SIDE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " is owned by ";
+
+	curTemplate = &m_conditionTemplates[Condition::PLAYER_HAS_N_OR_FEWER_BUILDINGS];
+	curTemplate->m_internalName = "PLAYER_HAS_N_OR_FEWER_BUILDINGS";
+	curTemplate->m_uiName = "Player_/ Player currently owns N or fewer buildings.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::INT;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " currently owns ";
+	curTemplate->m_uiStrings[2] = " or fewer buildings.";
+
+	curTemplate = &m_conditionTemplates[Condition::PLAYER_HAS_N_OR_FEWER_FACTION_BUILDINGS];
+	curTemplate->m_internalName = "PLAYER_HAS_N_OR_FEWER_FACTION_BUILDINGS";
+	curTemplate->m_uiName = "Player_/ Player currently owns N or fewer faction buildings.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::INT;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " currently owns ";
+	curTemplate->m_uiStrings[2] = " or fewer faction buildings.";
+
+	curTemplate = &m_conditionTemplates[Condition::PLAYER_HAS_POWER];
+	curTemplate->m_internalName = "PLAYER_HAS_POWER";
+	curTemplate->m_uiName = "Player_/ Player's base currently has power.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " buildings are powered.";
+
+	curTemplate = &m_conditionTemplates[Condition::PLAYER_HAS_NO_POWER];
+	curTemplate->m_internalName = "PLAYER_HAS_NO_POWER";
+	curTemplate->m_uiName = "Player_/ Player's base currently has no power.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " buildings are not powered.";
+
+	curTemplate = &m_conditionTemplates[Condition::NAMED_REACHED_WAYPOINTS_END];
+	curTemplate->m_internalName = "NAMED_REACHED_WAYPOINTS_END";
+	curTemplate->m_uiName = "Unit_/ Unit has reached the end of a specific waypoint path.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::WAYPOINT_PATH;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has reached the end of ";
+
+	curTemplate = &m_conditionTemplates[Condition::TEAM_REACHED_WAYPOINTS_END];
+	curTemplate->m_internalName = "TEAM_REACHED_WAYPOINTS_END";
+	curTemplate->m_uiName = "Team_/ Team has reached the end of a specific waypoint path.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::WAYPOINT_PATH;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has reached the end of ";
+
+	curTemplate = &m_conditionTemplates[Condition::NAMED_SELECTED];
+	curTemplate->m_internalName = "NAMED_SELECTED";
+	curTemplate->m_uiName = "Unit_/ Unit currently selected.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " is currently selected.";
+
+	curTemplate = &m_conditionTemplates[Condition::NAMED_ENTERED_AREA];
+	curTemplate->m_internalName = "NAMED_ENTERED_AREA";
+	curTemplate->m_uiName = "Unit_/ Unit enters an area.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::TRIGGER_AREA;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " enters ";
+
+	curTemplate = &m_conditionTemplates[Condition::NAMED_EXITED_AREA];
+	curTemplate->m_internalName = "NAMED_EXITED_AREA";
+	curTemplate->m_uiName = "Unit_/ Unit exits an area.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::TRIGGER_AREA;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " exits ";
+
+	curTemplate = &m_conditionTemplates[Condition::TEAM_ENTERED_AREA_ENTIRELY];
+	curTemplate->m_internalName = "TEAM_ENTERED_AREA_ENTIRELY";
+	curTemplate->m_uiName = "Team_/ Team entirely enters an area.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::TRIGGER_AREA;
+	curTemplate->m_parameters[2] = Parameter::SURFACES_ALLOWED;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " all enter ";
+	curTemplate->m_uiStrings[2] = " (";
+	curTemplate->m_uiStrings[3] = ").";
+
+
+
+	curTemplate = &m_conditionTemplates[Condition::TEAM_ENTERED_AREA_PARTIALLY];
+	curTemplate->m_internalName = "TEAM_ENTERED_AREA_PARTIALLY";
+	curTemplate->m_uiName = "Team_/ One unit enters an area.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::TRIGGER_AREA;
+	curTemplate->m_parameters[2] = Parameter::SURFACES_ALLOWED;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = "One unit from ";
+	curTemplate->m_uiStrings[1] = " enters ";
+	curTemplate->m_uiStrings[2] = " (";
+	curTemplate->m_uiStrings[3] = ").";
+
+	curTemplate = &m_conditionTemplates[Condition::TEAM_EXITED_AREA_ENTIRELY];
+	curTemplate->m_internalName = "TEAM_EXITED_AREA_ENTIRELY";
+	curTemplate->m_uiName = "Team_/ Team entirely exits an area.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::TRIGGER_AREA;
+	curTemplate->m_parameters[2] = Parameter::SURFACES_ALLOWED;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " all exit ";
+	curTemplate->m_uiStrings[2] = " (";
+	curTemplate->m_uiStrings[3] = ").";
+
+	curTemplate = &m_conditionTemplates[Condition::TEAM_EXITED_AREA_PARTIALLY];
+	curTemplate->m_internalName = "TEAM_EXITED_AREA_PARTIALLY";
+	curTemplate->m_uiName = "Team_/ One unit exits an area.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::TRIGGER_AREA;
+	curTemplate->m_parameters[2] = Parameter::SURFACES_ALLOWED;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = "One unit from ";
+	curTemplate->m_uiStrings[1] = " exits ";
+	curTemplate->m_uiStrings[2] = " (";
+	curTemplate->m_uiStrings[3] = ").";
+
+	curTemplate = &m_conditionTemplates[Condition::MULTIPLAYER_ALLIED_VICTORY];
+	curTemplate->m_internalName = "MULTIPLAYER_ALLIED_VICTORY";
+	curTemplate->m_uiName = "Multiplayer_/ Multiplayer allied victory.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "The multiplayer game has ended in victory for the local player and his allies.";
+
+	curTemplate = &m_conditionTemplates[Condition::MULTIPLAYER_ALLIED_DEFEAT];
+	curTemplate->m_internalName = "MULTIPLAYER_ALLIED_DEFEAT";
+	curTemplate->m_uiName = "Multiplayer_/ Multiplayer allied defeat.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "The multiplayer game has ended in defeat for the local player and his allies.";
+
+	curTemplate = &m_conditionTemplates[Condition::MULTIPLAYER_PLAYER_DEFEAT];
+	curTemplate->m_internalName = "MULTIPLAYER_PLAYER_DEFEAT";
+	curTemplate->m_uiName = "Multiplayer_/ Multiplayer local player defeat check.";
+	curTemplate->m_numParameters = 0;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Everything belonging to the local player has been destroyed, but his allies may or may not have been defeated.";
+
+	curTemplate = &m_conditionTemplates[Condition::HAS_FINISHED_VIDEO];
+	curTemplate->m_internalName = "HAS_FINISHED_VIDEO";
+	curTemplate->m_uiName = "Multimedia_/ Video has completed playing.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::MOVIE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has completed playing.";
+
+	curTemplate = &m_conditionTemplates[Condition::HAS_FINISHED_SPEECH];
+	curTemplate->m_internalName = "HAS_FINISHED_SPEECH";
+	curTemplate->m_uiName = "Multimedia_/ Speech has completed playing.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::DIALOG;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has completed playing.";
+
+	curTemplate = &m_conditionTemplates[Condition::HAS_FINISHED_AUDIO];
+	curTemplate->m_internalName = "HAS_FINISHED_AUDIO";
+	curTemplate->m_uiName = "Multimedia_/ Sound has completed playing.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::SOUND;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has completed playing.";
+
+	curTemplate = &m_conditionTemplates[Condition::PLAYER_TRIGGERED_SPECIAL_POWER];
+	curTemplate->m_internalName = "PLAYER_TRIGGERED_SPECIAL_POWER";
+	curTemplate->m_uiName = "Player_/ Player starts using a special power.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::SPECIAL_POWER;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Player ";
+	curTemplate->m_uiStrings[1] = " starts using ";
+	curTemplate->m_uiStrings[2] = ".";
+
+	curTemplate = &m_conditionTemplates[Condition::PLAYER_TRIGGERED_SPECIAL_POWER_FROM_NAMED];
+	curTemplate->m_internalName = "PLAYER_TRIGGERED_SPECIAL_POWER_FROM_NAMED";
+	curTemplate->m_uiName = "Player_/ Player start using a special power from a named unit.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::SPECIAL_POWER;
+	curTemplate->m_parameters[2] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = "Player ";
+	curTemplate->m_uiStrings[1] = " starts using ";
+	curTemplate->m_uiStrings[2] = " from ";
+	curTemplate->m_uiStrings[3] = ".";
+
+	curTemplate = &m_conditionTemplates[Condition::PLAYER_MIDWAY_SPECIAL_POWER];
+	curTemplate->m_internalName = "PLAYER_MIDWAY_SPECIAL_POWER";
+	curTemplate->m_uiName = "Player_/ Player is midway through using a special power.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::SPECIAL_POWER;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Player ";
+	curTemplate->m_uiStrings[1] = " is midway using ";
+	curTemplate->m_uiStrings[2] = ".";
+
+	curTemplate = &m_conditionTemplates[Condition::PLAYER_MIDWAY_SPECIAL_POWER_FROM_NAMED];
+	curTemplate->m_internalName = "PLAYER_MIDWAY_SPECIAL_POWER_FROM_NAMED";
+	curTemplate->m_uiName = "Player_/ Player is midway through using a special power from a named unit.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::SPECIAL_POWER;
+	curTemplate->m_parameters[2] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = "Player ";
+	curTemplate->m_uiStrings[1] = " is midway using ";
+	curTemplate->m_uiStrings[2] = " from ";
+	curTemplate->m_uiStrings[3] = ".";
+
+	curTemplate = &m_conditionTemplates[Condition::PLAYER_COMPLETED_SPECIAL_POWER];
+	curTemplate->m_internalName = "PLAYER_COMPLETED_SPECIAL_POWER";
+	curTemplate->m_uiName = "Player_/ Player completed using a special power.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::SPECIAL_POWER;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Player ";
+	curTemplate->m_uiStrings[1] = " completed using ";
+	curTemplate->m_uiStrings[2] = ".";
+
+	curTemplate = &m_conditionTemplates[Condition::PLAYER_COMPLETED_SPECIAL_POWER_FROM_NAMED];
+	curTemplate->m_internalName = "PLAYER_COMPLETED_SPECIAL_POWER_FROM_NAMED";
+	curTemplate->m_uiName = "Player_/ Player completed using a special power from a named unit.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::SPECIAL_POWER;
+	curTemplate->m_parameters[2] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = "Player ";
+	curTemplate->m_uiStrings[1] = " completed using ";
+	curTemplate->m_uiStrings[2] = " from ";
+	curTemplate->m_uiStrings[3] = ".";
+
+	curTemplate = &m_conditionTemplates[Condition::PLAYER_ACQUIRED_SCIENCE];
+	curTemplate->m_internalName = "PLAYER_ACQUIRED_SCIENCE";
+	curTemplate->m_uiName = "Player_/ Player acquired a Science.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::SCIENCE;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Player ";
+	curTemplate->m_uiStrings[1] = " acquired ";
+	curTemplate->m_uiStrings[2] = ".";
+
+	curTemplate = &m_conditionTemplates[Condition::PLAYER_CAN_PURCHASE_SCIENCE];
+	curTemplate->m_internalName = "PLAYER_CAN_PURCHASE_SCIENCE";
+	curTemplate->m_uiName = "Player_/ Player can purchase a particular Science (has all prereqs & points).";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::SCIENCE;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Player ";
+	curTemplate->m_uiStrings[1] = " can purchase ";
+	curTemplate->m_uiStrings[2] = ".";
+
+	curTemplate = &m_conditionTemplates[Condition::PLAYER_HAS_SCIENCEPURCHASEPOINTS];
+	curTemplate->m_internalName = "PLAYER_HAS_SCIENCEPURCHASEPOINTS";
+	curTemplate->m_uiName = "Player_/ Player has a certain number of Science Purchase Points available.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::INT;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Player ";
+	curTemplate->m_uiStrings[1] = " has at least ";
+	curTemplate->m_uiStrings[2] = " Science Purchase Points available.";
+	
+	curTemplate = &m_conditionTemplates[Condition::NAMED_HAS_FREE_CONTAINER_SLOTS];
+	curTemplate->m_internalName = "NAMED_HAS_FREE_CONTAINER_SLOTS";
+	curTemplate->m_uiName = "Unit_/ Unit has free container slots.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has free container slots.";
+
+	curTemplate = &m_conditionTemplates[Condition::PLAYER_BUILT_UPGRADE];
+	curTemplate->m_internalName = "PLAYER_BUILT_UPGRADE";
+	curTemplate->m_uiName = "Player_/ Player built an upgrade.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::UPGRADE;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = "Player ";
+	curTemplate->m_uiStrings[1] = " built ";
+	curTemplate->m_uiStrings[2] = ".";
+
+	curTemplate = &m_conditionTemplates[Condition::PLAYER_BUILT_UPGRADE_FROM_NAMED];
+	curTemplate->m_internalName = "PLAYER_BUILT_UPGRADE_FROM_NAMED";
+	curTemplate->m_uiName = "Player_/ Player built an upgrade from a named unit.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::UPGRADE;
+	curTemplate->m_parameters[2] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = "Player ";
+	curTemplate->m_uiStrings[1] = " built ";
+	curTemplate->m_uiStrings[2] = " from ";
+	curTemplate->m_uiStrings[3] = ".";
+
+	curTemplate = &m_conditionTemplates[Condition::PLAYER_DESTROYED_N_BUILDINGS_PLAYER];
+	curTemplate->m_internalName = "PLAYER_DESTROYED_N_BUILDINGS_PLAYER";
+	curTemplate->m_uiName = "Player_/ Player destroyed N or more of an opponent's buildings.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::INT;
+	curTemplate->m_parameters[2] = Parameter::SIDE;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = "Player ";
+	curTemplate->m_uiStrings[1] = " destroyed ";
+	curTemplate->m_uiStrings[2] = " or more buildings owned by ";
+	curTemplate->m_uiStrings[3] = ".";
+
+	curTemplate = &m_conditionTemplates[Condition::PLAYER_HAS_OBJECT_COMPARISON];
+	curTemplate->m_internalName = "PLAYER_HAS_OBJECT_COMPARISON";
+	curTemplate->m_uiName = "Player_/ Player has (comparison) unit type.";
+	curTemplate->m_numParameters = 4;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::COMPARISON;
+	curTemplate->m_parameters[2] = Parameter::INT;
+	curTemplate->m_parameters[3] = Parameter::OBJECT_TYPE;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has ";
+	curTemplate->m_uiStrings[2] = " ";
+	curTemplate->m_uiStrings[3] = " unit or structure of type ";
+
+	curTemplate = &m_conditionTemplates[Condition::PLAYER_HAS_COMPARISON_UNIT_TYPE_IN_TRIGGER_AREA];
+	curTemplate->m_internalName = "PLAYER_HAS_COMPARISON_UNIT_TYPE_IN_TRIGGER_AREA";
+	curTemplate->m_uiName = "Player_/ Player has (comparison) unit type in an area.";
+	curTemplate->m_numParameters = 5;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::COMPARISON;
+	curTemplate->m_parameters[2] = Parameter::INT;
+	curTemplate->m_parameters[3] = Parameter::OBJECT_TYPE;
+	curTemplate->m_parameters[4] = Parameter::TRIGGER_AREA;
+	curTemplate->m_numUiStrings = 5;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has ";
+	curTemplate->m_uiStrings[2] = " ";
+	curTemplate->m_uiStrings[3] = " unit or structure of type ";
+	curTemplate->m_uiStrings[4] = " in the ";
+
+	curTemplate = &m_conditionTemplates[Condition::PLAYER_HAS_COMPARISON_UNIT_KIND_IN_TRIGGER_AREA];
+	curTemplate->m_internalName = "PLAYER_HAS_COMPARISON_UNIT_KIND_IN_TRIGGER_AREA";
+	curTemplate->m_uiName = "Player_/ Player has (comparison) kind of unit or structure in an area.";
+	curTemplate->m_numParameters = 5;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::COMPARISON;
+	curTemplate->m_parameters[2] = Parameter::INT;
+	curTemplate->m_parameters[3] = Parameter::KIND_OF_PARAM;
+	curTemplate->m_parameters[4] = Parameter::TRIGGER_AREA	;
+	curTemplate->m_numUiStrings = 5;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has ";
+	curTemplate->m_uiStrings[2] = " ";
+	curTemplate->m_uiStrings[3] = " unit or structure with ";
+	curTemplate->m_uiStrings[4] = " in the ";
+
+	curTemplate = &m_conditionTemplates[Condition::PLAYER_POWER_COMPARE_PERCENT];
+	curTemplate->m_internalName = "PLAYER_POWER_COMPARE_PERCENT";
+	curTemplate->m_uiName = "Player_/ Player has (comparison) percent power supply to consumption.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::COMPARISON;
+	curTemplate->m_parameters[2] = Parameter::INT;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has ";
+	curTemplate->m_uiStrings[2] = " ";
+	curTemplate->m_uiStrings[3] = " percent power supply ratio.";
+
+	curTemplate = &m_conditionTemplates[Condition::PLAYER_EXCESS_POWER_COMPARE_VALUE];
+	curTemplate->m_internalName = "PLAYER_EXCESS_POWER_COMPARE_VALUE";
+	curTemplate->m_uiName = "Player_/ Player has (comparison) kilowatts excess power supply.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::COMPARISON;
+	curTemplate->m_parameters[2] = Parameter::INT;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has ";
+	curTemplate->m_uiStrings[2] = " ";
+	curTemplate->m_uiStrings[3] = " excess kilowatts power supply.";
+
+	curTemplate = &m_conditionTemplates[Condition::UNIT_EMPTIED];
+	curTemplate->m_internalName = "UNIT_EMPTIED";
+	curTemplate->m_uiName = "Unit_/ Unit has emptied its contents.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " emptied its contents.";
+
+	curTemplate = &m_conditionTemplates[Condition::SKIRMISH_SPECIAL_POWER_READY];
+	curTemplate->m_internalName = "SKIRMISH_SPECIAL_POWER_READY";
+	curTemplate->m_uiName = "Skirmish_/ Player's special power is ready to fire.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::SPECIAL_POWER;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " is ready to fire ";
+	curTemplate->m_uiStrings[2] = ".";
+
+	curTemplate = &m_conditionTemplates[Condition::UNIT_HAS_OBJECT_STATUS];
+	curTemplate->m_internalName = "UNIT_HAS_OBJECT_STATUS";
+	curTemplate->m_uiName = "Unit_/ Unit has object status.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::UNIT;
+	curTemplate->m_parameters[1] = Parameter::OBJECT_STATUS;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has ";
+
+	curTemplate = &m_conditionTemplates[Condition::TEAM_ALL_HAS_OBJECT_STATUS];
+	curTemplate->m_internalName = "TEAM_ALL_HAS_OBJECT_STATUS";
+	curTemplate->m_uiName = "Team_/ Team has object status - all.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::OBJECT_STATUS;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has ";
+
+	curTemplate = &m_conditionTemplates[Condition::TEAM_SOME_HAVE_OBJECT_STATUS];
+	curTemplate->m_internalName = "TEAM_SOME_HAVE_OBJECT_STATUS";
+	curTemplate->m_uiName = "Team_/ Team has object status - partial.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::TEAM;
+	curTemplate->m_parameters[1] = Parameter::OBJECT_STATUS;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has ";
+
+	curTemplate = &m_conditionTemplates[Condition::SKIRMISH_VALUE_IN_AREA];
+	curTemplate->m_internalName = "SKIRMISH_VALUE_IN_AREA";
+	curTemplate->m_uiName = "Skirmish Only_/ Player has total value in area.";
+	curTemplate->m_numParameters = 4;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::COMPARISON;
+	curTemplate->m_parameters[2] = Parameter::INT;
+	curTemplate->m_parameters[3] = Parameter::TRIGGER_AREA;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has ";
+	curTemplate->m_uiStrings[2] = " ";
+	curTemplate->m_uiStrings[3] = " within area ";
+
+	curTemplate = &m_conditionTemplates[Condition::SKIRMISH_PLAYER_FACTION];
+	curTemplate->m_internalName = "SKIRMISH_PLAYER_FACTION";
+	curTemplate->m_uiName = "Skirmish_/ Player is faction. - untested";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::FACTION_NAME;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " is ";
+
+	curTemplate = &m_conditionTemplates[Condition::SKIRMISH_SUPPLIES_VALUE_WITHIN_DISTANCE];
+	curTemplate->m_internalName = "SKIRMISH_SUPPLIES_VALUE_WITHIN_DISTANCE";
+	curTemplate->m_uiName = "Skirmish Only_/ Supplies are within specified distance.";
+	curTemplate->m_numParameters = 4;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::REAL;
+	curTemplate->m_parameters[2] = Parameter::TRIGGER_AREA;
+	curTemplate->m_parameters[3] = Parameter::REAL;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has supplies within ";
+	curTemplate->m_uiStrings[2] = " of ";
+	curTemplate->m_uiStrings[3] = " worth at least ";
+
+
+	curTemplate = &m_conditionTemplates[Condition::SKIRMISH_TECH_BUILDING_WITHIN_DISTANCE];
+	curTemplate->m_internalName = "SKIRMISH_TECH_BUILDING_WITHIN_DISTANCE";
+	curTemplate->m_uiName = "Skirmish Only_/ Tech building is within specified distance.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::REAL;
+	curTemplate->m_parameters[2] = Parameter::TRIGGER_AREA;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has a tech building within ";
+	curTemplate->m_uiStrings[2] = " of ";
+
+	curTemplate = &m_conditionTemplates[Condition::SKIRMISH_COMMAND_BUTTON_READY_ALL];
+	curTemplate->m_internalName = "SKIRMISH_COMMAND_BUTTON_READY_ALL";
+	curTemplate->m_uiName = "Skirmish_/ Command Ability is ready - all.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::TEAM;
+	curTemplate->m_parameters[2] = Parameter::COMMANDBUTTON_ALL_ABILITIES;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = "'s ";
+	curTemplate->m_uiStrings[2] = " are ready to use ";
+	curTemplate->m_uiStrings[3] = " (all applicable members).";
+
+	curTemplate = &m_conditionTemplates[Condition::SKIRMISH_COMMAND_BUTTON_READY_PARTIAL];
+	curTemplate->m_internalName = "SKIRMISH_COMMAND_BUTTON_READY_PARTIAL";
+	curTemplate->m_uiName = "Skirmish_/ Command Ability is ready - partial";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::TEAM;
+	curTemplate->m_parameters[2] = Parameter::COMMANDBUTTON_ALL_ABILITIES;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = "'s ";
+	curTemplate->m_uiStrings[2] = " are ready to use ";
+	curTemplate->m_uiStrings[3] = " (at least one member).";
+
+	curTemplate = &m_conditionTemplates[Condition::SKIRMISH_UNOWNED_FACTION_UNIT_EXISTS];
+	curTemplate->m_internalName = "SKIRMISH_UNOWNED_FACTION_UNIT_EXISTS";
+	curTemplate->m_uiName = "Skirmish_/ Unowned faction unit -- comparison.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::COMPARISON;
+	curTemplate->m_parameters[2] = Parameter::INT;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = ". There are ";
+	curTemplate->m_uiStrings[2] = " ";
+	curTemplate->m_uiStrings[3] = " unowned faction units.";
+	
+	
+	curTemplate = &m_conditionTemplates[Condition::SKIRMISH_PLAYER_HAS_PREREQUISITE_TO_BUILD];
+	curTemplate->m_internalName = "SKIRMISH_PLAYER_HAS_PREREQUISITE_TO_BUILD";
+	curTemplate->m_uiName = "Skirmish_/ Player has prerequisites to build an object type.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::OBJECT_TYPE;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " can build ";
+	curTemplate->m_uiStrings[2] = ".";
+	
+	curTemplate = &m_conditionTemplates[Condition::SKIRMISH_PLAYER_HAS_COMPARISON_GARRISONED];
+	curTemplate->m_internalName = "SKIRMISH_PLAYER_HAS_COMPARISON_GARRISONED";
+	curTemplate->m_uiName = "Skirmish_/ Player has garrisoned buildings -- comparison.";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::COMPARISON;
+	curTemplate->m_parameters[2] = Parameter::INT;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has ";
+	curTemplate->m_uiStrings[2] = " ";
+	curTemplate->m_uiStrings[3] = " garrisoned buildings.";
+
+	curTemplate = &m_conditionTemplates[Condition::SKIRMISH_PLAYER_HAS_COMPARISON_CAPTURED_UNITS];
+	curTemplate->m_internalName = "SKIRMISH_PLAYER_HAS_COMPARISON_CAPTURED_UNITS";
+	curTemplate->m_uiName = "Skirmish_/ Player has captured units -- comparison";
+	curTemplate->m_numParameters = 3;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::COMPARISON;
+	curTemplate->m_parameters[2] = Parameter::INT;
+	curTemplate->m_numUiStrings = 4;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has captured ";
+	curTemplate->m_uiStrings[2] = " ";
+	curTemplate->m_uiStrings[3] = " units.";
+
+	curTemplate = &m_conditionTemplates[Condition::SKIRMISH_NAMED_AREA_EXIST];
+	curTemplate->m_internalName = "SKIRMISH_NAMED_AREA_EXIST";
+	curTemplate->m_uiName = "Skirmish_/ Area exists.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::TRIGGER_AREA;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = ". ";
+	curTemplate->m_uiStrings[2] = " exists.";
+	
+	curTemplate = &m_conditionTemplates[Condition::SKIRMISH_PLAYER_HAS_UNITS_IN_AREA];
+	curTemplate->m_internalName = "SKIRMISH_PLAYER_HAS_UNITS_IN_AREA";
+	curTemplate->m_uiName = "Skirmish_/ Player has units in an area";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::TRIGGER_AREA;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has units in ";
+	curTemplate->m_uiStrings[2] = ".";
+
+	curTemplate = &m_conditionTemplates[Condition::SKIRMISH_PLAYER_HAS_BEEN_ATTACKED_BY_PLAYER];
+	curTemplate->m_internalName = "SKIRMISH_PLAYER_HAS_BEEN_ATTACKED_BY_PLAYER";
+	curTemplate->m_uiName = "Skirmish_/ Player has been attacked by player.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::SIDE;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has been attacked by ";
+	curTemplate->m_uiStrings[2] = ".";
+
+	curTemplate = &m_conditionTemplates[Condition::SKIRMISH_PLAYER_IS_OUTSIDE_AREA];
+	curTemplate->m_internalName = "SKIRMISH_PLAYER_IS_OUTSIDE_AREA";
+	curTemplate->m_uiName = "Skirmish_/ Player doesn't have units in an area.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::TRIGGER_AREA;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has doesn't have units in ";
+	curTemplate->m_uiStrings[2] = ".";
+
+	curTemplate = &m_conditionTemplates[Condition::SKIRMISH_PLAYER_HAS_DISCOVERED_PLAYER];
+	curTemplate->m_internalName = "SKIRMISH_PLAYER_HAS_DISCOVERED_PLAYER";
+	curTemplate->m_uiName = "Skirmish_/ Player has discovered another player.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::SIDE;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has discovered ";
+	curTemplate->m_uiStrings[2] = ".";
+
+	curTemplate = &m_conditionTemplates[Condition::MUSIC_TRACK_HAS_COMPLETED];
+	curTemplate->m_internalName = "MUSIC_TRACK_HAS_COMPLETED";
+	curTemplate->m_uiName = "Multimedia_/ Music track has completed some number of times.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::MUSIC;
+	curTemplate->m_parameters[1] = Parameter::INT;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has completed at least ";
+	curTemplate->m_uiStrings[2] = " times. (NOTE: This can only be used to "
+		"start other music. USING THIS SCRIPT IN ANY OTHER WAY WILL CAUSE REPLAYS TO NOT WORK.)";
+
+	curTemplate = &m_conditionTemplates[Condition::SUPPLY_SOURCE_SAFE];
+	curTemplate->m_internalName = "SUPPLY_SOURCE_SAFE";
+	curTemplate->m_uiName = "Skirmish_/ Supply source is safe.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::INT;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " closest supply src with at least ";
+	curTemplate->m_uiStrings[2] = " available resources is SAFE from enemy influence.";
+
+	curTemplate = &m_conditionTemplates[Condition::SUPPLY_SOURCE_ATTACKED];
+	curTemplate->m_internalName = "SUPPLY_SOURCE_ATTACKED";
+	curTemplate->m_uiName = "Skirmish_/ Supply source is attacked.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_numUiStrings = 2;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " supply source is under attack.";
+
+	curTemplate = &m_conditionTemplates[Condition::START_POSITION_IS];
+	curTemplate->m_internalName = "START_POSITION_IS";
+	curTemplate->m_uiName = "Skirmish_/ Start position.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::INT;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " starting position is ";
+	curTemplate->m_uiStrings[2] = " .";
+
+	curTemplate = &m_conditionTemplates[Condition::PLAYER_LOST_OBJECT_TYPE];
+	curTemplate->m_internalName = "PLAYER_LOST_OBJECT_TYPE";
+	curTemplate->m_uiName = "Player_/ Player has lost an object of type.";
+	curTemplate->m_numParameters = 2;
+	curTemplate->m_parameters[0] = Parameter::SIDE;
+	curTemplate->m_parameters[1] = Parameter::OBJECT_TYPE;
+	curTemplate->m_numUiStrings = 3;
+	curTemplate->m_uiStrings[0] = " ";
+	curTemplate->m_uiStrings[1] = " has lost an object of type ";
+	curTemplate->m_uiStrings[2] = " (can be an object type list).";
+
+	curTemplate = &m_actionTemplates[ScriptAction::SHOW_WEATHER];
+	curTemplate->m_internalName = "SHOW_WEATHER";
+	curTemplate->m_uiName = "Map/Environment/Show Weather.";
+	curTemplate->m_numParameters = 1;
+	curTemplate->m_parameters[0] = Parameter::BOOLEAN;
+	curTemplate->m_numUiStrings = 1;
+	curTemplate->m_uiStrings[0] = "Show Weather = ";
+
+	Int i;
+	for (i=0; i<Condition::NUM_ITEMS; i++) {
+		AsciiString str;
+		str.format("[%d]", i);
+		m_conditionTemplates[i].m_uiName.concat(str);	 
+		m_conditionTemplates[i].m_internalNameKey = NAMEKEY(m_conditionTemplates[i].m_internalName);
+	}
+
+	for (i=0; i<ScriptAction::NUM_ITEMS; i++) {
+		AsciiString str;
+		str.format("[%d]", i);
+		m_actionTemplates[i].m_uiName.concat(str);
+		m_actionTemplates[i].m_internalNameKey = NAMEKEY(m_actionTemplates[i].m_internalName);
+	}
+
+
+	reset();
+
+}  // end init
+
+//-------------------------------------------------------------------------------------------------
+/** Reset */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::reset( void )
+{
+	ScriptEngine_forgetSideScripts();		// (G115h)
+	// setting FPS limit in case a script had changed it
+	if (TheGameEngine && TheGlobalData)
+		TheGameEngine->setFramesPerSecondLimit(TheGlobalData->m_framesPerSecondLimit);
+
+	if (TheScriptActions) {
+		TheScriptActions->reset();	 
+	}
+	if (TheScriptConditions) {
+		TheScriptConditions->reset();
+	}
+	m_scriptNameCacheValid = FALSE;
+	m_scriptsByName.clear();
+	m_groupsByName.clear();
+
+	m_numCounters = 1;
+	m_numAttackInfo = 1;
+	m_numFlags = 1;
+	m_flagsByNameValid = FALSE;			// (G56b)
+	m_teamFlagIndicesValid = FALSE;	// (G115v)
+	m_countersByNameValid = FALSE;
+	m_endGameTimer = -1;
+	m_closeWindowTimer = -1;
+
+	m_callingTeam = NULL;
+	m_callingObject = NULL;
+	m_conditionTeam = NULL;
+	m_conditionObject = NULL;
+	m_currentPlayer = NULL;
+	m_skirmishHumanPlayer = NULL;
+	m_frameObjectCountChanged = 0;
+	m_loadedFrameObjectCountChanged = 0;
+	m_hasLoadedFrameObjectCountChanged = FALSE;
+
+	m_shownMPLocalDefeatWindow = FALSE;
+
+	Int i;
+	for (i=0; i<MAX_COUNTERS; i++) {
+		m_counters[i].value = 0;
+		m_counters[i].isCountdownTimer = false;
+		m_counters[i].name.clear();
+	}
+	for (i=0; i<MAX_FLAGS; i++) {
+		m_flags[i].value = false;
+		m_flags[i].name.clear();
+	}
+
+	m_breezeInfo.m_direction = PI/3;
+	m_breezeInfo.m_directionVec.x = Sin(m_breezeInfo.m_direction);
+	m_breezeInfo.m_directionVec.y = Cos(m_breezeInfo.m_direction);
+	m_breezeInfo.m_intensity = 0.07f*PI/4;
+	m_breezeInfo.m_lean = 0.07f*PI/4;
+	m_breezeInfo.m_breezePeriod = LOGICFRAMES_PER_SECOND * 5;
+	m_breezeInfo.m_randomness = 0.2f;
+	m_breezeInfo.m_breezeVersion = 0;
+
+	m_freezeByScript = FALSE;
+	m_inputHeldByScript = FALSE;
+	m_inputHoldKnown = TRUE;		// (G27) a new match: no script holds the controls, and that is known
+	m_inputHeldSinceFrame = 0;
+	m_runWinFrame = 0;
+	m_holdReleases.clear();		// (G28)
+	m_objectsShouldReceiveDifficultyBonus = TRUE;
+	m_ChooseVictimAlwaysUsesNormal = false;
+
+#ifdef SPECIAL_SCRIPT_PROFILING
+#ifdef DEBUG_LOGGING
+	if (m_numFrames > 1) {
+		DEBUG_LOG(("\n***SCRIPT ENGINE STATS %.0f frames:\n", m_numFrames));
+		DEBUG_LOG(("Avg time to update %.3f milisec\n", 1000*m_totalUpdateTime/m_numFrames));
+		DEBUG_LOG(("  Max time to update %.3f miliseconds.\n", m_maxUpdateTime*1000));
+	}
+	m_numFrames=0;
+	m_totalUpdateTime=0;
+	m_maxUpdateTime=0;
+
+	Int numToDump;
+	if (TheSidesList) {
+		for (numToDump=0; numToDump<10; numToDump++) {
+			Real maxTime = 0;
+			Script *maxScript = NULL;
+			/* Run through scripts & set condition team names. */
+			for (i=0; i<TheSidesList->getNumSides(); i++) {
+				ScriptList *pSL = TheSidesList->getSideInfo(i)->getScriptList();
+				if (!pSL) continue;
+				if (pSL == NULL) continue;
+				Script *pScr;
+				for (pScr = pSL->getScript(); pScr; pScr=pScr->getNext()) {
+					if (pScr->getConditionTime()>maxTime) {
+						maxTime = pScr->getConditionTime();
+						maxScript = pScr;
+					}
+				}
+				ScriptGroup *pGroup;
+				for (pGroup = pSL->getScriptGroup(); pGroup; pGroup=pGroup->getNext()) {
+					for (pScr = pGroup->getScript(); pScr; pScr=pScr->getNext()) {
+						if (pScr->getConditionTime()>maxTime) {
+							maxTime = pScr->getConditionTime();
+							maxScript = pScr;
+						}
+					}
+				}
+			}
+			if (maxScript) {
+				DEBUG_LOG(("   SCRIPT %s total time %f seconds,\n        evaluated %d times, avg execution %2.3f msec (Goal less than 0.05)\n",
+					maxScript->getName().str(),
+					maxScript->getConditionTime(), maxScript->getConditionCount(), 1000*maxScript->getConditionTime()/maxScript->getConditionCount()) );
+				maxScript->addToConditionTime(-2*maxTime); // reset to negative.
+			}
+
+		}
+		DEBUG_LOG(("***\n"));
+	}
+#endif
+#endif
+
+	_updateCurrentParticleCap();
+
+	VecSequentialScriptPtrIt seqScriptIt;
+	for (seqScriptIt = m_sequentialScripts.begin(); seqScriptIt != m_sequentialScripts.end(); ) {
+		// the iterator cleanupSequentialScript returns, as every other caller takes it: the one passed in
+		// was erased from the vector (port defect 32's idiom; release builds walked on by accident, since a
+		// vector iterator is a pointer and the next script moves into the erased slot)
+		seqScriptIt = cleanupSequentialScript(seqScriptIt, TRUE);
+	}
+
+	// clear out all the lists of object types that were in the old map.
+	for (AllObjectTypesIt it = m_allObjectTypeLists.begin(); it != m_allObjectTypeLists.end(); it = m_allObjectTypeLists.begin() ) {
+		if (*it) {
+			removeObjectTypes(*it);
+		} else {
+			m_allObjectTypeLists.erase(it);
+		}
+	}
+	DEBUG_ASSERTCRASH( m_allObjectTypeLists.empty() == TRUE, ("ScriptEngine::reset - m_allObjectTypeLists should be empty but is not!\n") );
+
+	// reset all the reveals that have taken place.
+	m_namedReveals.clear();
+	
+	// Clear the named objects list.
+ 	m_namedObjects.clear();
+
+	m_completedVideo.clear();
+	m_testingSpeech.clear();
+	m_testingAudio.clear();
+	m_uiInteractions.clear();
+	for (i=0; i<MAX_PLAYER_COUNT; ++i)
+	{
+		m_triggeredSpecialPowers[i].clear();
+		m_midwaySpecialPowers[i].clear();
+		m_finishedSpecialPowers[i].clear();
+		m_acquiredSciences[i].clear();
+		m_completedUpgrades[i].clear();
+	}
+
+	ScriptList::reset(); // Deletes scripts loaded when the map was loaded.
+
+	// reset the attack priority data
+	for( i = 0; i < MAX_ATTACK_PRIORITIES; ++i )
+		m_attackPriorityInfo[ i ].reset();
+
+	// clear out all of our object counts.
+	for( i = 0; i < MAX_PLAYER_COUNT; ++i )
+		m_objectCounts[i].clear();
+
+	// clear topple directions
+	m_toppleDirections.clear();
+		
+}  // end reset
+
+//-------------------------------------------------------------------------------------------------
+/** newMap */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::newMap( void )
+{
+	ScriptEngine_forgetSideScripts();		// (G115h)
+	// a new map means a new set of scripts, so the name index is stale
+	m_scriptNameCacheValid = FALSE;
+	m_scriptsByName.clear();
+	m_groupsByName.clear();
+
+	m_numCounters = 1;
+	Int i;
+	for (i=0; i<MAX_COUNTERS; i++) {
+		m_counters[i].value = 0;
+		m_counters[i].isCountdownTimer = false;
+		m_counters[i].name.clear();
+	}
+	m_numFlags = 1;
+	for (i=0; i<MAX_FLAGS; i++) {
+		m_flags[i].value = false;
+		m_flags[i].name.clear();
+	}
+	m_flagsByNameValid = FALSE;			// (G56b)
+	m_teamFlagIndicesValid = FALSE;	// (G115v)
+	m_countersByNameValid = FALSE;
+	m_endGameTimer = -1;
+	m_closeWindowTimer = -1;
+	m_runWinFrame = 0;		// 2026-12-03: a new match has not been won
+#ifdef SPECIAL_SCRIPT_PROFILING
+#ifdef DEBUG_LOGGING
+	m_numFrames=0;
+	m_totalUpdateTime=0;
+	m_maxUpdateTime=0;
+#endif
+#endif
+
+	m_completedVideo.clear();
+	m_testingSpeech.clear();
+	m_testingAudio.clear();
+	m_uiInteractions.clear();
+	for (i=0; i<MAX_PLAYER_COUNT; ++i)
+	{
+		m_triggeredSpecialPowers[i].clear();
+		m_midwaySpecialPowers[i].clear();
+		m_finishedSpecialPowers[i].clear();
+		m_acquiredSciences[i].clear();
+		m_completedUpgrades[i].clear();
+	}
+
+	/* Run through scripts & set condition team names. */
+	for (i=0; i<TheSidesList->getNumSides(); i++) {
+		ScriptList *pSL = TheSidesList->getSideInfo(i)->getScriptList();
+		if (!pSL) continue;
+		if (pSL == NULL) continue;
+		Script *pScr;
+		for (pScr = pSL->getScript(); pScr; pScr=pScr->getNext()) {
+			checkConditionsForTeamNames(pScr);
+		}
+		ScriptGroup *pGroup;
+		for (pGroup = pSL->getScriptGroup(); pGroup; pGroup=pGroup->getNext()) {
+			for (pScr = pGroup->getScript(); pScr; pScr=pScr->getNext()) {
+				checkConditionsForTeamNames(pScr);
+			}
+		}
+	}	
+	m_firstUpdate = true;
+	m_askedAheadFor = 0xffffffff;		// (G164)
+	m_askedAheadCount = 0;
+
+	m_fade = FADE_MULTIPLY; //default to a fade in from black.
+	m_curFadeFrame = 0;
+	m_minFade = 1.0f;
+	m_maxFade = 0.0f;
+	m_fadeFramesIncrease = 0;
+	m_fadeFramesHold = 0;
+	m_fadeFramesDecrease = FRAMES_TO_FADE_IN_AT_START;
+	m_curFadeValue = 0.0f;
+
+}  // end newMap
+
+//-------------------------------------------------------------------------------------------------
+/** Update */
+//-------------------------------------------------------------------------------------------------
+DECLARE_PERF_TIMER(ScriptEngine)
+#ifdef DEBUG_LOGGING
+//
+// The frame's worst script.  Filled in by executeScript, read by GameLogic when a frame runs over
+// budget, cleared at the top of every update.
+//
+static Real theWorstScriptMS = 0.0f;
+static AsciiString theWorstScriptName;
+static Real theScriptTotalMS = 0.0f;
+static Int theScriptRunCount = 0;
+
+//
+// update() is billed as "scripts" by GameLogic's slow-frame line, but only a part of it is scripts:
+// it also runs the script actions' and conditions' own per-frame work, walks every team of every
+// player, and steps the sequential scripts.  A map with no scripts at all can still spend twenty
+// milliseconds in here, so the phases are timed separately or there is nothing to go on.
+//
+enum { SCRIPT_PHASE_ACTIONS = 0, SCRIPT_PHASE_CONDITIONS, SCRIPT_PHASE_EVAL, SCRIPT_PHASE_TEAMS,
+			 SCRIPT_PHASE_SEQUENTIAL, SCRIPT_PHASE_COUNT };
+static const char *theScriptPhaseName[ SCRIPT_PHASE_COUNT ] = { "act", "cond", "eval", "teams", "seq" };
+static Real theScriptPhaseMS[ SCRIPT_PHASE_COUNT ];
+static Int64 theScriptPhaseStart = 0;
+
+//
+// The sequential-script step turned out to be the whole of the "scripts" cost on a script-free
+// skirmish map, so it gets counted from the inside: how many entries the list holds, how many times
+// the loop went round, how many AIGroups it built to ask a team whether it is idle, and how long
+// the actions themselves took.
+//
+static Int theSeqCount = 0, theSeqIters = 0, theSeqGroups = 0, theSeqMembers = 0, theSeqActions = 0;
+static Real theSeqGroupMS = 0.0f, theSeqActionMS = 0.0f;
+static Int theSeqWorstAction = -1;
+static Real theSeqWorstActionMS = 0.0f;
+static Int64 theSeqSubStart = 0;
+
+static void seqSubBegin( void )
+{
+	theSeqSubStart = Clock_Ticks();
+}
+
+static Real seqSubEnd( void )
+{
+	Int64 now, freq;
+	now = Clock_Ticks();
+	freq = Clock_Ticks_Per_Second();
+	if( freq < 1 )
+		return 0.0f;
+	return (Real)((double)(now - theSeqSubStart) * 1000.0 / (double)freq);
+}
+#define SEQ_SUB_BEGIN() seqSubBegin()
+#define SEQ_SUB_END(acc) do { (acc) += seqSubEnd(); } while(0)
+#define SEQ_BUMP(c) do { ++(c); } while(0)
+#define SEQ_ADD(c,n) do { (c) += (n); } while(0)
+
+static void scriptPhaseBegin( void )
+{
+	theScriptPhaseStart = Clock_Ticks();
+}
+
+static void scriptPhaseEnd( Int phase )
+{
+	Int64 now, freq;
+	now = Clock_Ticks();
+	freq = Clock_Ticks_Per_Second();
+	if( freq > 0 )
+		theScriptPhaseMS[ phase ] += (Real)((double)(now - theScriptPhaseStart) * 1000.0 / (double)freq);
+}
+#define SCRIPT_PHASE_BEGIN() scriptPhaseBegin()
+#define SCRIPT_PHASE_END(p) scriptPhaseEnd(p)
+
+const char *ScriptEngine::getProfileReport( void )
+{
+	static char report[ 512 ];
+	Int used = sprintf( report, "%d scripts/%.1fms worst '%s' %.1fms |", theScriptRunCount, theScriptTotalMS,
+				 theWorstScriptName.isEmpty() ? "<none>" : theWorstScriptName.str(), theWorstScriptMS );
+	for( Int phase = 0; phase < SCRIPT_PHASE_COUNT; phase++ )
+		used += sprintf( report + used, " %s %.1f", theScriptPhaseName[phase], theScriptPhaseMS[phase] );
+	sprintf( report + used, " | seqlist %d iters %d grp %dx/%.1f (%d members) act %dx/%.1f worstact %d/%.1f",
+					 theSeqCount, theSeqIters, theSeqGroups, theSeqGroupMS, theSeqMembers, theSeqActions, theSeqActionMS,
+					 theSeqWorstAction, theSeqWorstActionMS );
+	return report;
+}
+#else
+const char *ScriptEngine::getProfileReport( void ) { return ""; }
+#define SCRIPT_PHASE_BEGIN()
+#define SCRIPT_PHASE_END(p)
+#define SEQ_SUB_BEGIN()
+#define SEQ_SUB_END(acc)
+#define SEQ_BUMP(c)
+#define SEQ_ADD(c,n)
+#endif
+
+static void ScriptEngine_noteScriptStats( void );		// (G115f) below executeScript
+
+/* (G115h) What ScriptEngine::update runs of each side, kept as one array a side.  It walked every side's scripts and
+	 groups along their links each frame - some 9,800 scripts a frame on Hotstepper with 56 computer players, and asked
+	 each one whether it was active and for this difficulty: 5,000 of them were not active and 2,700 were for another
+	 difficulty, each a cache line of its own in the scripts' pool.  A script for another difficulty than its side's, a
+	 subroutine and a subroutine group never run from here, and none of that changes once a match has started; those
+	 are left out of the array, so they are not touched any more.  Everything else is asked as before, in the same
+	 order, and a group is asked whether it is active once, before its first script, as the walk did.  The array is
+	 made again whenever a side's scripts change (TheScriptStructureVersion: a list set on a side, a script or group
+	 added or taken out - a map's load and a match's start), when the side's difficulty is another, and on every
+	 reset, new map and load. */
+namespace
+{
+	struct SideScriptRange
+	{
+		ScriptGroup *group;		///< NULL: the side's own scripts, outside any group
+		Int begin, end;
+	};
+	struct SideScriptCache
+	{
+		const ScriptList *list;
+		UnsignedInt version;
+		Int difficulty;
+		std::vector< Script * > scripts;
+		std::vector< SideScriptRange > ranges;
+		Int leftOut;					///< (logging) scripts of another difficulty
+		UnsignedInt dueFrom;	///< (G155) where its scripts' places in TheScriptDueFrames begin, one after another
+	};
+	std::vector< SideScriptCache > theSideScriptCaches;
+
+	Bool scriptRunsAt( const Script *script, Int difficulty )
+	{
+		switch( difficulty )
+		{
+			case DIFFICULTY_EASY: return script->isEasy();
+			case DIFFICULTY_NORMAL: return script->isNormal();
+			case DIFFICULTY_HARD: return script->isHard();
+		}
+		return TRUE;
+	}
+
+	void addSideScripts( SideScriptCache &cache, ScriptGroup *group, Script *head )
+	{
+		SideScriptRange range;
+		range.group = group;
+		range.begin = (Int)cache.scripts.size();
+		for( Script *script = head; script; script = script->getNext() )
+		{
+			if( script->isSubroutine() )
+				continue;
+			if( !scriptRunsAt( script, cache.difficulty ) )
+			{
+				++cache.leftOut;
+				continue;
+			}
+			cache.scripts.push_back( script );
+		}
+		range.end = (Int)cache.scripts.size();
+		cache.ranges.push_back( range );
+	}
+
+	const SideScriptCache &sideScriptCache( Int side, ScriptList *list, Int difficulty )
+	{
+		if( (Int)theSideScriptCaches.size() <= side )
+		{
+			theSideScriptCaches.resize( side + 1 );
+			theSideScriptCaches[ side ].list = NULL;
+			theSideScriptCaches[ side ].version = 0;
+		}
+		SideScriptCache &cache = theSideScriptCaches[ side ];
+		if( cache.list != list || cache.version != TheScriptStructureVersion || cache.difficulty != difficulty )
+		{
+			cache.list = list;
+			cache.version = TheScriptStructureVersion;
+			cache.difficulty = difficulty;
+			cache.scripts.clear();
+			cache.ranges.clear();
+			cache.leftOut = 0;
+			addSideScripts( cache, NULL, list->getScript() );
+			for( ScriptGroup *group = list->getScriptGroup(); group; group = group->getNext() )
+			{
+				if( group->isSubroutine() )
+					continue;		// never run from here: the walk skipped it before asking whether it was active
+				addSideScripts( cache, group, group->getScript() );
+			}
+			cache.dueFrom = (UnsignedInt)TheScriptDueFrames.size();		// (G155)
+			for( size_t i = 0; i < cache.scripts.size(); ++i )
+				cache.scripts[ i ]->takeDuePlace();
+		}
+		return cache;
+	}
+}
+
+/// (G115h) every reset, new map and load: the arrays are made again from the lists on the next update
+static void ScriptEngine_forgetSideScripts( void )
+{
+	theSideScriptCaches.clear();
+	TheScriptDueFrames.clear();		// (G155) no script has a place in it now
+	++TheScriptDueMaking;
+	extern void ScriptConditions_forgetTypeParams( void );		// (G115j) ScriptConditions.cpp
+	ScriptConditions_forgetTypeParams();
+}
+
+/// (G155) one script that is due: its conditions as far as asking them will go, and what the first true ones will do
+static UnsignedInt ScriptEngine_readScript( const Script *script, const TCounter *counters, const TFlag *flags )
+{
+	UnsignedInt sum = 0;
+	for( OrCondition *any = script->getOrCondition(); any; any = any->getNextOrCondition() )
+	{
+		Condition *condition = any->getFirstAndCondition();
+		if( condition == NULL )
+			continue;
+		Bool all = TRUE;
+		for( ; condition && all; condition = condition->getNext() )
+		{
+			for( Int p = condition->getNumParameters() - 1; p >= 0; --p )
+				if( condition->getParameter( p ) != NULL )
+					sum += (UnsignedInt)condition->getParameter( p )->getInt();
+			switch( condition->getConditionType() )
+			{
+				case Condition::CONDITION_FALSE: all = FALSE; break;
+				case Condition::CONDITION_TRUE: break;
+				case Condition::FLAG:
+					all = ( condition->getParameter( 1 )->getInt() != 0 ) == ( flags[ condition->getParameter( 0 )->getInt() ].value != 0 );
+					break;
+				case Condition::TIMER_EXPIRED:
+				{
+					const TCounter &timer = counters[ condition->getParameter( 0 )->getInt() ];
+					all = timer.isCountdownTimer && timer.value < 2;		// it counts down before it is asked
+					break;
+				}
+				case Condition::COUNTER:
+				{
+					const Int value = counters[ condition->getParameter( 0 )->getInt() ].value, wanted = condition->getParameter( 2 )->getInt();
+					switch( condition->getParameter( 1 )->getInt() )
+					{
+						case Parameter::LESS_THAN: all = value < wanted; break;
+						case Parameter::LESS_EQUAL: all = value <= wanted; break;
+						case Parameter::EQUAL: all = value == wanted; break;
+						case Parameter::GREATER_EQUAL: all = value >= wanted; break;
+						case Parameter::GREATER: all = value > wanted; break;
+						case Parameter::NOT_EQUAL: all = value != wanted; break;
+						default: all = FALSE; break;
+					}
+					break;
+				}
+				default: all = condition->getCustomData() == 1; break;		// the answer it last gave, where it keeps one
+			}
+		}
+		if( all )
+		{
+			if( script->getAction() != NULL )
+				sum += (UnsignedInt)script->getAction()->getActionType();
+			break;
+		}
+	}
+	return sum;
+}
+
+/* (G164, rules generation 50) What costs most of a tick's scripts, and of the scripts the computer players' teams carry, is a
+	 handful of questions about the units on the map: how many of these has that player, how many of them stand in that area, what
+	 are they worth.  In a big match they are asked anew every time, since every tick makes and loses objects.  Between two ticks
+	 the logic thread has time for them, and nothing on the map changes: every script whose time comes in the next tick is gone
+	 through as far as its flags, counters and timers let it, and what it would ask of these is asked and kept in the condition for
+	 that tick.  Anything else a script asks is asked on its turn.  Made at the same point of the game whoever plays it: at the
+	 end of the work between two ticks, or by the tick itself before it changes anything (after a load). */
+static UnsignedInt TheConditionsAheadTaken = 0;		// logging only
+static Bool ScriptEngine_isAskedAhead( Int type )
+{
+	switch( type )
+	{
+		case Condition::PLAYER_HAS_COMPARISON_UNIT_TYPE_IN_TRIGGER_AREA:
+		case Condition::PLAYER_HAS_COMPARISON_UNIT_KIND_IN_TRIGGER_AREA:
+		case Condition::PLAYER_HAS_OBJECT_COMPARISON:
+		case Condition::SKIRMISH_VALUE_IN_AREA:
+		case Condition::BUILT_BY_PLAYER:
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/* (G203, rules generation 50) What a script asks of a player's purse, power or side is a comparison and is answered on its turn; what
+	 stands behind it is not asked ahead for nothing when it fails as things stand.  Two questions in five were. */
+static Bool ScriptEngine_isPlayersOwn( Int type )
+{
+	switch( type )
+	{
+		case Condition::PLAYER_HAS_CREDITS:
+		case Condition::PLAYER_HAS_POWER:
+		case Condition::PLAYER_HAS_NO_POWER:
+		case Condition::PLAYER_POWER_COMPARE_PERCENT:
+		case Condition::SKIRMISH_PLAYER_FACTION:
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/* (G211) A condition is given its flag's, counter's or timer's slot when it is first asked, and a load forgets all of them.  Asked
+	 ahead before that it read slot 0, which holds nothing: right after a load nearly all did, so other questions were asked ahead
+	 than in the match.  The slot of the name is looked up, if it has one yet; asking ahead gives none out. */
+void ScriptEngine::findSlotAhead( Condition *condition )
+{
+	const Int type = condition->getConditionType();
+	if( ( type != Condition::FLAG && type != Condition::COUNTER && type != Condition::TIMER_EXPIRED ) || condition->getNumParameters() < 1 )
+		return;
+	Parameter *which = condition->getParameter( 0 );
+	if( which == NULL || which->getInt() != 0 )
+		return;
+	const Bool flag = type == Condition::FLAG;
+	NameIndexMap &byName = flag ? m_flagsByName : m_countersByName;
+	Bool &valid = flag ? m_flagsByNameValid : m_countersByNameValid;
+	if( !valid )
+	{
+		byName.clear();
+		for( Int k = 1; k < ( flag ? m_numFlags : m_numCounters ); ++k )
+			byName.insert( NameIndexMap::value_type( flag ? m_flags[ k ].name : m_counters[ k ].name, k ) );		// the first of a name stays
+		valid = TRUE;
+	}
+	NameIndexMap::const_iterator found = byName.find( which->getString() );
+	if( found != byName.end() )
+		which->friend_setInt( found->second );
+}
+
+/// a flag, a counter or a timer as things stand, a timer as it will be once the tick has counted it down
+static Bool ScriptEngine_plainConditionHolds( Condition *condition, const TCounter *counters, const TFlag *flags )
+{
+	switch( condition->getConditionType() )
+	{
+		case Condition::FLAG:
+			return ( condition->getParameter( 1 )->getInt() != 0 ) == ( flags[ condition->getParameter( 0 )->getInt() ].value != 0 );
+		case Condition::TIMER_EXPIRED:
+		{
+			const TCounter &timer = counters[ condition->getParameter( 0 )->getInt() ];
+			return timer.isCountdownTimer && timer.value < 2;
+		}
+		case Condition::COUNTER:
+		{
+			const Int value = counters[ condition->getParameter( 0 )->getInt() ].value, wanted = condition->getParameter( 2 )->getInt();
+			switch( condition->getParameter( 1 )->getInt() )
+			{
+				case Parameter::LESS_THAN: return value < wanted;
+				case Parameter::LESS_EQUAL: return value <= wanted;
+				case Parameter::EQUAL: return value == wanted;
+				case Parameter::GREATER_EQUAL: return value >= wanted;
+				case Parameter::GREATER: return value > wanted;
+				case Parameter::NOT_EQUAL: return value != wanted;
+			}
+			return FALSE;
+		}
+		default:
+			return condition->getConditionType() != Condition::CONDITION_FALSE;
+	}
+}
+
+void ScriptEngine::askScriptAhead( Script *script, Player *player )
+{
+	LatchRestore<Team*> latch( m_callingTeam, NULL );
+	LatchRestore<Player*> latch2( m_currentPlayer, player );
+	const UnsignedInt frame = TheGameLogic->getFrame();
+	const Int who = player ? player->getPlayerIndex() : -1;
+	for( OrCondition *any = script->getOrCondition(); any; any = any->getNextOrCondition() )
+	{
+		Bool all = any->getFirstAndCondition() != NULL, sure = TRUE;
+		for( Condition *condition = any->getFirstAndCondition(); condition && all; condition = condition->getNext() )
+		{
+			const Int type = condition->getConditionType();
+			if( ScriptEngine_isAskedAhead( type ) )
+			{
+				if( !condition->wasAskedAhead( frame, who ) )
+				{
+					condition->setAheadAnswer( frame, who, TheScriptConditions->evaluateCondition( condition ) );
+					++m_askedAheadCount;
+				}
+				all = condition->getAheadAnswer();
+			}
+			else if( type == Condition::FLAG || type == Condition::COUNTER || type == Condition::TIMER_EXPIRED
+					|| type == Condition::CONDITION_TRUE || type == Condition::CONDITION_FALSE )
+			{
+				findSlotAhead( condition );		// (G211)
+				all = ScriptEngine_plainConditionHolds( condition, m_counters, m_flags );
+			}
+			else
+			{
+				sure = FALSE;		// asked on its turn: what comes after it is answered all the same
+				if( ScriptEngine_isPlayersOwn( type ) )
+					all = TheScriptConditions->evaluateCondition( condition );		// (G203) but for these
+			}
+		}
+		if( all && sure )
+			break;		// it is true, whatever the rest says
+	}
+}
+
+void ScriptEngine::askAhead( void )
+{
+	const UnsignedInt frame = TheGameLogic->getFrame();
+	if( m_askedAheadFor == frame )
+		return;
+	m_askedAheadFor = frame;
+	if( TheGameLogic->getRulesGeneration() < RULES_GENERATION_G164 || m_endGameTimer >= 0 || TheSidesList == NULL || ThePlayerList == NULL
+			|| TheScriptConditions == NULL )
+		return;
+#ifdef DEBUG_LOGGING
+	const Int64 started = Clock_Ticks();
+#endif
+	// the sides' scripts, as update() goes through them
+	for( Int i = 0; i < TheSidesList->getNumSides(); ++i )
+	{
+		Player *player = ThePlayerList->getNthPlayer( i );
+		ScriptList *list = TheSidesList->getSideInfo( i )->getScriptList();
+		if( list == NULL )
+			continue;
+		const Int difficulty = player ? (Int)player->getPlayerDifficulty() : (Int)getGlobalDifficulty();
+		const SideScriptCache &cache = sideScriptCache( i, list, difficulty );
+		for( size_t r = 0; r < cache.ranges.size(); ++r )
+		{
+			const SideScriptRange &range = cache.ranges[ r ];
+			if( range.group && !range.group->isActive() )
+				continue;
+			for( Int k = range.begin; k < range.end; ++k )
+				if( TheScriptDueFrames[ cache.dueFrom + k ] <= frame && !firstConditionFails( cache.scripts[ k ] ) )
+					askScriptAhead( cache.scripts[ k ], player );
+		}
+	}
+	// and those the teams carry (Team::updateGenericScripts)
+	for( Int p = 0; p < ThePlayerList->getPlayerCount(); ++p )
+	{
+		const Player::PrototypesWithTeams &teams = ThePlayerList->getNthPlayer( p )->getPrototypesWithTeams();
+		const Bool seesTo = ThePlayerList->getNthPlayer( p )->seesToTeams( 0 );		// (G202)
+		const Bool signal = seesTo || ThePlayerList->getNthPlayer( p )->isTeamSignalUp();		// (G204)
+		for( size_t t = 0; t < teams.size(); ++t )
+		{
+			if( !seesTo && ( ( !signal && !teams[ t ]->asksAlways() ) || !teams[ t ]->hasUrgentScript() ) )
+				continue;
+			for( Int i = 0; i < MAX_GENERIC_SCRIPTS; ++i )
+			{
+				Script *script = NULL;
+				for( DLINK_ITERATOR<Team> team = teams[ t ]->iterate_TeamInstanceList(); !team.done(); team.advance() )
+				{
+					if( !team.cur()->friend_attemptsGenericScript( i ) )
+						continue;
+					if( script == NULL )
+						script = teams[ t ]->getGenericScript( i );
+					if( script == NULL || firstConditionFails( script ) )
+						break;
+					askScriptAhead( script, team.cur()->getControllingPlayer() );
+				}
+			}
+		}
+	}
+#ifdef DEBUG_LOGGING
+	{
+		static UnsignedInt s_lastLine = 0, s_ticks = 0;
+		static Int64 s_time = 0;
+		++s_ticks;
+		s_time += Clock_Ticks() - started;
+		if( frame < s_lastLine )
+			s_lastLine = 0;
+		if( frame >= s_lastLine + 900 )
+		{
+			s_lastLine = frame;
+			DEBUG_LOG(( "CONDITIONS AHEAD frame %u: %.1f asked before each of %u ticks in %.2f ms, %.1f answers taken a tick\n", frame,
+				(Real)m_askedAheadCount / (Real)s_ticks, s_ticks, (Real)( (double)s_time * 1000.0 / (double)Clock_Ticks_Per_Second() / (double)s_ticks ),
+				(Real)TheConditionsAheadTaken / (Real)s_ticks ));
+			s_ticks = 0;
+			s_time = 0;
+			m_askedAheadCount = 0;
+			TheConditionsAheadTaken = 0;
+		}
+	}
+#endif
+}
+
+/* (G155, exact) A tick begins with the scripts, and all they read lies about in memory, fetched a piece at a time: two thirds of
+	 their time is waiting.  So shortly before a tick is handed over the logic thread, which has nothing to do then, goes where they
+	 will go - the scripts that are due, the conditions they will get to, the players' rosters, the teams, the units the sequences
+	 wait for - and it all lies in its own processor's memory when the tick begins.  Nothing is changed and nothing is kept. */
+UnsignedInt ScriptEngine::readAhead( void )
+{
+	UnsignedInt sum = 0;
+	if( m_firstUpdate || m_endGameTimer >= 0 || TheSidesList == NULL || ThePlayerList == NULL || TheScriptDueFrames.empty() )
+		return sum;
+	const UnsignedInt coming = TheGameLogic->getFrame();
+	for( Int i = 0; i < TheSidesList->getNumSides(); ++i )
+	{
+		if( LogicThread::isTickThere() )
+			return sum;		// (G158) no longer ahead of it
+		Player *player = ThePlayerList->getNthPlayer( i );
+		if( player != NULL )
+			sum += player->touchRoster();
+		if( i >= (Int)theSideScriptCaches.size() || theSideScriptCaches[ i ].version != TheScriptStructureVersion )
+			continue;
+		const SideScriptCache &cache = theSideScriptCaches[ i ];
+		for( size_t r = 0; r < cache.ranges.size(); ++r )
+		{
+			const SideScriptRange &range = cache.ranges[ r ];
+			if( range.group && !range.group->isActive() )
+				continue;
+			for( Int k = range.begin; k < range.end; ++k )
+				if( TheScriptDueFrames[ cache.dueFrom + k ] <= coming )
+					sum += firstConditionFails( cache.scripts[ k ] ) ? 1 : ScriptEngine_readScript( cache.scripts[ k ], m_counters, m_flags );
+		}
+	}
+	// PlayerList::updateTeamStates
+	for( Int i = 0; i < ThePlayerList->getPlayerCount(); ++i )
+	{
+		const Player::PrototypesWithTeams &teams = ThePlayerList->getNthPlayer( i )->getPrototypesWithTeams();		// (G160)
+		for( Player::PrototypesWithTeams::const_iterator it = teams.begin(); it != teams.end(); ++it )
+			for( DLINK_ITERATOR<Team> team = (*it)->iterate_TeamInstanceList(); !team.done(); team.advance() )
+				sum += team.cur()->didEnterOrExit() ? 1 : 0;
+	}
+	// evaluateAndProgressAllSequentialScripts
+	for( VecSequentialScriptPtrIt it = m_sequentialScripts.begin(); it != m_sequentialScripts.end(); ++it )
+	{
+		const SequentialScript *sequence = *it;
+		if( sequence == NULL || sequence->m_teamToExecOn == NULL )
+			continue;
+		for( DLINK_ITERATOR<Object> member = sequence->m_teamToExecOn->iterate_TeamMemberList(); !member.done(); member.advance() )
+		{
+			const Object *obj = member.cur();
+			sum += obj->touchForWalks();
+			if( obj->getAI() != NULL && obj->getAI()->isIdle() )
+				++sum;
+		}
+	}
+	return sum;
+}
+
+void ScriptEngine::update( void )
+{
+	USE_PERF_TIMER(ScriptEngine)
+#ifdef SPECIAL_SCRIPT_PROFILING
+#ifdef DEBUG_LOGGING
+	Int64 startTime64;
+	double timeToUpdate=0.0f;
+	Int64 endTime64,freq64;
+	freq64 = Clock_Ticks_Per_Second();//LORENZEN'S NOTE_TO_SELF: USE THIS
+	startTime64 = Clock_Ticks();//LORENZEN'S NOTE_TO_SELF: USE THIS
+/* dump out the named objects table.  For extremely intense debug only.  jba. :P
+	for (VecNamedRequestsIt it = m_namedObjects.begin(); it != m_namedObjects.end(); ++it) {
+		AsciiString name = it->first;
+		Object * obj = it->second;
+		if (obj && obj->getAIUpdateInterface())
+			DEBUG_LOG(("%s=%x('%s'), isDead%d\n", name.str(), obj, obj->getName().str(), obj->getAIUpdateInterface()->isDead()));
+	}
+	DEBUG_LOG(("\n\n"));
+*/
+#endif
+#endif
+#ifdef DEBUG_LOGGING
+	theWorstScriptMS = 0.0f;
+	theWorstScriptName.clear();
+	theScriptTotalMS = 0.0f;
+	theScriptRunCount = 0;
+	for( Int phase = 0; phase < SCRIPT_PHASE_COUNT; phase++ )
+		theScriptPhaseMS[ phase ] = 0.0f;
+	theSeqCount = theSeqIters = theSeqGroups = theSeqMembers = theSeqActions = 0;
+	theSeqGroupMS = theSeqActionMS = theSeqWorstActionMS = 0.0f;
+	theSeqWorstAction = -1;
+#endif
+	if (m_firstUpdate) {
+		createNamedCache();
+		particleEditorUpdate();
+		m_firstUpdate = false;
+	} else {
+		particleEditorUpdate();
+	}
+	
+	if (m_closeWindowTimer>0) {
+		m_closeWindowTimer--;
+		if (m_closeWindowTimer < 1) {
+			TheScriptActions->closeWindows(FALSE); // Close victory or defeat windows.
+		}
+	}
+	if (m_endGameTimer>0) {
+		m_endGameTimer--;
+		if (m_endGameTimer < 1) {
+			// clear out all the game data
+			/*GameMessage *msg =*/ TheMessageStream->appendMessage( GameMessage::MSG_CLEAR_GAME_DATA );
+			//TheScriptActions->closeWindows(FALSE); // Close victory or defeat windows.
+		}
+	}
+	_updateFrameNumber();
+	if (isTimeFrozenDebug()) {
+		st_LastCurrentFrame = st_CurrentFrame - 1;	// Force us to get clean result from CanAppContinue
+		return;
+	}
+
+	if (m_fade!=FADE_NONE) {
+		updateFades(); 
+	}
+
+	if (m_endGameTimer>=0) {
+		return; // we are just timing down 
+	}
+	
+	SCRIPT_PHASE_BEGIN();
+	if (TheScriptActions) {
+		TheScriptActions->update();
+	}
+	SCRIPT_PHASE_END( SCRIPT_PHASE_ACTIONS );
+	SCRIPT_PHASE_BEGIN();
+	if (TheScriptConditions) {
+		TheScriptConditions->update();
+	}
+	SCRIPT_PHASE_END( SCRIPT_PHASE_CONDITIONS );
+	// Update any countdown timers.  They count retail 30 Hz frames, one every other logic frame,
+	// because maps compare a running timer's value with numbers written for 30 Hz ("timer < 1700").
+	Int i;
+	const Bool retailTick = (TheGameLogic->getFrame() % LOGICFRAMES_PER_RETAIL_FRAME) == 0;
+	// Note - counters start at 1.  0 means not assigned.
+	for (i=1; retailTick && i<m_numCounters; i++) {
+		if (m_counters[i].isCountdownTimer) {
+			// If counter has any time left, decrement.  Counters go to -1 and stop.
+			if (m_counters[i].value >= 0) {
+				m_counters[i].value--;
+			}
+		}
+	}
+
+	// Evaluate the scripts.
+	ScriptEngine_noteScriptStats();		// (G115f) logging only
+	SCRIPT_PHASE_BEGIN();
+	if (TheScriptDueFrames.size() > 1000000)
+		ScriptEngine_forgetSideScripts();		// (G155) every making of a side's array takes new places: a map that changes its scripts all the time
+	const UnsignedInt thisFrame = TheGameLogic->getFrame();
+	for (i=0; i<TheSidesList->getNumSides(); i++) {
+		m_currentPlayer = ThePlayerList->getNthPlayer(i);
+		ScriptList *pSL = TheSidesList->getSideInfo(i)->getScriptList();
+		if (!pSL) continue;
+		// (G115h) the side's scripts as an array, those it can never run from here left out (sideScriptCache); the same
+		// scripts asked in the same order, each group asked once whether it is active before its first script
+		const Int difficulty = m_currentPlayer ? (Int)m_currentPlayer->getPlayerDifficulty() : (Int)getGlobalDifficulty();
+		const SideScriptCache &cache = sideScriptCache( i, pSL, difficulty );
+		TheScriptStats[ 0 ] += (UnsignedInt)cache.leftOut;		// (G115f) logging: those left out were the "not this difficulty"
+		TheScriptStats[ 2 ] += (UnsignedInt)cache.leftOut;
+		Script *const *scripts = cache.scripts.empty() ? NULL : &cache.scripts[ 0 ];
+		for (size_t r = 0; r < cache.ranges.size(); ++r) {
+			const SideScriptRange &range = cache.ranges[ r ];
+			if (range.group && !range.group->isActive()) {
+				continue; // Don't execute inactive groups.
+			}
+			for (Int k = range.begin; k < range.end; ++k) {
+				/* (G155, exact) one that is off or waits for a later frame says so here, without being fetched; asked on its turn, as a
+					 script before it may have switched it on or off */
+				enum { SCRIPTS_AHEAD = 12 };
+				if (k + SCRIPTS_AHEAD < range.end && TheScriptDueFrames[ cache.dueFrom + k + SCRIPTS_AHEAD ] <= thisFrame)
+				{
+					SCRIPT_PREFETCH( scripts[ k + SCRIPTS_AHEAD ] );
+					SCRIPT_PREFETCH( (const char *)scripts[ k + SCRIPTS_AHEAD ] + 64 );
+					SCRIPT_PREFETCH( (const char *)scripts[ k + SCRIPTS_AHEAD ] + 128 );
+				}
+				const UnsignedInt due = TheScriptDueFrames[ cache.dueFrom + k ];
+				if (due > thisFrame) {
+					++TheScriptStats[ 0 ];
+					++TheScriptStats[ due == SCRIPT_NOT_DUE ? 1 : 3 ];
+					continue;
+				}
+				executeScript( scripts[ k ] );
+			}
+		}
+		m_currentPlayer = NULL;
+	}
+	SCRIPT_PHASE_END( SCRIPT_PHASE_EVAL );
+	
+	// Reset the entered/exited flag in teams, so the next update sets them 
+	// correctly.  Also, execute any team created scripts.
+	SCRIPT_PHASE_BEGIN();
+	ThePlayerList->updateTeamStates();
+	SCRIPT_PHASE_END( SCRIPT_PHASE_TEAMS );
+
+	// Clear the UI Interaction flags.
+	m_uiInteractions.clear();
+
+	// update all sequential stuff.
+	SCRIPT_PHASE_BEGIN();
+	evaluateAndProgressAllSequentialScripts();
+	SCRIPT_PHASE_END( SCRIPT_PHASE_SEQUENTIAL );
+
+	// Script debugger stuff
+	st_CurrentFrame++;
+	if (st_DebugDLL) { 
+		for (int j = 1; j < m_numCounters; ++j) {
+			_adjustVariable(m_counters[j].name.str(), m_counters[j].value);
+		}
+
+		for (int k = 1; k < m_numFlags; ++k) {
+			_adjustVariable(m_flags[k].name.str(), m_flags[k].value);
+		}
+	}
+#ifdef _DEBUG
+	if (TheGameLogic->getFrame()==0) {
+		for (i=0; i<m_numAttackInfo; i++) {
+			m_attackPriorityInfo[i].dumpPriorityInfo();
+		}
+	}
+#endif
+
+#ifdef SPECIAL_SCRIPT_PROFILING
+#ifdef DEBUG_LOGGING
+	endTime64 = Clock_Ticks();//LORENZEN'S NOTE_TO_SELF: USE THIS
+	timeToUpdate = ((double)(endTime64-startTime64) / (double)(freq64));//LORENZEN'S NOTE_TO_SELF: USE THIS
+	m_numFrames++;
+	m_totalUpdateTime+=timeToUpdate;
+	if (timeToUpdate > m_maxUpdateTime) m_maxUpdateTime = timeToUpdate;
+	m_curUpdateTime = timeToUpdate;
+#endif
+#endif
+	
+#ifdef DO_VTUNE_STUFF
+	_updateVTune();
+#endif
+
+}  // end update
+
+//-------------------------------------------------------------------------------------------------
+/** getStats */
+//-------------------------------------------------------------------------------------------------
+AsciiString ScriptEngine::getStats(Real *curTimePtr, Real *script1Time, Real *script2Time)
+{
+	*curTimePtr = 0;
+	*script1Time = 0;
+	*script2Time = 0;
+	AsciiString msg = "Script Engine Profiling disabled.";
+#ifdef SPECIAL_SCRIPT_PROFILING
+#ifdef DEBUG_LOGGING
+	msg = "#1-";
+	*curTimePtr = (Real)m_curUpdateTime;
+	Int numToDump;
+	Int i;
+	if (TheSidesList) {
+		for (numToDump=0; numToDump<2; numToDump++) {
+			Real maxTime = 0;
+			Script *maxScript = NULL;
+			/* Run through scripts & set condition team names. */
+			for (i=0; i<TheSidesList->getNumSides(); i++) {
+				ScriptList *pSL = TheSidesList->getSideInfo(i)->getScriptList();
+				if (!pSL) continue;
+				if (pSL == NULL) continue;
+				Script *pScr;
+				for (pScr = pSL->getScript(); pScr; pScr=pScr->getNext()) {
+					if (pScr->getCurTime()>maxTime) {
+						maxTime = pScr->getCurTime();
+						maxScript = pScr;
+					}
+				}
+				ScriptGroup *pGroup;
+				for (pGroup = pSL->getScriptGroup(); pGroup; pGroup=pGroup->getNext()) {
+					for (pScr = pGroup->getScript(); pScr; pScr=pScr->getNext()) {
+						if (pScr->getCurTime()>maxTime) {
+							maxTime = pScr->getCurTime();
+							maxScript = pScr;
+						}
+					}
+				}
+			}
+			if (maxScript) {
+				if (numToDump == 0) {
+					*script1Time = maxTime;
+				}	else {
+					*script2Time = maxTime;
+					msg.concat(", #2-");
+				}
+				msg.concat(maxScript->getName());
+				maxScript->setCurTime(0); // reset to 0.
+			}
+		}
+	}
+#endif
+#endif
+	return msg;
+}  // end getStats
+
+//-------------------------------------------------------------------------------------------------
+/** startQuickEndGameTimer */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::startQuickEndGameTimer( void )
+{
+	m_endGameTimer = 1;
+}  // end startQuickEndGameTimer
+
+//-------------------------------------------------------------------------------------------------
+/** 2026-12-03: the input taken away or given back, and the frame it was taken on (getInputHeldSinceFrame) */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::setInputHeldByScript( Bool held )
+{
+	// (G28) a hold that ends: when it was taken, and the frame the player has the controls again - the one after this
+	// tick's, as the client gives them back after the tick (doEnableInput) and the next pass shows that frame
+	if( !held && m_inputHeldByScript )
+	{
+		const UnsignedInt releasedOn = ( TheGameLogic ? TheGameLogic->getFrame() : 0 ) + 1;
+		m_holdReleases.push_back( std::make_pair( m_inputHeldSinceFrame, releasedOn ) );
+		DEBUG_LOG(( "INPUT HOLD: the hold taken on frame %u gives the controls back on frame %u\n", m_inputHeldSinceFrame, releasedOn ));
+	}
+	if( held && !m_inputHeldByScript )
+		m_inputHeldSinceFrame = TheGameLogic ? TheGameLogic->getFrame() : 0;
+	else if( !held )
+		m_inputHeldSinceFrame = 0;
+	m_inputHeldByScript = held;
+	m_inputHoldKnown = TRUE;		// (G27) whatever a load left unknown, the script has said it now
+}
+
+//-------------------------------------------------------------------------------------------------
+/** (G27, 2026-12-11) the hold on the frame of an older save just loaded, as a watched replay saw it there */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::restoreInputHold( Bool held, UnsignedInt sinceFrame )
+{
+	m_inputHeldByScript = held;
+	m_inputHeldSinceFrame = held ? sinceFrame : 0;
+	m_inputHoldKnown = TRUE;
+	TheScriptActions->giveInputHoldToClient( held );
+	DEBUG_LOG(( "INPUT HOLD: frame %u, an older save's hold put back as the watch saw it: %s\n", TheGameLogic ? TheGameLogic->getFrame() : 0,
+		held ? "the script holds the controls" : "the controls are the player's" ));
+}
+
+//-------------------------------------------------------------------------------------------------
+/** (G27) the client given the hold as it stands, when it is known */
+//-------------------------------------------------------------------------------------------------
+Bool ScriptEngine::giveInputHoldToClient( void )
+{
+	if( !m_inputHoldKnown )
+		return FALSE;
+	TheScriptActions->giveInputHoldToClient( m_inputHeldByScript );
+	return TRUE;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** (G28) when the hold taken on that frame gave the controls back, if it has in this match */
+//-------------------------------------------------------------------------------------------------
+Bool ScriptEngine::getHoldRelease( UnsignedInt sinceFrame, UnsignedInt &releaseFrame ) const
+{
+	for( size_t i = m_holdReleases.size(); i > 0; --i )
+	{
+		if( m_holdReleases[ i - 1 ].first == sinceFrame )
+		{
+			releaseFrame = m_holdReleases[ i - 1 ].second;
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** startEndGameTimer */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::startEndGameTimer( void )
+{
+	m_endGameTimer = FRAMES_TO_SHOW_WIN_LOSE_MESSAGE;
+}  // end startEndGameTimer
+
+//-------------------------------------------------------------------------------------------------
+/** startCloseWindowTimer */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::startCloseWindowTimer( void )
+{
+	m_closeWindowTimer = FRAMES_TO_SHOW_WIN_LOSE_MESSAGE;
+}  // end startCloseWindowTimer
+
+//-------------------------------------------------------------------------------------------------
+/** updateFades */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::updateFades( void )
+{
+	m_curFadeFrame++;
+	Int fade = m_curFadeFrame;
+	Real factor;
+	if (fade<=m_fadeFramesIncrease) {
+		factor = (Real)m_curFadeFrame/m_fadeFramesIncrease;
+		m_curFadeValue = m_minFade + factor*(m_maxFade-m_minFade);
+		return;
+	}	
+	fade -= m_fadeFramesIncrease;
+	if (fade<=m_fadeFramesHold) {
+		m_curFadeValue = m_maxFade;
+		return;
+	}
+	fade -= m_fadeFramesHold;
+	if (fade<=m_fadeFramesDecrease) {
+		Int divisor = m_fadeFramesDecrease+1;
+		if (divisor==0) divisor = 1;
+		factor = (Real)fade/divisor;
+		m_curFadeValue = m_maxFade + factor*(m_minFade-m_maxFade);
+		return;
+	}	
+	// time is up.
+	m_fade = FADE_NONE;
+}  // end updateFades
+
+//-------------------------------------------------------------------------------------------------
+/** G38 (2026-12-12): a map's lightning - EA's GC_LaserGeneral (Townes) adds 0.6 of white for 1 + 2 + 2 of its
+	* frames, up to four times a few frames apart - is an add-blend fade of a second or less; a fade a map means to be
+	* seen (a whiteout at a mission's end) runs longer.  Read by the drawing only. */
+//-------------------------------------------------------------------------------------------------
+Bool ScriptEngine::isLightningFlash( void ) const
+{
+	return m_fade == FADE_ADD && m_fadeFramesIncrease + m_fadeFramesHold + m_fadeFramesDecrease <= LOGICFRAMES_PER_SECOND;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** getCurrentPlayer */
+//-------------------------------------------------------------------------------------------------
+Player *ScriptEngine::getCurrentPlayer(void)
+{
+	if (m_currentPlayer==NULL)
+		AppendDebugMessage("***Unexpected NULL player:***", false);
+	return m_currentPlayer;
+}  // end getCurrentPlayer
+
+//-------------------------------------------------------------------------------------------------
+/** clearFlag */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::clearFlag(const AsciiString &name)
+{
+	Int j;
+	// (2026-11-25, the 64 player version) the game's player slots: EA's 16 in a game of up to 16, as before
+	for (j=0; j<ThePlayerList->getPlayerSlotCount(); j++) {
+		AsciiString modName;
+		modName.format("%s%d", name.str(), j);
+		// Note - flags start at 1.  0 means not assigned.
+		Int i;
+		for (i=1; i<m_numFlags; i++) {
+			if ((modName==m_flags[i].name)) {
+				m_flags[i].value = FALSE;
+			}
+		}
+	}
+}  // end clearFlag
+
+//-------------------------------------------------------------------------------------------------
+/** clearTeamFlags */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::clearTeamFlags(void)
+{
+	/* (G115v) every skirmish AI team that starts or breaks up cleared these eight flags by name: each of them for each
+		 of 64 player slots, a made string checked against every flag of the table (0.3% of the logic thread in a 56-AI
+		 match).  The slots those walks would clear are found once and kept until the table changes; clearing the same
+		 slots leaves the same table. */
+	static const char *const s_teamFlagNames[] =
+	{
+		"USA Team is Building",
+		"USA Air Team Is Building",
+		"USA Inf Team Is Building",
+		"China Team is Building",
+		"China Air Team Is Building",
+		"China Inf Team Is Building",
+		"GLA Team is Building",
+		"GLA Inf Team is Building",
+	};
+	const Int slots = ThePlayerList->getPlayerSlotCount();
+	if (!m_teamFlagIndicesValid || m_teamFlagIndicesNumFlags != m_numFlags || m_teamFlagIndicesSlots != slots)
+	{
+		m_teamFlagIndices.clear();
+		for (Int n = 0; n < (Int)( sizeof( s_teamFlagNames ) / sizeof( s_teamFlagNames[0] ) ); ++n)
+		{
+			for (Int j = 0; j < slots; ++j)
+			{
+				AsciiString modName;
+				modName.format("%s%d", s_teamFlagNames[n], j);
+				for (Int i = 1; i < m_numFlags; i++)
+				{
+					if (modName == m_flags[i].name)
+						m_teamFlagIndices.push_back( i );
+				}
+			}
+		}
+		m_teamFlagIndicesValid = TRUE;
+		m_teamFlagIndicesNumFlags = m_numFlags;
+		m_teamFlagIndicesSlots = slots;
+	}
+	for (size_t k = 0; k < m_teamFlagIndices.size(); ++k)
+		m_flags[ m_teamFlagIndices[ k ] ].value = FALSE;
+
+}  // end clearTeamFlags
+
+//-------------------------------------------------------------------------------------------------
+/** getSkirmishEnemyPlayer */
+//-------------------------------------------------------------------------------------------------
+Player *ScriptEngine::getSkirmishEnemyPlayer(void)
+{
+	Bool is_GeneralsChallengeContext = TheCampaignManager->getCurrentCampaign() && TheCampaignManager->getCurrentCampaign()->m_isChallengeCampaign;
+	if (m_currentPlayer) {
+		Player *enemy = m_currentPlayer->getCurrentEnemy();
+		if (enemy==NULL) {
+			// get the human player.
+			Int i;
+			for (i=0; i<ThePlayerList->getPlayerCount(); i++) {
+				enemy = ThePlayerList->getNthPlayer(i);
+				if (/*enemy->isLocalPlayer() &&*/ enemy->getPlayerType()==PLAYER_HUMAN) {
+					if (is_GeneralsChallengeContext && enemy->getPlayerNameKey() == NAMEKEY(THE_PLAYER)) {
+						continue; // In generals challenge, ThePlayer is a dummy player. jba. [8/15/2003]
+					}
+					
+					return enemy;
+				}
+				enemy = NULL;
+			}
+		}
+		return enemy;
+	}
+	DEBUG_CRASH(("No enemy found.  Unexpected but not fatal. jba."));
+	return NULL;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** getPlayerFromAsciiString */
+//-------------------------------------------------------------------------------------------------
+Player *ScriptEngine::getPlayerFromAsciiString(const AsciiString& playerString)
+{
+	Bool is_GeneralsChallengeContext = TheCampaignManager->getCurrentCampaign() && TheCampaignManager->getCurrentCampaign()->m_isChallengeCampaign;
+	if (playerString == LOCAL_PLAYER || (playerString == THE_PLAYER && is_GeneralsChallengeContext))
+		// Designers have built their Generals' Challenge maps, referencing "ThePlayer" meaning the local player.
+		// However, they've also built many of their single player maps with this string, where "ThePlayer" is not intended as an alias.
+		// The keyboard seat, which a playback keeps where the recording had it; the local player there
+		// is the ReplayObserver.  A network game has none and keeps EA's answer.
+		return ThePlayerList->getKeyboardPlayer() ? ThePlayerList->getKeyboardPlayer() : ThePlayerList->getLocalPlayer();
+	if (playerString == THIS_PLAYER)
+		return getCurrentPlayer();
+	else if (playerString == THIS_PLAYER_ENEMY)	{
+		return getSkirmishEnemyPlayer();
+	}
+	else {
+		NameKeyType key = NAMEKEY(playerString);
+		Player *pPlayer = ThePlayerList->findPlayerWithNameKey(key);
+		if (pPlayer!=NULL) {
+			return pPlayer;
+		}
+	}
+	
+	AppendDebugMessage("***Invalid Player name:***", false);
+
+	return NULL;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** getObjectTypeList */
+//-------------------------------------------------------------------------------------------------
+ObjectTypes *ScriptEngine::getObjectTypes(const AsciiString& objectTypeList)
+{
+	AllObjectTypesIt it;
+
+	for (it = m_allObjectTypeLists.begin(); it != m_allObjectTypeLists.end(); ++it) {
+		if ((*it) == NULL) {
+			DEBUG_CRASH(("NULL object type list was unexpected. jkmcd"));
+			continue;
+		}
+
+		if ((*it)->getListName() == objectTypeList) {
+			return (*it);
+		}
+	}
+
+	return NULL;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** doObjectTypeListMaintenance */
+/** If addObject is false, remove the object. If it is true, add the object. */
+/** If the object removed is the last object, then the list is removed as well. */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::doObjectTypeListMaintenance(const AsciiString& objectTypeList, const AsciiString& objectType, Bool addObject)
+{
+	extern UnsignedInt TheObjectTypeListsVersion;		// (G115j) ScriptConditions.cpp: the lists change
+	++TheObjectTypeListsVersion;
+	ObjectTypes *currentObjectTypeVec = getObjectTypes(objectTypeList);
+	
+	if (!currentObjectTypeVec) {
+		ObjectTypes *newVec = newInstance(ObjectTypes)(objectTypeList);
+		m_allObjectTypeLists.push_back(newVec);
+		currentObjectTypeVec = newVec;
+	}
+
+	if (addObject) {
+		currentObjectTypeVec->addObjectType(objectType);	
+	} else {
+		currentObjectTypeVec->removeObjectType(objectType);
+	}
+
+	// Remove it. Its dead Jim.
+	if (currentObjectTypeVec->getListSize() == 0) {
+		removeObjectTypes(currentObjectTypeVec);
+		
+		// Semantic emphasis
+		currentObjectTypeVec = NULL;
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Given a name, return the associated trigger area, or NULL if one doesn't exist.
+Handles skirmish name qualification.  */
+//-------------------------------------------------------------------------------------------------
+PolygonTrigger *ScriptEngine::getQualifiedTriggerAreaByName( AsciiString name )
+{
+	if (name == MY_INNER_PERIMETER || name == MY_OUTER_PERIMETER) {
+		if (m_currentPlayer) {
+			Int ndx = m_currentPlayer->getMpStartIndex()+1;
+			if (name==MY_INNER_PERIMETER) {
+				name.format("%s%d", INNER_PERIMETER, ndx);
+			}	else {
+				name.format("%s%d", OUTER_PERIMETER, ndx);
+			}
+		}	else {
+			return NULL;
+		}
+	} else if (name == ENEMY_INNER_PERIMETER || name == ENEMY_OUTER_PERIMETER) {
+
+		Int mpNdx;
+		mpNdx = -1;
+		if (m_currentPlayer) {
+			Player *enemy = getCurrentPlayer()->getCurrentEnemy();
+			if (enemy) {
+				mpNdx = enemy->getMpStartIndex()+1;
+			}
+		}
+		if (name==ENEMY_INNER_PERIMETER) {
+			name.format("%s%d", INNER_PERIMETER, mpNdx);
+		}	else {
+			name.format("%s%d", OUTER_PERIMETER, mpNdx);
+		}
+	}
+	PolygonTrigger *trig = TheTerrainLogic->getTriggerAreaByName(name);
+	if (trig==NULL) {
+		AsciiString msg = "!!!WARNING!!! Trigger area '";
+		msg.concat(name);
+		msg.concat("' not found.");
+		AppendDebugMessage(msg, TRUE);
+	}
+
+	return trig;
+}
+
+
+
+//-------------------------------------------------------------------------------------------------
+/** getTeamNamed */
+//-------------------------------------------------------------------------------------------------
+Team * ScriptEngine::getTeamNamed(const AsciiString& teamName)
+{
+	Bool is_GeneralsChallengeContext = TheCampaignManager->getCurrentCampaign() && TheCampaignManager->getCurrentCampaign()->m_isChallengeCampaign;
+	if (teamName == TEAM_THE_PLAYER && is_GeneralsChallengeContext)
+		// Designers have built their Generals' Challenge maps, referencing "teamThePlayer" meaning the local player's default (parent) team.
+		// However, they've also built many of their single player maps with this string, where "teamThePlayer" is not intended as an alias.
+		return (ThePlayerList->getKeyboardPlayer() ? ThePlayerList->getKeyboardPlayer() : ThePlayerList->getLocalPlayer())->getDefaultTeam();
+	if (teamName == THIS_TEAM) {
+		if (m_callingTeam) 
+			return m_callingTeam;
+		return m_conditionTeam;
+	}
+	if (m_callingTeam && m_callingTeam->getName() == teamName) {
+		return m_callingTeam;
+	}
+	if (m_conditionTeam && m_conditionTeam->getName() == teamName) {
+		return m_conditionTeam;
+	}
+	TeamPrototype *theTeamProto = TheTeamFactory->findTeamPrototype( teamName );
+	if (theTeamProto == NULL) return NULL;
+	if (theTeamProto->getIsSingleton()) {
+		Team *theTeam = theTeamProto->getFirstItemIn_TeamInstanceList();
+		if (theTeam && theTeam->isActive()) {
+			return theTeam;
+		}
+		return NULL; // team wasn't active.
+	}
+	
+	static int warnCount = 0;
+	if (theTeamProto->countTeamInstances()>1) {
+		if (warnCount<10) {
+			warnCount++;
+			AppendDebugMessage("***Referencing multiple team by unspecific instance:***", false);
+			AppendDebugMessage(teamName, false);
+		}
+	}
+	return theTeamProto->getFirstItemIn_TeamInstanceList();
+}  // end getTeamNamed
+
+//-------------------------------------------------------------------------------------------------
+/** getUnitNamed */
+//-------------------------------------------------------------------------------------------------
+Object * ScriptEngine::getUnitNamed(const AsciiString& unitName)
+{
+	if (unitName == THIS_OBJECT) {
+		if (m_callingObject) {
+			return m_callingObject;
+		}
+		return m_conditionObject;
+	}
+
+	for (VecNamedRequestsIt it = m_namedObjects.begin(); it != m_namedObjects.end(); ++it) {
+		if (unitName == (it->first)) {
+			return it->second;
+		}
+	}
+	return NULL;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** didUnitExist */
+//-------------------------------------------------------------------------------------------------
+Bool ScriptEngine::didUnitExist(const AsciiString& unitName)
+{
+	for (VecNamedRequestsIt it = m_namedObjects.begin(); it != m_namedObjects.end(); ++it) {
+		if (unitName == (it->first)) {
+			return (it->second == NULL);
+		}
+	}
+	return false;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** runScript - Executes a subroutine script, or script group - tests conditions, and executes actions or false actions.  */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::runScript(const AsciiString& scriptName, Team *pThisTeam)
+{
+	if (scriptName.isEmpty()) {
+		return; // no script, just return.
+	}
+	if (scriptName==NONE_STRING) {
+		return; // no script
+	}
+	
+
+	Player *savPlayer = m_currentPlayer;
+//	Team *pSavConditionTeam = m_conditionTeam;
+	LatchRestore<Team *> latch(m_callingTeam, pThisTeam);
+
+	m_conditionTeam = NULL;
+	m_currentPlayer = NULL;
+	if (m_callingTeam) {
+		m_currentPlayer = m_callingTeam->getControllingPlayer();
+	}
+	Script  *pScript = NULL;
+	ScriptGroup *pGroup = findGroup(scriptName);
+	if (pGroup) {
+		if (pGroup->isSubroutine()) {
+			if (pGroup->isActive()) {
+				executeScripts(pGroup->getScript());
+			}
+		}	else {
+				AppendDebugMessage("***Attempting to call script that is not a subroutine:***", false);
+				AppendDebugMessage(scriptName, false);
+				DEBUG_LOG(("Attempting to call script '%s' that is not a subroutine.\n", scriptName.str()));
+		}
+	}	else {
+		pScript = findScript(scriptName);
+		if (pScript != NULL) {
+			if (pScript->isSubroutine()) {
+				executeScript(pScript);
+			} else {
+				AppendDebugMessage("***Attempting to call script that is not a subroutine:***", false);
+				AppendDebugMessage(scriptName, false);
+				DEBUG_LOG(("Attempting to call script '%s' that is not a subroutine.\n", scriptName.str()));
+			}
+		} else {
+			AppendDebugMessage("***Script not defined:***", false);
+			AppendDebugMessage(scriptName, false);
+			DEBUG_LOG(("WARNING: Script '%s' not defined.\n", scriptName.str()));
+		}
+	}
+	// m_callingTeam is restored automatically via LatchRestore
+	m_conditionTeam = m_conditionTeam;
+	m_currentPlayer = savPlayer;
+}  // end runScript
+
+
+//-------------------------------------------------------------------------------------------------
+/** runScript - Executes a subroutine script, or script group - tests conditions, and executes actions or false actions.  */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::runObjectScript(const AsciiString& scriptName, Object *pThisObject)
+{
+	if (scriptName.isEmpty()) {
+		return; // no script, just return.
+	}
+	if (scriptName==NONE_STRING) {
+		return; // no script
+	}
+	Object *pSavCallingObject = m_callingObject;
+	m_callingObject = pThisObject;
+	Script  *pScript = NULL;
+	ScriptGroup *pGroup = findGroup(scriptName);
+	if (pGroup) {
+		if (pGroup->isSubroutine()) {
+			if (pGroup->isActive()) {
+				executeScripts(pGroup->getScript());
+			}
+		}	else {
+				AppendDebugMessage("***Attempting to call script that is not a subroutine:***", false);
+				AppendDebugMessage(scriptName, false);
+				DEBUG_LOG(("Attempting to call script '%s' that is not a subroutine.\n", scriptName.str()));
+		}
+	}	else {
+		pScript = findScript(scriptName);
+		if (pScript != NULL) {
+			if (pScript->isSubroutine()) {
+				executeScript(pScript);
+			} else {
+				AppendDebugMessage("***Attempting to call script that is not a subroutine:***", false);
+				AppendDebugMessage(scriptName, false);
+				DEBUG_LOG(("Attempting to call script '%s' that is not a subroutine.\n", scriptName.str()));
+			}
+		} else {
+			AppendDebugMessage("***Script not defined:***", false);
+			AppendDebugMessage(scriptName, false);
+			DEBUG_LOG(("WARNING: Script '%s' not defined.\n", scriptName.str()));
+		}
+	}
+	m_callingObject = pSavCallingObject;
+}  // end runScript
+
+
+//-------------------------------------------------------------------------------------------------
+/** Allocates a counter, if this name doesn't exist. */
+//-------------------------------------------------------------------------------------------------
+/** (2026-12-19, G90c) The counters or flags a match has room for: EA's 256 for a match of rules from before
+	G90 (its replays and saves play as they did), the tables' whole size for a G90 match, where 64 players fit. */
+static Int scriptTableRoom( Int retail, Int whole )
+{
+	return ( TheGameLogic != NULL && TheGameLogic->getRulesGeneration() >= RULES_GENERATION_G90 ) ? whole : retail;
+}
+
+Int ScriptEngine::allocateCounter( const AsciiString& name)
+{
+	/* (G56b) 2026-12-14: the walk below by name.  A 48-player match's computer players ask for their
+		 counters and flags by name thousands of times a second (a script's parameter keeps the slot it was
+		 given, but a 0 - the full table's answer - is asked for again every time).  The index holds the first
+		 slot of each name, which is what the walk from 1 returned, and the full table's 0. */
+	if (!m_countersByNameValid) {
+		m_countersByName.clear();
+		for (Int k=1; k<m_numCounters; k++)
+			m_countersByName.insert( NameIndexMap::value_type( m_counters[k].name, k ) );		// the first of a name stays
+		m_countersByNameValid = TRUE;
+	}
+	NameIndexMap::const_iterator found = m_countersByName.find( name );
+	if (found != m_countersByName.end())
+		return found->second;
+
+	Int i;
+	const Int most = scriptTableRoom( RETAIL_MAX_COUNTERS, MAX_COUNTERS );		// (G90c)
+	DEBUG_ASSERTCRASH(m_numCounters<most, ("Too many counters, failed to make '%s'.\n", name.str()));
+	if (m_numCounters < most) {
+		m_counters[m_numCounters].name = name;
+		i = m_numCounters;
+		m_numCounters++;
+		REPLAY_TRACE(( "ctr+ %d %s", i, name.str() ));	// (v142) the replay trace
+		m_countersByName.insert( NameIndexMap::value_type( name, i ) );
+		return(i);
+	}
+	// the table is full until the next reset or load, so this name gets the same 0 every time
+	m_countersByName.insert( NameIndexMap::value_type( name, 0 ) );
+	return 0; // Shouldn't ever happen.
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Gets a counter */
+//-------------------------------------------------------------------------------------------------
+const TCounter *ScriptEngine::getCounter(const AsciiString& counterName)
+{
+	Int i;
+	for (i=1; i<m_numCounters; i++)
+	{
+		if (counterName == m_counters[i].name)
+		{
+			return &(m_counters[i]);
+		}
+	}
+	return NULL;
+}
+
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::createNamedMapReveal(const AsciiString& revealName, const AsciiString& waypointName, Real radiusToReveal, const AsciiString& playerName)
+{
+	VecNamedRevealIt it;
+
+	// Will fail if there's already one in existence of the same name.
+	for (it = m_namedReveals.begin(); it != m_namedReveals.end(); ++it) {
+		if (it->m_revealName == revealName) {
+			DEBUG_CRASH(("ScriptEngine::createNamedMapReveal: Attempted to redefine named Reveal '%s', so I won't change it.\n", revealName.str()));
+			return;
+		}
+	}
+
+	NamedReveal reveal;
+	reveal.m_playerName = playerName;
+	reveal.m_radiusToReveal = radiusToReveal;
+	reveal.m_revealName = revealName;
+	reveal.m_waypointName = waypointName;
+
+	m_namedReveals.push_back(reveal);
+}
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::doNamedMapReveal(const AsciiString& revealName)
+{
+	VecNamedRevealIt it;
+
+	NamedReveal *reveal = NULL;
+	for (it = m_namedReveals.begin(); it != m_namedReveals.end(); ++it) {
+		if (it->m_revealName == revealName) {
+			reveal = &(*it);
+			break;
+		}
+	}
+
+	if (!reveal) {
+		return;
+	}
+
+	Waypoint *way = TheTerrainLogic->getWaypointByName(reveal->m_waypointName);
+	if (!way) {
+		return;
+	}
+
+	Player *player = getPlayerFromAsciiString(reveal->m_playerName);
+	if (!player) {
+		return;
+	}
+
+	Coord3D pos;
+	pos = *way->getLocation();
+
+	ThePartitionManager->doShroudReveal(pos.x, pos.y, reveal->m_radiusToReveal, player->getPlayerMask());
+}
+
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::undoNamedMapReveal(const AsciiString& revealName)
+{
+	VecNamedRevealIt it;
+
+	NamedReveal *reveal = NULL;
+	for (it = m_namedReveals.begin(); it != m_namedReveals.end(); ++it) {
+		if (it->m_revealName == revealName) {
+			reveal = &(*it);
+			break;
+		}
+	}
+
+	if (!reveal) {
+		return;
+	}
+
+	Waypoint *way = TheTerrainLogic->getWaypointByName(reveal->m_waypointName);
+	if (!way) {
+		return;
+	}
+
+	Player *player = getPlayerFromAsciiString(reveal->m_playerName);
+	if (!player) {
+		return;
+	}
+
+	Coord3D pos;
+	pos = *way->getLocation();
+
+	ThePartitionManager->undoShroudReveal(pos.x, pos.y, reveal->m_radiusToReveal, player->getPlayerMask());
+}
+
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::removeNamedMapReveal(const AsciiString& revealName)
+{
+	VecNamedRevealIt it;
+	
+	for (it = m_namedReveals.begin(); it != m_namedReveals.end(); ++it) {
+		if (it->m_revealName == revealName) {
+			m_namedReveals.erase(it);
+			return;
+		}
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Allocates a flag, if this name doesn't exist. */
+//-------------------------------------------------------------------------------------------------
+Int ScriptEngine::allocateFlag( const AsciiString& name)
+{
+	// (G56b) the walk from 1 by name, as allocateCounter's: the first slot of the name, or the full table's 0
+	if (!m_flagsByNameValid) {
+		m_flagsByName.clear();
+		for (Int k=1; k<m_numFlags; k++)
+			m_flagsByName.insert( NameIndexMap::value_type( m_flags[k].name, k ) );		// the first of a name stays
+		m_flagsByNameValid = TRUE;
+	}
+	NameIndexMap::const_iterator found = m_flagsByName.find( name );
+	if (found != m_flagsByName.end())
+		return found->second;
+
+	Int i;
+	// Note - flags start at 1.  0 means not assigned.
+	const Int most = scriptTableRoom( RETAIL_MAX_FLAGS, MAX_FLAGS );		// (G90c)
+	DEBUG_ASSERTCRASH(m_numFlags < most, ("Too many flags, failed to make '%s'..\n", name.str()));
+	if (m_numFlags < most) {
+		m_flags[m_numFlags].name = name;
+		i = m_numFlags;
+		m_numFlags++;
+		m_flagsByName.insert( NameIndexMap::value_type( name, i ) );
+		return(i);
+	}
+	// the table is full until the next reset or load, so this name gets the same 0 every time
+	m_flagsByName.insert( NameIndexMap::value_type( name, 0 ) );
+	return 0; // Shouldn't ever happen.
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Locates a group by name. */
+//-------------------------------------------------------------------------------------------------
+ScriptGroup  *ScriptEngine::findGroup(const AsciiString& name)
+{
+	if (!m_scriptNameCacheValid) {
+		buildScriptNameCache();
+	}
+	ScriptGroupNameMap::const_iterator it = m_groupsByName.find(name);
+	return (it != m_groupsByName.end()) ? it->second : 0; // Shouldn't ever happen.
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Indexes every script and script group in TheSidesList by name.  Insert-if-absent, walked in
+ * exactly the order the old linear searches used, so a duplicated name still resolves to the same
+ * script it always did. */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::buildScriptNameCache( void )
+{
+	m_scriptsByName.clear();
+	m_groupsByName.clear();
+	m_scriptNameCacheValid = TRUE;
+
+	for (Int i=0; i<TheSidesList->getNumSides(); i++) {
+		ScriptList *pSL = TheSidesList->getSideInfo(i)->getScriptList();
+		if (pSL==NULL) continue;
+		Script *pScr;
+		for (pScr = pSL->getScript(); pScr; pScr=pScr->getNext()) {
+			m_scriptsByName.insert(std::make_pair(pScr->getName(), pScr));
+		}
+		ScriptGroup *pGroup;
+		for (pGroup = pSL->getScriptGroup(); pGroup; pGroup=pGroup->getNext()) {
+			m_groupsByName.insert(std::make_pair(pGroup->getName(), pGroup));
+			for (pScr = pGroup->getScript(); pScr; pScr=pScr->getNext()) {
+				m_scriptsByName.insert(std::make_pair(pScr->getName(), pScr));
+			}
+		}
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Locates a script by name. */
+//-------------------------------------------------------------------------------------------------
+Script  *ScriptEngine::findScript(const AsciiString& name)
+{
+	if (!m_scriptNameCacheValid) {
+		buildScriptNameCache();
+	}
+	ScriptNameMap::const_iterator it = m_scriptsByName.find(name);
+	return (it != m_scriptsByName.end()) ? it->second : 0; // Shouldn't ever happen.
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Evaluates a counter condition */
+//-------------------------------------------------------------------------------------------------
+Bool ScriptEngine::evaluateCounter( Condition *pCondition )
+{
+	DEBUG_ASSERTCRASH(pCondition->getNumParameters() >= 3, ("Not enough parameters.\n"));
+	DEBUG_ASSERTCRASH(pCondition->getConditionType() == Condition::COUNTER, ("Wrong condition.\n"));
+	Int counterNdx = pCondition->getParameter(0)->getInt();
+	if (counterNdx == 0) {
+		counterNdx = allocateCounter(pCondition->getParameter(0)->getString());
+		pCondition->getParameter(0)->friend_setInt(counterNdx);
+	}
+	Int value = pCondition->getParameter(2)->getInt();
+	switch (pCondition->getParameter(1)->getInt()) {
+		case Parameter::LESS_THAN: return m_counters[counterNdx].value < value;
+		case Parameter::LESS_EQUAL: return m_counters[counterNdx].value <= value;
+		case Parameter::EQUAL: return m_counters[counterNdx].value == value;
+		case Parameter::GREATER_EQUAL: return m_counters[counterNdx].value >= value;
+		case Parameter::GREATER: return m_counters[counterNdx].value > value;
+		case Parameter::NOT_EQUAL: return m_counters[counterNdx].value != value;
+	}
+	return false;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Sets a counter. */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::setCounter( ScriptAction *pAction )
+{
+	DEBUG_ASSERTCRASH(pAction->getNumParameters() >= 2, ("Not enough parameters.\n"));
+	Int counterNdx = pAction->getParameter(0)->getInt();
+	if (counterNdx == 0) {
+		counterNdx = allocateCounter(pAction->getParameter(0)->getString());
+		pAction->getParameter(0)->friend_setInt(counterNdx);
+	}
+	Int value = pAction->getParameter(1)->getInt();
+	m_counters[counterNdx].value = value;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Sets a fade. */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::setFade( ScriptAction *pAction )
+{
+#if defined(_DEBUG) || defined(_INTERNAL)
+	if (TheGlobalData->m_disableCameraFade)
+	{
+		m_fade = FADE_NONE;
+		return;
+	}
+#endif
+
+	DEBUG_ASSERTCRASH(pAction->getNumParameters() >= 5, ("Not enough parameters.\n"));
+	switch (pAction->getActionType()) {
+		default:	m_fade = FADE_NONE; return;
+		case ScriptAction::CAMERA_FADE_ADD: m_fade = FADE_ADD; break;
+		case ScriptAction::CAMERA_FADE_SUBTRACT: m_fade = FADE_SUBTRACT; break;
+		case ScriptAction::CAMERA_FADE_SATURATE: m_fade = FADE_SATURATE; break;
+		case ScriptAction::CAMERA_FADE_MULTIPLY: m_fade = FADE_MULTIPLY; break;
+	}
+	m_curFadeFrame = 0;
+	m_minFade = pAction->getParameter(0)->getReal();
+	m_maxFade = pAction->getParameter(1)->getReal();
+	// the map's frame counts are 30 Hz frames
+	m_fadeFramesIncrease = ConvertRetailFrames(pAction->getParameter(2)->getInt());
+	m_fadeFramesHold = ConvertRetailFrames(pAction->getParameter(3)->getInt());
+	m_fadeFramesDecrease = ConvertRetailFrames(pAction->getParameter(4)->getInt());
+	m_curFadeValue = m_minFade;
+	if( m_fadeFramesIncrease == 0 )
+	{
+		updateFades();
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Sets a counter. */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::setSway( ScriptAction *pAction )
+{
+	DEBUG_ASSERTCRASH(pAction->getNumParameters() >= 5, ("Not enough parameters.\n"));
+	++m_breezeInfo.m_breezeVersion;
+	m_breezeInfo.m_direction = pAction->getParameter(0)->getReal();
+	m_breezeInfo.m_directionVec.x = Sin(m_breezeInfo.m_direction);
+	m_breezeInfo.m_directionVec.y = Cos(m_breezeInfo.m_direction);
+	m_breezeInfo.m_intensity = pAction->getParameter(1)->getReal();
+	m_breezeInfo.m_lean = pAction->getParameter(2)->getReal();
+	// 30 Hz frames in the map; the period is a Short, so clamp before it narrows
+	Int breezePeriod = ConvertRetailFrames(pAction->getParameter(3)->getInt());
+	if (breezePeriod > SHRT_MAX)
+		breezePeriod = SHRT_MAX;
+	if (breezePeriod < 1)
+		breezePeriod = 1;
+	m_breezeInfo.m_breezePeriod = (Short)breezePeriod;
+	m_breezeInfo.m_randomness = pAction->getParameter(4)->getReal();
+
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Adds to a counter. */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::addCounter( ScriptAction *pAction )
+{
+	DEBUG_ASSERTCRASH(pAction->getNumParameters() >= 2, ("Not enough parameters.\n"));
+	Int value = pAction->getParameter(0)->getInt();
+	Int counterNdx = pAction->getParameter(1)->getInt();
+	if (counterNdx == 0) {
+		counterNdx = allocateCounter(pAction->getParameter(1)->getString());
+		pAction->getParameter(1)->friend_setInt(counterNdx);
+	}
+	m_counters[counterNdx].value += value;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Subtracts from a counter. */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::subCounter( ScriptAction *pAction )
+{
+	DEBUG_ASSERTCRASH(pAction->getNumParameters() >= 2, ("Not enough parameters.\n"));
+	Int value = pAction->getParameter(0)->getInt();
+	Int counterNdx = pAction->getParameter(1)->getInt();
+	if (counterNdx == 0) {
+		counterNdx = allocateCounter(pAction->getParameter(1)->getString());
+		pAction->getParameter(1)->friend_setInt(counterNdx);
+	}
+	m_counters[counterNdx].value -= value;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Evaluates a flag */
+//-------------------------------------------------------------------------------------------------
+Bool ScriptEngine::evaluateFlag( Condition *pCondition )
+{
+	DEBUG_ASSERTCRASH(pCondition->getNumParameters() >= 2, ("Not enough parameters.\n"));
+	DEBUG_ASSERTCRASH(pCondition->getConditionType() == Condition::FLAG, ("Wrong condition.\n"));
+	Int flagNdx = pCondition->getParameter(0)->getInt();
+	if (flagNdx == 0) {
+		flagNdx = allocateFlag(pCondition->getParameter(0)->getString());
+		pCondition->getParameter(0)->friend_setInt(flagNdx);
+	}
+	Int value = pCondition->getParameter(1)->getInt();
+	Bool boolVal = (value!=0);
+	Bool boolFlag = (m_flags[flagNdx].value != 0);
+	
+	if (boolVal == boolFlag) {
+		return true;
+	}
+
+	for (ListAsciiStringIt it = m_uiInteractions.begin(); it != m_uiInteractions.end(); ++it) {
+		if (it->compare(pCondition->getParameter(0)->getString()) == 0) {
+			// just return. This flag will be cleared up at the end of the ScriptEngine::update() call
+			return true;
+		}
+	}
+	return false;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Sets a flag */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::setFlag( ScriptAction *pAction )
+{
+	DEBUG_ASSERTCRASH(pAction->getNumParameters() >= 2, ("Not enough parameters.\n"));
+	Int flagNdx = pAction->getParameter(0)->getInt();
+	if (flagNdx == 0) {
+		flagNdx = allocateFlag(pAction->getParameter(0)->getString());
+		pAction->getParameter(0)->friend_setInt(flagNdx);
+	}
+	Bool value = pAction->getParameter(1)->getInt();
+	m_flags[flagNdx].value = value;
+}
+
+
+
+//-------------------------------------------------------------------------------------------------
+/** Finds a named attack info.  Note - may return null. */
+//-------------------------------------------------------------------------------------------------
+AttackPriorityInfo * ScriptEngine::findAttackInfo(const AsciiString& name, Bool addIfNotFound)
+{
+	// Note - m_attackPriorityInfo[0] is the default info, with an empty name.
+	Int i;
+	for (i=1; i<m_numAttackInfo; i++) {
+		if (m_attackPriorityInfo[i].getName() == name) {
+			return &m_attackPriorityInfo[i];
+		}
+	}
+	if (addIfNotFound && m_numAttackInfo<MAX_ATTACK_PRIORITIES) {
+		m_attackPriorityInfo[m_numAttackInfo].friend_setName(name);
+		m_numAttackInfo++;
+		return &m_attackPriorityInfo[m_numAttackInfo-1];
+	}
+	return NULL;
+}
+
+/// Attack priority stuff.
+//-------------------------------------------------------------------------------------------------
+/** Returns the default attack priority info.  Never returns null. */
+//-------------------------------------------------------------------------------------------------
+const AttackPriorityInfo *ScriptEngine::getDefaultAttackInfo(void)
+{
+	// Note - m_attackPriorityInfo[0] is the default info, with an empty name.
+	return &m_attackPriorityInfo[0];
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Returns the named attack info, if non-existent returns default attack priority info.  
+		Never returns null. */
+//-------------------------------------------------------------------------------------------------
+const AttackPriorityInfo *ScriptEngine::getAttackInfo(const AsciiString& name)
+{
+	Int i;
+	for (i=1; i<m_numAttackInfo; i++) {
+		if (m_attackPriorityInfo[i].getName() == name) {
+			return &m_attackPriorityInfo[i];
+		}
+	}
+	// Note - m_attackPriorityInfo[0] is the default info, with an empty name.
+	return &m_attackPriorityInfo[0];
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Sets an Attack Priority Set value for a thing */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::setPriorityThing( ScriptAction *pAction )
+{
+	DEBUG_ASSERTCRASH(pAction->getNumParameters() >= 3, ("Not enough parameters.\n"));
+	
+	AsciiString typeArgument = pAction->getParameter(1)->getString();
+
+	// Our argument could be an individual type, or a list name.
+	const ObjectTypes *types = TheScriptEngine->getObjectTypes(typeArgument);
+	if( !types ) 
+	{
+		// Lookup failed, so it is just a single type
+
+		const ThingTemplate *thingTemplate;
+		// get thing template based from map object name
+		thingTemplate = TheThingFactory->findTemplate(typeArgument);
+		if (thingTemplate==NULL) {
+			AppendDebugMessage("***Attempting to set attack priority on an invalid thing:***", false);
+			AppendDebugMessage(pAction->getParameter(0)->getString(), false);
+			return;
+		}
+		AttackPriorityInfo *info = findAttackInfo(pAction->getParameter(0)->getString(), true);
+		if (info==NULL) {
+			AppendDebugMessage("***Error allocating attack priority set - fix or raise limit. ***", false);
+			return;
+		}
+		// DEBUG LOGGING
+//		AsciiString debug = "Set the priority on ";
+//		debug.concat(thingTemplate->getName().str());
+//		debug.concat(" to ");
+//		char intBuffer[16];
+//		itoa(pAction->getParameter(2)->getInt(), intBuffer, 10);
+//		debug.concat(intBuffer);
+//		AppendDebugMessage(debug, false);
+		// END DEBUGGING LOGGING
+		info->setPriority(thingTemplate, pAction->getParameter(2)->getInt());
+
+		return;
+	}
+	else 
+	{
+		// Found a list by this name, so we have a bunch of things
+
+		for( Int typeIndex = 0; typeIndex < types->getListSize(); typeIndex ++ )
+		{
+			AsciiString thisTypeName = types->getNthInList(typeIndex);
+			const ThingTemplate *thisType = TheThingFactory->findTemplate(thisTypeName);
+			if (thisType==NULL) {
+				AppendDebugMessage("***Attempting to set attack priority on an invalid thing:***", false);
+				AppendDebugMessage(pAction->getParameter(0)->getString(), false);
+				return;
+			}
+			AttackPriorityInfo *info = findAttackInfo(pAction->getParameter(0)->getString(), true);
+			if (info==NULL) {
+				AppendDebugMessage("***Error allocating attack priority set - fix or raise limit. ***", false);
+				return;
+			}
+			// DEBUG LOGGING
+//			AsciiString debug = "Set the priority on ";
+//			debug.concat(thisType->getName().str());
+//			debug.concat(" to ");
+//			char intBuffer[16];
+//			itoa(pAction->getParameter(2)->getInt(), intBuffer, 10);
+//			debug.concat(intBuffer);
+//			AppendDebugMessage(debug, false);
+			// END DEBUGGING LOGGING
+			info->setPriority(thisType, pAction->getParameter(2)->getInt());
+		}
+
+		return;
+	}
+
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Sets an Attack Priority Set value for all things of a particular kind. */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::setPriorityKind( ScriptAction *pAction )
+{
+	DEBUG_ASSERTCRASH(pAction->getNumParameters() >= 3, ("Not enough parameters.\n"));
+	AttackPriorityInfo *info = findAttackInfo(pAction->getParameter(0)->getString(), true);
+	if (info==NULL) {
+		AppendDebugMessage("***Error allocating attack priority set - fix or raise limit. ***", false);
+		return;
+	}
+	KindOfType kind = (KindOfType)pAction->getParameter(1)->getInt();
+	Int priority = pAction->getParameter(2)->getInt();
+	const ThingTemplate *tTemplate;
+	for( tTemplate = TheThingFactory->firstTemplate();
+			 tTemplate;
+			 tTemplate = tTemplate->friend_getNextTemplate() )
+	{
+				 if (tTemplate->isKindOf(kind)) {
+					 info->setPriority(tTemplate, priority);
+				 }
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Sets an Attack Priority Set default value. */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::setPriorityDefault( ScriptAction *pAction )
+{
+	DEBUG_ASSERTCRASH(pAction->getNumParameters() >= 2, ("Not enough parameters.\n"));
+	AttackPriorityInfo *info = findAttackInfo(pAction->getParameter(0)->getString(), true);
+	if (info==NULL) {
+		AppendDebugMessage("***Error allocating attack priority set - fix or raise limit. ***", false);
+		return;
+	}
+	info->friend_setDefaultPriority(pAction->getParameter(1)->getInt());
+}
+
+//-------------------------------------------------------------------------------------------------
+Int ScriptEngine::getObjectCount(Int playerIndex, const AsciiString& objectTypeName) const
+{
+	if (!ThePlayerList->getNthPlayer(playerIndex)->isPlayerActive()) {
+		// Inactive players should always pretend they have 0 objects.
+		return 0;
+	}
+
+	const ObjectTypeCount &ocm = m_objectCounts[playerIndex];
+
+	ObjectTypeCount::const_iterator it = ocm.find(objectTypeName);
+	if (it == ocm.end()) {
+		return 0;
+	}
+
+	return it->second;
+}
+
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::setObjectCount(Int playerIndex, const AsciiString& objectTypeName, Int newCount)
+{
+	// Don't really need inactive player checks here.
+	
+	ObjectTypeCount &ocm = m_objectCounts[playerIndex];
+	ocm[objectTypeName] = newCount;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Removes an object types list from the list owned by the script engine, and then deletes the */
+/**	associated item. */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::removeObjectTypes(ObjectTypes *typesToRemove)
+{
+	extern UnsignedInt TheObjectTypeListsVersion;		// (G115j)
+	++TheObjectTypeListsVersion;
+	if (typesToRemove == NULL) {
+		return;
+	}
+
+	AllObjectTypesIt it = std::find(m_allObjectTypeLists.begin(), m_allObjectTypeLists.end(), typesToRemove);
+
+	if (it == m_allObjectTypeLists.end()) {
+		// Debug crash maybe?
+		return;
+	}
+
+	// delete it.
+	typesToRemove->deleteInstance();
+
+	// remove it from the main array of stuff
+	m_allObjectTypeLists.erase(it);
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Evaluates a timer */
+//-------------------------------------------------------------------------------------------------
+Bool ScriptEngine::evaluateTimer( Condition *pCondition )
+{
+	DEBUG_ASSERTCRASH(pCondition->getNumParameters() >= 1, ("Not enough parameters.\n"));
+	DEBUG_ASSERTCRASH(pCondition->getConditionType() == Condition::TIMER_EXPIRED, ("Wrong condition.\n"));
+	Int counterNdx = pCondition->getParameter(0)->getInt();
+	if (counterNdx == 0) {
+		counterNdx = allocateCounter(pCondition->getParameter(0)->getString());
+		pCondition->getParameter(0)->friend_setInt(counterNdx);
+	}
+	if (!m_counters[counterNdx].isCountdownTimer) {
+		return false; // Timer hasn't been started yet.
+	}
+	Int value = m_counters[counterNdx].value;
+	// Timers decrement down to -1.
+	return (value < 1);
+}
+
+/** Seconds to timer frames.  Script timers count retail 30 Hz frames (see update), and this is
+	* retail's own msec-to-frames sum, so a timer holds the number EA's maps compare it with. */
+static Int retailTimerFrames( Real seconds )
+{
+	return REAL_TO_INT_CEIL( seconds * 1000.0f * ((Real)RETAIL_LOGICFRAMES_PER_SECOND / (Real)MSEC_PER_SECOND) );
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Starts a timer. */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::setTimer( ScriptAction *pAction, Bool millisecondTimer, Bool random )
+{
+	DEBUG_ASSERTCRASH(pAction->getNumParameters() >= 2, ("Not enough parameters.\n"));
+	Int counterNdx = pAction->getParameter(0)->getInt();
+	if (counterNdx == 0) {
+		counterNdx = allocateCounter(pAction->getParameter(0)->getString());
+		pAction->getParameter(0)->friend_setInt(counterNdx);
+	}
+	if (millisecondTimer) {
+		Real value = pAction->getParameter(1)->getReal();
+		if (random) {
+			Real randomValue = pAction->getParameter(2)->getReal();
+			value = GameLogicRandomValue(value, randomValue);
+		}
+		m_counters[counterNdx].value = retailTimerFrames(value);
+	} else {
+		Int value = pAction->getParameter(1)->getInt();
+		if (random) {
+			Int randomValue = pAction->getParameter(2)->getInt();
+			value = GameLogicRandomValue(value, randomValue);
+		}
+		m_counters[counterNdx].value = value;	// 30 Hz frames in the map, and timers tick at 30 Hz
+	}
+	m_counters[counterNdx].isCountdownTimer = true;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Stops a timer. */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::pauseTimer( ScriptAction *pAction )
+{
+	DEBUG_ASSERTCRASH(pAction->getNumParameters() >= 1, ("Not enough parameters.\n"));
+	Int counterNdx = pAction->getParameter(0)->getInt();
+	if (counterNdx == 0) {
+		counterNdx = allocateCounter(pAction->getParameter(0)->getString());
+		pAction->getParameter(0)->friend_setInt(counterNdx);
+	}
+	m_counters[counterNdx].isCountdownTimer = false;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Restarts a timer. */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::restartTimer( ScriptAction *pAction )
+{
+	DEBUG_ASSERTCRASH(pAction->getNumParameters() >= 1, ("Not enough parameters.\n"));
+	Int counterNdx = pAction->getParameter(0)->getInt();
+	if (counterNdx == 0) {
+		counterNdx = allocateCounter(pAction->getParameter(0)->getString());
+		pAction->getParameter(0)->friend_setInt(counterNdx);
+	}
+	if (m_counters[counterNdx].value > 0) {
+		m_counters[counterNdx].isCountdownTimer = true;
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
+/** adjusts a timer. */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::adjustTimer( ScriptAction *pAction, Bool millisecondTimer, Bool add)
+{
+	DEBUG_ASSERTCRASH(pAction->getNumParameters() >= 2, ("Not enough parameters.\n"));
+	Int counterNdx = pAction->getParameter(1)->getInt();
+	if (counterNdx == 0) {
+		counterNdx = allocateCounter(pAction->getParameter(1)->getString());
+		pAction->getParameter(1)->friend_setInt(counterNdx);
+	}
+	if (millisecondTimer) {
+		Real value = pAction->getParameter(0)->getReal();
+		if (!add)
+			value = -value;
+		m_counters[counterNdx].value += retailTimerFrames(value);
+	} else {
+		Int value = pAction->getParameter(0)->getInt();
+		if (!add)
+			value = -value;
+		m_counters[counterNdx].value += value;
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Enables a script or group. */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::enableScript( ScriptAction *pAction )
+{
+	DEBUG_ASSERTCRASH(pAction->getNumParameters() >= 1, ("Not enough parameters.\n"));
+	ScriptGroup *pGroup = findGroup(pAction->getParameter(0)->getString());
+	if (pGroup) {
+		pGroup->setActive(true);
+	}
+	Script *pScript = findScript(pAction->getParameter(0)->getString());
+	if (pScript) {
+		pScript->setActive(true);
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Enables a script or group. */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::disableScript( ScriptAction *pAction )
+{
+	DEBUG_ASSERTCRASH(pAction->getNumParameters() >= 1, ("Not enough parameters.\n"));
+	Script *pScript = findScript(pAction->getParameter(0)->getString());
+	if (pScript) {
+		pScript->setActive(false);
+	}
+	ScriptGroup *pGroup = findGroup(pAction->getParameter(0)->getString());
+	if (pGroup) {
+		pGroup->setActive(false);
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Executes a script subroutine. */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::callSubroutine( ScriptAction *pAction )
+{
+	DEBUG_ASSERTCRASH(pAction->getNumParameters() >= 1, ("Not enough parameters.\n"));
+	AsciiString scriptName = pAction->getParameter(0)->getString();
+	Script  *pScript;
+	ScriptGroup *pGroup = findGroup(scriptName);
+	if (pGroup) {
+		if (pGroup->isSubroutine()) {
+			if (pGroup->isActive()) {
+				executeScripts(pGroup->getScript());
+			}
+		}	else {
+				AppendDebugMessage("***Attempting to call script that is not a subroutine:***", false);
+				AppendDebugMessage(scriptName, false);
+				DEBUG_LOG(("Attempting to call script '%s' that is not a subroutine.\n", scriptName.str()));
+		}
+	}	else {
+		pScript = findScript(scriptName);
+		if (pScript != NULL) {
+			if (pScript->isSubroutine()) {
+				executeScript(pScript);
+			} else {
+				AppendDebugMessage("***Attempting to call script that is not a subroutine:***", false);
+				AppendDebugMessage(scriptName, false);
+				DEBUG_LOG(("Attempting to call script '%s' that is not a subroutine.\n", scriptName.str()));
+			}
+		} else {
+			AppendDebugMessage("***Script not defined:***", false);
+			AppendDebugMessage(scriptName, false);
+			DEBUG_LOG(("WARNING: Script '%s' not defined.\n", scriptName.str()));
+		}
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Checks to see if any teams are referenced in the conditions, so we can properly
+iterate over multiple teams. */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::checkConditionsForTeamNames(Script *pScript)
+{
+	AsciiString singletonTeamName;
+	AsciiString multiTeamName;
+
+	if (pScript->getDelayEvalSeconds()>0) {
+		// Offset by a random number of frames
+		pScript->setFrameToEvaluate(GameLogicRandomValue(0,2*LOGICFRAMES_PER_SECOND));
+	} else {
+		pScript->setFrameToEvaluate(0);
+	}
+
+	AsciiString scriptName = pScript->getName();
+	OrCondition *pOr;
+	for (pOr = pScript->getOrCondition(); pOr; pOr = pOr->getNextOrCondition()) {
+		Condition *pCondition;
+		for (pCondition = pOr->getFirstAndCondition(); pCondition; pCondition = pCondition->getNext()) {
+			Int i;
+			for (i=0; i<pCondition->getNumParameters(); i++) {
+				if (Parameter::TEAM == pCondition->getParameter(i)->getParameterType()) {
+					AsciiString teamName = pCondition->getParameter(i)->getString();
+					TeamPrototype *proto = TheTeamFactory->findTeamPrototype(teamName);
+					if (proto==NULL) continue; // Undefined team - don't bother.
+					Bool singleton = proto->getIsSingleton();
+					if (proto->getTemplateInfo()->m_maxInstances < 2) {
+						singleton = true;
+					}
+					if (singleton) {
+						singletonTeamName = teamName;		// Singleton team - use if it is the only one, but can have multiple of these.
+					} else {
+						if (multiTeamName.isEmpty()) {
+							multiTeamName = teamName;		// Use one multiply defined team.  Good.
+						} else if (multiTeamName!=teamName) {
+							// More than one multiply defined team - bad.
+							AppendDebugMessage("***WARNING: Script contains multiple non-singleton team conditions::***", false);
+							AppendDebugMessage(scriptName, false);
+							AppendDebugMessage(multiTeamName, false);
+							AppendDebugMessage(teamName, false);
+							DEBUG_LOG(("WARNING: Script '%s' contains multiple non-singleton team conditions: %s & %s.\n", scriptName.str(), 
+								multiTeamName.str(), teamName.str()));
+						}
+					}
+				}
+			}
+		}
+	}
+	if (multiTeamName.isEmpty()) {
+		if (!singletonTeamName.isEmpty()) {
+			pScript->setConditionTeamName(singletonTeamName);
+		}
+  } else { 
+		pScript->setConditionTeamName(multiTeamName);
+	}
+
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Executes a script. */
+//-------------------------------------------------------------------------------------------------
+/* (G115f) logging only: executeScript calls a frame - how many find the script inactive, on another difficulty, waiting
+	 for their evaluation frame, or evaluated, and of the evaluated how many with a condition team (once per instance) */
+UnsignedInt TheScriptStats[ 6 ] = { 0, 0, 0, 0, 0, 0 };		///< calls, inactive, difficulty, waiting, evaluated, team-scoped
+static void ScriptEngine_noteScriptStats( void )
+{
+#ifdef DEBUG_LOGGING
+	static UnsignedInt s_lastLine = 0;
+	const UnsignedInt now = TheGameLogic->getFrame();
+	if( now >= s_lastLine + 900 )
+	{
+		s_lastLine = now - ( now % 900 );
+		DEBUG_LOG(( "SCRIPT CALLS frame %u: %u calls, %u inactive, %u not this difficulty, %u waiting for their frame, %u evaluated (%u team-scoped) (since the last line)\n",
+			now, TheScriptStats[ 0 ], TheScriptStats[ 1 ], TheScriptStats[ 2 ], TheScriptStats[ 3 ], TheScriptStats[ 4 ], TheScriptStats[ 5 ] ));
+		for( Int i = 0; i < 6; ++i )
+			TheScriptStats[ i ] = 0;
+	}
+#endif
+}
+
+void ScriptEngine::executeScript( Script *pScript )
+{
+
+	pScript->setCurTime(0);
+	++TheScriptStats[ 0 ];		// (G115f) logging only
+	// If script is not active, return.
+	if (!pScript->isActive()) {
+		++TheScriptStats[ 1 ];
+		return;
+	}
+	enum GameDifficulty difficulty = getGlobalDifficulty();
+	if (m_currentPlayer) {
+		difficulty = m_currentPlayer->getPlayerDifficulty();
+	}
+	// If script doesn't match difficulty level, return.
+	switch (difficulty) {
+		case DIFFICULTY_EASY : if (!pScript->isEasy()) { ++TheScriptStats[ 2 ]; return; }  break;
+		case DIFFICULTY_NORMAL : if (!pScript->isNormal()) { ++TheScriptStats[ 2 ]; return; }  break;
+		case DIFFICULTY_HARD : if (!pScript->isHard()) { ++TheScriptStats[ 2 ]; return; }  break;
+	}
+	// If we are doing peridic evaluation, check the frame.
+	if (TheGameLogic->getFrame()<pScript->getFrameToEvaluate()) {
+		++TheScriptStats[ 3 ];		// (G115f)
+		return;
+	}
+	++TheScriptStats[ 4 ];		// (G115f)
+	Int delaySeconds = pScript->getDelayEvalSeconds();
+
+	if (delaySeconds>0) {
+		pScript->setFrameToEvaluate(TheGameLogic->getFrame()+delaySeconds*LOGICFRAMES_PER_SECOND);
+	}
+#ifdef DEBUG_LOGGING
+#ifdef SPECIAL_SCRIPT_PROFILING
+	Int64 startTime64;
+	Real timeToEvaluate=0.0f;
+	Int64 endTime64,freq64;
+	freq64 = Clock_Ticks_Per_Second();
+	startTime64 = Clock_Ticks();
+#endif
+#endif
+
+	Team *pSavConditionTeam = m_conditionTeam;
+	TeamPrototype *pProto = NULL;
+
+	if (!pScript->getConditionTeamName().isEmpty()) {
+		pProto = TheTeamFactory->findTeamPrototype(pScript->getConditionTeamName());
+	}
+
+	if (pProto && pProto->countTeamInstances() > 0) {
+		++TheScriptStats[ 5 ];		// (G115f)
+		// We have a team referred to in the conditions.  Iterate over the instances of the team, 
+		// applying the script conditions (and possibly actions) to each instance of the team.
+		for (DLINK_ITERATOR<Team> iter = pProto->iterate_TeamInstanceList(); !iter.done(); iter.advance()) {
+			m_conditionTeam = iter.cur();
+			// If conditions evaluate to true, execute actions.
+			if (evaluateConditions(pScript)) {
+				// Script Debug window
+				if (pScript->getAction()) {
+					_appendMessage(pScript->getName());
+					executeActions(pScript->getAction());
+				}
+				
+				if (pScript->isOneShot()) {
+					pScript->setActive(false);
+				}
+			}	else if (pScript->getFalseAction()) {
+
+				// Script Debug window
+				_appendMessage(pScript->getName(), false);
+
+				// Only do this is there are actually false actions.
+				executeActions(pScript->getFalseAction());
+      } 
+		}
+
+	} else {
+		m_conditionTeam = NULL;
+		// If conditions evaluate to true, execute actions.
+		if (evaluateConditions(pScript)) {
+			if (pScript->getAction()) {
+				// Script Debug window
+				_appendMessage(pScript->getName());
+				executeActions(pScript->getAction());
+			}
+
+			if (pScript->isOneShot()) {
+				pScript->setActive(false);
+			}
+		}	else if (pScript->getFalseAction()) {
+
+			// Script Debug window
+			_appendMessage(pScript->getName(), false);
+
+			// Only do this is there are actually false actions.
+			executeActions(pScript->getFalseAction());
+			if (pScript->isOneShot()) {
+				pScript->setActive(false);
+			}
+		}
+	}
+#ifdef DEBUG_LOGGING
+#ifdef SPECIAL_SCRIPT_PROFILING
+	endTime64 = Clock_Ticks();
+	timeToEvaluate = ((Real)(endTime64-startTime64) / (Real)(freq64));
+	pScript->setCurTime(timeToEvaluate);
+	{
+		const Real scriptMS = timeToEvaluate * 1000.0f;
+		theScriptRunCount++;
+		theScriptTotalMS += scriptMS;
+		if( scriptMS > theWorstScriptMS )
+		{
+			theWorstScriptMS = scriptMS;
+			theWorstScriptName = pScript->getName();
+		}
+	}
+#endif
+#endif
+
+	m_conditionTeam = pSavConditionTeam;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Evaluates a condition */
+//-------------------------------------------------------------------------------------------------
+Bool ScriptEngine::evaluateCondition( Condition *pCondition )
+{
+	switch (pCondition->getConditionType()) {
+		default: 
+			if (pCondition->wasAskedAhead( TheGameLogic->getFrame(), m_currentPlayer ? m_currentPlayer->getPlayerIndex() : -1 ))
+			{
+				++TheConditionsAheadTaken;		// logging only
+				return pCondition->getAheadAnswer();		// (G164)
+			}
+			return TheScriptConditions->evaluateCondition(pCondition);
+		case Condition::CONDITION_FALSE: return false;
+		case Condition::CONDITION_TRUE: return true;
+		case Condition::COUNTER: return evaluateCounter(pCondition);
+		case Condition::FLAG: return evaluateFlag(pCondition);
+		case Condition::TIMER_EXPIRED: return evaluateTimer(pCondition);
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Execute an action specified by pActionHead */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::friend_executeAction( ScriptAction *pActionHead, Team *pThisTeam )
+{
+	Team *pSavCallingTeam = m_callingTeam;
+	Player *pSavPlayer = m_currentPlayer;
+	m_callingTeam = pThisTeam;
+	m_currentPlayer = NULL;
+	if (pThisTeam) {
+		m_currentPlayer = pThisTeam->getControllingPlayer();
+	}
+	executeActions(pActionHead);
+	m_callingTeam = pSavCallingTeam;
+	m_currentPlayer = pSavPlayer;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** adds an object to the cache, allowing it to be looked up by name */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::addObjectToCache(Object* pNewObject)
+{
+	if (!pNewObject) {
+		return;
+	}
+
+	AsciiString objName = pNewObject->getName();
+
+	if (objName == AsciiString::TheEmptyString) {
+		return;
+	}
+
+	for (VecNamedRequestsIt it = m_namedObjects.begin(); it != m_namedObjects.end(); ++it) {
+		if (it->first == objName) {
+			if (it->second == NULL) {
+				AsciiString newNameForDead;
+				newNameForDead.format("Reassigning dead object's name '%s' to object (%d) of type '%s'\n", objName.str(), pNewObject->getID(), pNewObject->getTemplate()->getName().str());
+				TheScriptEngine->AppendDebugMessage(newNameForDead, FALSE);
+				DEBUG_LOG((newNameForDead.str()));
+				it->second = pNewObject;
+				return;
+			} else {
+				DEBUG_CRASH(("Attempting to assign the name '%s' to object (%d) of type '%s'," 
+										 " but object (%d) of type '%s' already has that name\n",
+										 objName.str(), pNewObject->getID(), pNewObject->getTemplate()->getName().str(), 
+										 it->second->getID(), it->second->getTemplate()->getName().str()));
+				return;
+			}
+		}
+
+		if (pNewObject == (it->second)) {
+			it->first = objName;
+			return;
+		}
+	}
+
+	NamedRequest req;
+	req.first = objName;
+	req.second = pNewObject;
+
+	m_namedObjects.push_back(req);
+}
+
+//-------------------------------------------------------------------------------------------------
+/** removes a dead object from the cache, to prevent "Bad Stuff"(r) */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::removeObjectFromCache( Object* pDeadObject )
+{
+	for (VecNamedRequestsIt it = m_namedObjects.begin(); it != m_namedObjects.end(); ++it) {
+		if (pDeadObject == (it->second)) {
+			it->second = NULL;	// Don't remove it, cause we want to check whether we ever knew a name later
+			break;
+		}
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Kris:
+		Looks for existing cached object with same name and replaces that object point with the supplied one. 
+		This is an important feature for units that change into something else. Good examples include terrorists
+		entering a vehicle to convert it to a carbomb, pilots adding veterancy to vehicles, hijackers stealing
+		vehicles, and infantry taking over disabled vehicles.
+*/
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::transferObjectName( const AsciiString& unitName, Object *pNewObject )
+{
+	//Sanity checks
+	if( !pNewObject || !unitName.getLength() )
+	{
+		return;
+	}
+
+	//John Ahlquist: When transferring an object name, make sure the new object isn't already in 
+	//							 the vector. If so, remove it, or it'll end up there twice and cause a crash.
+	if( pNewObject->getName().isNotEmpty() ) 
+	{
+		removeObjectFromCache(pNewObject);
+	}
+
+	pNewObject->setName(unitName); // make sure it's named the name.
+
+	//Loop through the cached list and find the string entry. If found, change the object
+	//so it's pointing to the new one.
+	for( VecNamedRequestsIt it = m_namedObjects.begin(); it != m_namedObjects.end(); ++it )
+	{
+		if( !unitName.compare( it->first ) )
+		{
+			Object* pOldObj = it->second;
+			if( pOldObj )
+			{
+				// if you are transferring your name, you should also transfer any custom indicator color you have.
+				if (pOldObj->hasCustomIndicatorColor())
+					pNewObject->setCustomIndicatorColor(pOldObj->getIndicatorColor());
+				else
+					pNewObject->removeCustomIndicatorColor();
+			}
+
+			it->second = pNewObject;
+
+			return;
+		}
+	}
+
+}
+
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::notifyOfObjectDestruction( Object *pDeadObject )
+{
+	if (!pDeadObject->getName().isEmpty()) 
+	{
+		removeObjectFromCache(pDeadObject);
+	}
+
+	if (m_conditionObject == pDeadObject) {
+		m_conditionObject = NULL;
+	}
+
+	if (m_callingObject == pDeadObject) {
+		m_callingObject = NULL;
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Notify the script engine that a video has completed */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::notifyOfCompletedVideo( const AsciiString& completedVideo ) 
+{
+	m_completedVideo.push_back(completedVideo);
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Notify the script engine that a special power fired */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::notifyOfTriggeredSpecialPower( Int playerIndex, const AsciiString& completedPower, ObjectID sourceObj )
+{
+	m_triggeredSpecialPowers[playerIndex].push_back(AsciiStringObjectIDPair(completedPower, sourceObj));
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Notify the script engine that a special power fired */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::notifyOfMidwaySpecialPower( Int playerIndex, const AsciiString& completedPower, ObjectID sourceObj )
+{
+	m_midwaySpecialPowers[playerIndex].push_back(AsciiStringObjectIDPair(completedPower, sourceObj));
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Notify the script engine that a special power fired */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::notifyOfCompletedSpecialPower( Int playerIndex, const AsciiString& completedPower, ObjectID sourceObj )
+{
+	m_finishedSpecialPowers[playerIndex].push_back(AsciiStringObjectIDPair(completedPower, sourceObj));
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Notify the script engine that an upgrade finished */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::notifyOfCompletedUpgrade( Int playerIndex, const AsciiString& upgrade, ObjectID sourceObj )
+{
+	m_completedUpgrades[playerIndex].push_back(AsciiStringObjectIDPair(upgrade, sourceObj));
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Notify the script engine that a general was chosen fired */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::notifyOfAcquiredScience( Int playerIndex, ScienceType science )
+{
+	m_acquiredSciences[playerIndex].push_back(science);
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Notify that a UI button was pressed and some flag should go true, for one frame only. */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::signalUIInteract(const AsciiString& hookName)
+{
+	m_uiInteractions.push_front(hookName);
+#ifdef DEBUG_LOGGING
+	AppendDebugMessage(hookName, false); // don't bother in Release
+#endif
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Determine whether a video has completed */
+//-------------------------------------------------------------------------------------------------
+Bool ScriptEngine::isVideoComplete( const AsciiString& completedVideo, Bool removeFromList )
+{
+	ListAsciiStringIt findIt = std::find(m_completedVideo.begin(), m_completedVideo.end(), completedVideo);
+	if (findIt != m_completedVideo.end()) {
+		if (removeFromList) {
+			m_completedVideo.erase(findIt);
+		}
+		return true;
+	}
+	return false;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Determine whether a speech has completed */
+//-------------------------------------------------------------------------------------------------
+Bool ScriptEngine::isSpeechComplete( const AsciiString& testSpeech, Bool removeFromList )
+{
+	ListAsciiStringUINTIt findIt;
+	for (findIt = m_testingSpeech.begin(); findIt != m_testingSpeech.end(); ++findIt) {
+		if (findIt->first == testSpeech) {
+			break;
+		}
+	}
+
+	if (findIt == m_testingSpeech.end()) {
+		PairAsciiStringUINT newPair;
+		AudioEventRTS event(testSpeech);
+		// Logical, or a sound with several variants picks the one to measure off the audio stream,
+		// which every machine has moved differently by now.
+		event.setIsLogicalAudio(TRUE);
+		Real audioLength = TheAudio->getAudioLengthMS(&event);
+		UnsignedInt frameCount = REAL_TO_UNSIGNEDINT(audioLength / MSEC_PER_LOGICFRAME_REAL);
+
+		newPair.first = testSpeech;
+		newPair.second = frameCount + TheGameLogic->getFrame();
+		m_testingSpeech.push_front(newPair);
+		findIt = m_testingSpeech.begin();
+	}
+
+	if (TheGameLogic->getFrame() >= findIt->second) {
+		// This audio is completed
+		if (removeFromList) {
+			m_testingSpeech.erase(findIt);
+		}
+		return true;
+	}
+
+	return false;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Determine whether a sound has completed */
+//-------------------------------------------------------------------------------------------------
+Bool ScriptEngine::isAudioComplete( const AsciiString& testAudio, Bool removeFromList )
+{
+	ListAsciiStringUINTIt findIt;
+	for (findIt = m_testingAudio.begin(); findIt != m_testingAudio.end(); ++findIt) {
+		if (findIt->first == testAudio) {
+			break;
+		}
+	}
+
+	if (findIt == m_testingAudio.end()) {
+		PairAsciiStringUINT newPair;
+		AudioEventRTS event(testAudio);
+		event.setIsLogicalAudio(TRUE);	// see isSpeechComplete
+		Real audioLength = TheAudio->getAudioLengthMS(&event);
+		UnsignedInt frameCount = REAL_TO_UNSIGNEDINT(audioLength / MSEC_PER_LOGICFRAME_REAL);
+
+		newPair.first = testAudio;
+		newPair.second = frameCount + TheGameLogic->getFrame();
+		m_testingAudio.push_front(newPair);
+		findIt = m_testingAudio.begin();
+	}
+
+	if (TheGameLogic->getFrame() >= findIt->second) {
+		// This audio is completed
+		if (removeFromList) {
+			m_testingAudio.erase(findIt);
+		}
+		return true;
+	}
+
+	return false;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Determine whether a special power has been started */
+//-------------------------------------------------------------------------------------------------
+Bool ScriptEngine::isSpecialPowerTriggered( Int playerIndex, const AsciiString& completedPower, Bool removeFromList, ObjectID sourceObj )
+{
+	if (playerIndex < 0 || playerIndex >= MAX_PLAYER_COUNT)
+		return FALSE;
+
+	ListAsciiStringObjectID *specialList = &(m_triggeredSpecialPowers[playerIndex]);
+
+	for (ListAsciiStringObjectIDIt findIt = specialList->begin(); findIt != specialList->end(); ++findIt)
+	{
+		AsciiStringObjectIDPair pair = *findIt;
+		if (pair.first == completedPower && (sourceObj == INVALID_ID || sourceObj == pair.second))
+		{
+			if (removeFromList) {
+				specialList->erase(findIt);
+			}
+			return TRUE;
+		}
+	}
+
+	return FALSE;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Determine whether a special power has reached a midpoint (not required for all special powers!) */
+//-------------------------------------------------------------------------------------------------
+Bool ScriptEngine::isSpecialPowerMidway( Int playerIndex, const AsciiString& completedPower, Bool removeFromList, ObjectID sourceObj )
+{
+	if (playerIndex < 0 || playerIndex >= MAX_PLAYER_COUNT)
+		return FALSE;
+
+	ListAsciiStringObjectID *specialList = &(m_midwaySpecialPowers[playerIndex]);
+
+	for (ListAsciiStringObjectIDIt findIt = specialList->begin(); findIt != specialList->end(); ++findIt)
+	{
+		AsciiStringObjectIDPair pair = *findIt;
+		if (pair.first == completedPower && (sourceObj == INVALID_ID || sourceObj == pair.second))
+		{
+			if (removeFromList) {
+				specialList->erase(findIt);
+			}
+			return TRUE;
+		}
+	}
+
+	return FALSE;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Determine whether a special power has been finished */
+//-------------------------------------------------------------------------------------------------
+Bool ScriptEngine::isSpecialPowerComplete( Int playerIndex, const AsciiString& completedPower, Bool removeFromList, ObjectID sourceObj )
+{
+	if (playerIndex < 0 || playerIndex >= MAX_PLAYER_COUNT)
+		return FALSE;
+
+	ListAsciiStringObjectID *specialList = &(m_finishedSpecialPowers[playerIndex]);
+
+	for (ListAsciiStringObjectIDIt findIt = specialList->begin(); findIt != specialList->end(); ++findIt)
+	{
+		AsciiStringObjectIDPair pair = *findIt;
+		if (pair.first == completedPower && (sourceObj == INVALID_ID || sourceObj == pair.second))
+		{
+			if (removeFromList) {
+				specialList->erase(findIt);
+			}
+			return TRUE;
+		}
+	}
+
+	return FALSE;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Determine whether an upgrade has been completed */
+//-------------------------------------------------------------------------------------------------
+Bool ScriptEngine::isUpgradeComplete( Int playerIndex, const AsciiString& upgrade, Bool removeFromList, ObjectID sourceObj )
+{
+	if (playerIndex < 0 || playerIndex >= MAX_PLAYER_COUNT)
+		return FALSE;
+
+	ListAsciiStringObjectID *specialList = &(m_completedUpgrades[playerIndex]);
+
+	for (ListAsciiStringObjectIDIt findIt = specialList->begin(); findIt != specialList->end(); ++findIt)
+	{
+		AsciiStringObjectIDPair pair = *findIt;
+		if (pair.first == upgrade && (sourceObj == INVALID_ID || sourceObj == pair.second))
+		{
+			if (removeFromList) {
+				specialList->erase(findIt);
+			}
+			return TRUE;
+		}
+	}
+
+	return FALSE;
+}
+
+#ifdef OLD_GENERALS_SPECIALIZATION
+//-------------------------------------------------------------------------------------------------
+/** Determine whether a general has been chosen */
+//-------------------------------------------------------------------------------------------------
+Bool ScriptEngine::isGeneralChosen( Int playerIndex, const AsciiString& generalName, Bool removeFromList, ObjectID sourceObj )
+{
+	if (playerIndex < 0 || playerIndex >= MAX_PLAYER_COUNT)
+		return FALSE;
+
+	ListAsciiStringObjectID *specialList = &(m_chosenGenerals[playerIndex]);
+
+	for (ListAsciiStringObjectIDIt findIt = specialList->begin(); findIt != specialList->end(); ++findIt)
+	{
+		AsciiStringObjectIDPair pair = *findIt;
+		if (pair.first == generalName && (sourceObj == INVALID_ID || sourceObj == pair.second))
+		{
+			if (removeFromList) {
+				specialList->erase(findIt);
+			}
+			return TRUE;
+		}
+	}
+
+	return FALSE;
+}
+#else
+//-------------------------------------------------------------------------------------------------
+/** Determine whether a science has been chosen */
+//-------------------------------------------------------------------------------------------------
+Bool ScriptEngine::isScienceAcquired( Int playerIndex, ScienceType science, Bool removeFromList )
+{
+	if (playerIndex < 0 || playerIndex >= MAX_PLAYER_COUNT)
+		return FALSE;
+
+	ScienceVec* specialList = &(m_acquiredSciences[playerIndex]);
+
+	for (ScienceVec::iterator it = specialList->begin(); it != specialList->end(); ++it)
+	{
+		if (*it == science)
+		{
+			if (removeFromList) 
+			{
+				specialList->erase(it);
+			}
+			return TRUE;
+		}
+	}
+
+	return FALSE;
+}
+#endif
+
+//-------------------------------------------------------------------------------------------------
+/** if the object has a specified topple direction, change it to direction. Otherwise add it to the
+/** list. */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::setToppleDirection( const AsciiString& objectName, const Coord3D *direction )
+{
+	if (objectName.isEmpty()) {
+		return;
+	}
+
+	ListAsciiStringCoord3DIt it;
+	for (it = m_toppleDirections.begin(); it != m_toppleDirections.end(); ++it) {
+		if (it->first == objectName) {
+			if (direction) {
+				it->second = *direction;
+			} else {
+				m_toppleDirections.erase(it);
+			}
+			return;
+		}
+	}
+
+	AsciiStringCoord3DPair newPair;
+	newPair.first = objectName;
+	newPair.second = (*direction);
+	m_toppleDirections.push_front(newPair);
+}
+
+//-------------------------------------------------------------------------------------------------
+/** if the object is named and has a specified topple direction, topple adjust direction to reflect
+/** it. */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::adjustToppleDirection( Object *object, Coord2D *direction)
+{
+	if (!(object && direction)) {
+		return;
+	}
+
+	Coord3D dir;
+	dir.x = (*direction).x;
+	dir.y = (*direction).y;
+	adjustToppleDirection(object, &dir);
+	(*direction).x = dir.x;
+	(*direction).y = dir.y;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** if the object is named and has a specified topple direction, topple adjust direction to reflect
+/** it. */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::adjustToppleDirection( Object *object, Coord3D *direction)
+{
+	AsciiString objName = object->getName();
+	if (objName.isEmpty() || !direction) {
+		return;
+	}
+
+	// this one *MAY* have a specified topple direction
+	ListAsciiStringCoord3DIt it;
+	for (it = m_toppleDirections.begin(); it != m_toppleDirections.end(); ++it) {
+		if (it->first == objName) {
+			(*direction) = it->second;
+			(*direction).normalize();
+			return;
+		}
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Evaluates a list of conditions */
+//-------------------------------------------------------------------------------------------------
+/** (G162, exact) see Script::FirstAsked: evaluateFlag, evaluateCounter and evaluateTimer on what the script keeps of its first
+	* condition.  A slot not given out yet, or a name the interface told of, is left to them. */
+Bool ScriptEngine::firstConditionFails( Script *script )
+{
+	Script::FirstAsked &first = script->friend_getFirstAsked();
+	if( first.making != TheScriptDueMaking )
+	{
+		OrCondition *any = script->getOrCondition();
+		Condition *condition = any != NULL && any->getNextOrCondition() == NULL ? any->getFirstAndCondition() : NULL;
+		Int kind = -1;
+		if( condition != NULL )
+		{
+			const Int type = condition->getConditionType(), parameters = condition->getNumParameters();
+			if( ( type == Condition::FLAG && parameters >= 2 ) || ( type == Condition::COUNTER && parameters >= 3 )
+					|| ( type == Condition::TIMER_EXPIRED && parameters >= 1 ) )
+			{
+				findSlotAhead( condition );		// (G211)
+				first.index = condition->getParameter( 0 )->getInt();
+				if( first.index <= 0 )
+					return FALSE;		// it gets its slot when it is asked
+				first.compare = 0;
+				first.value = 0;
+				if( type == Condition::FLAG )
+					first.value = condition->getParameter( 1 )->getInt() != 0;
+				else if( type == Condition::COUNTER )
+				{
+					first.compare = (Short)condition->getParameter( 1 )->getInt();
+					first.value = condition->getParameter( 2 )->getInt();
+				}
+				kind = type;
+			}
+		}
+		first.kind = (Short)kind;
+		first.making = TheScriptDueMaking;
+	}
+	switch( first.kind )
+	{
+		case Condition::FLAG:
+			return ( m_flags[ first.index ].value != 0 ) != ( first.value != 0 ) && m_uiInteractions.empty();
+		case Condition::TIMER_EXPIRED:
+			return !m_counters[ first.index ].isCountdownTimer || m_counters[ first.index ].value >= 1;
+		case Condition::COUNTER:
+		{
+			const Int value = m_counters[ first.index ].value;
+			switch( first.compare )
+			{
+				case Parameter::LESS_THAN: return !( value < first.value );
+				case Parameter::LESS_EQUAL: return !( value <= first.value );
+				case Parameter::EQUAL: return !( value == first.value );
+				case Parameter::GREATER_EQUAL: return !( value >= first.value );
+				case Parameter::GREATER: return !( value > first.value );
+				case Parameter::NOT_EQUAL: return !( value != first.value );
+			}
+			return TRUE;		// as evaluateCounter
+		}
+	}
+	return FALSE;
+}
+
+/** (G202, rules generation 50) A script a team carries that may be asked on every fourth tick only (Player::seesToTeams): one that is
+	* run once, and asks for nothing but what lasts.  The attack waves do not: the skirmish scripts raise a player's _LAUNCH_ATTACK for
+	* a single tick, and of the teams that looked for it on one tick in four three waves in four never left (a match with 56 computer
+	* players had 40% of its battles from minute five on). */
+Bool ScriptEngine::mayWait( Script *script )
+{
+	Short &known = script->friend_getMayWait();
+	if( known < 0 )
+	{
+		Bool lasts = script->isOneShot();
+		for( OrCondition *any = script->getOrCondition(); any != NULL && lasts; any = any->getNextOrCondition() )
+			for( Condition *condition = any->getFirstAndCondition(); condition != NULL && lasts; condition = condition->getNext() )
+				switch( condition->getConditionType() )
+				{
+					case Condition::CONDITION_FALSE:
+					case Condition::CONDITION_TRUE:
+					case Condition::TEAM_HAS_UNITS:
+					case Condition::TEAM_DESTROYED:
+					case Condition::TEAM_INSIDE_AREA_PARTIALLY:
+					case Condition::TEAM_INSIDE_AREA_ENTIRELY:
+					case Condition::TEAM_OUTSIDE_AREA_ENTIRELY:
+					case Condition::PLAYER_HAS_COMPARISON_UNIT_TYPE_IN_TRIGGER_AREA:
+					case Condition::PLAYER_HAS_COMPARISON_UNIT_KIND_IN_TRIGGER_AREA:
+					case Condition::PLAYER_HAS_OBJECT_COMPARISON:
+					case Condition::SKIRMISH_VALUE_IN_AREA:
+						break;
+					default:
+						lasts = FALSE;
+						break;
+				}
+		known = lasts ? 1 : 0;
+	}
+	return known != 0;
+}
+
+Bool ScriptEngine::waitsForSignal( Script *script )
+{
+	OrCondition *any = script->getOrCondition();
+	Condition *first = any != NULL && any->getNextOrCondition() == NULL ? any->getFirstAndCondition() : NULL;
+	if( first == NULL )
+		return FALSE;
+	const Int type = first->getConditionType();
+	return type == Condition::FLAG || type == Condition::COUNTER || type == Condition::TIMER_EXPIRED;
+}
+
+Bool ScriptEngine::evaluateConditions( Script *pScript, Team *thisTeam, Player *player )
+{
+	if (firstConditionFails( pScript ))
+		return false;		// (G162)
+	LatchRestore<Team*> latch(m_callingTeam, thisTeam);
+	if (thisTeam) player = thisTeam->getControllingPlayer();
+	if (player==NULL) player=m_currentPlayer;
+	LatchRestore<Player*> latch2(m_currentPlayer, player);
+	OrCondition *pConditionHead = pScript->getOrCondition();
+	Bool testValue = false;
+
+// (G155) the clock was read twice for each of the two thousand scripts a tick asks, for a table nobody prints: SPECIAL_SCRIPT_PROFILING
+#if defined(DEBUG_LOGGING) && defined(SPECIAL_SCRIPT_PROFILING)
+#define COLLECT_CONDITION_EVAL_TIMES
+#endif
+#ifdef COLLECT_CONDITION_EVAL_TIMES
+	Int64 startTime64;
+	Real timeToEvaluate=0.0f;
+	Int64 endTime64,freq64;
+	freq64 = Clock_Ticks_Per_Second();
+	startTime64 = Clock_Ticks();
+#endif
+	OrCondition *pCurCondition;
+	for (pCurCondition = pConditionHead; pCurCondition; pCurCondition = pCurCondition->getNextOrCondition()) {
+		Condition *pCondition = pCurCondition->getFirstAndCondition();
+		if (!pCondition) continue; // No conditions, so go to the next or.
+		Bool andTerm = true; 
+		while (pCondition && andTerm) {
+			if (!evaluateCondition(pCondition)) {
+				andTerm = false;
+				break; // Short circuit the and evauation - after the first false, we can quit.
+			}
+			pCondition = pCondition->getNext();
+		}
+		if (andTerm) { // The outer list is OR'ed - so any true inner means we are true.
+			testValue = true;
+			break;
+		}
+	}
+#ifdef COLLECT_CONDITION_EVAL_TIMES
+	endTime64 = Clock_Ticks();
+	timeToEvaluate = ((Real)(endTime64-startTime64) / (Real)(freq64));
+	pScript->incrementConditionCount();
+	pScript->addToConditionTime(timeToEvaluate);
+#endif
+
+	return testValue; // If none of the or's fired, then it is false.
+}
+
+
+
+//-------------------------------------------------------------------------------------------------
+/** Execute a linked list of actions */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::executeActions( ScriptAction *pActionHead )
+{
+	++m_actionsRun;		// (G204)
+	ScriptAction *pCurAction;
+	UnicodeString uStr1;
+	for (pCurAction = pActionHead; pCurAction; pCurAction = pCurAction->getNext()) {
+		switch (pCurAction->getActionType()) {
+			default: if (TheScriptActions) TheScriptActions->executeAction(pCurAction); break;
+			case ScriptAction::SET_COUNTER: setCounter(pCurAction);	break;
+			case ScriptAction::SET_TREE_SWAY: setSway(pCurAction); break;
+			case ScriptAction::INCREMENT_COUNTER: addCounter(pCurAction);	break;
+			case ScriptAction::DECREMENT_COUNTER: subCounter(pCurAction);	break;
+			case ScriptAction::SET_FLAG: setFlag(pCurAction);break;
+			case ScriptAction::STOP_TIMER: pauseTimer(pCurAction);break;
+			case ScriptAction::RESTART_TIMER: restartTimer(pCurAction);break;
+			case ScriptAction::SET_TIMER: setTimer(pCurAction, false, false);break;
+			case ScriptAction::SET_MILLISECOND_TIMER: setTimer(pCurAction, true, false);break;
+			case ScriptAction::SET_RANDOM_TIMER: setTimer(pCurAction, false, true);break;
+			case ScriptAction::SET_RANDOM_MSEC_TIMER: setTimer(pCurAction, true, true);break;
+			case ScriptAction::ADD_TO_MSEC_TIMER: adjustTimer(pCurAction, true, true);break;
+			case ScriptAction::SUB_FROM_MSEC_TIMER: adjustTimer(pCurAction, true, false);break;
+			case ScriptAction::ENABLE_SCRIPT: enableScript(pCurAction);break;
+			case ScriptAction::DISABLE_SCRIPT: disableScript(pCurAction);break;
+			case ScriptAction::CALL_SUBROUTINE: callSubroutine(pCurAction);break;
+
+			// Fade operations.
+			case ScriptAction::CAMERA_FADE_ADD : 
+			case ScriptAction::CAMERA_FADE_SUBTRACT : 
+			case ScriptAction::CAMERA_FADE_SATURATE : 
+			case ScriptAction::CAMERA_FADE_MULTIPLY : 
+				setFade(pCurAction); break;
+
+			// Attack priority set operations.
+			case ScriptAction::SET_ATTACK_PRIORITY_THING : setPriorityThing(pCurAction); break;
+			case ScriptAction::SET_ATTACK_PRIORITY_KIND_OF : setPriorityKind(pCurAction); break;
+			case ScriptAction::SET_DEFAULT_ATTACK_PRIORITY : setPriorityDefault(pCurAction); break;
+
+			case ScriptAction::NO_OP: /* just break. */; break;
+		}
+	}
+}
+																		
+//-------------------------------------------------------------------------------------------------
+/** Execute a linked list of scripts */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::executeScripts( Script *pScriptHead )
+{
+
+	// Evaluate the scripts.
+	Script *pCurScript;
+	for (pCurScript = pScriptHead; pCurScript; pCurScript=pCurScript->getNext()) {
+		if (pCurScript->isSubroutine()) {
+			continue; // Don't execute subroutines, except when called by other scripts.
+		}
+		executeScript(pCurScript);
+	}
+}  // end update
+
+
+//-------------------------------------------------------------------------------------------------
+/** Gets the ui and parameter template for a script action */
+//-------------------------------------------------------------------------------------------------
+const ActionTemplate * ScriptEngine::getActionTemplate( Int ndx )
+{
+	DEBUG_ASSERTCRASH(ndx >= 0 && ndx < ScriptAction::NUM_ITEMS, ("Out of range.\n"));
+	if (ndx <0 || ndx >= ScriptAction::NUM_ITEMS) ndx = 0;
+	DEBUG_ASSERTCRASH (!m_actionTemplates[ndx].getName().isEmpty(), ("Need to initialize action enum=%d.\n", ndx));
+	
+	return &m_actionTemplates[ndx];
+}  // end getActionTemplate
+
+//-------------------------------------------------------------------------------------------------
+/** Gets the ui and parameter template for a script condition */
+//-------------------------------------------------------------------------------------------------
+const ConditionTemplate * ScriptEngine::getConditionTemplate( Int ndx )
+{
+	DEBUG_ASSERTCRASH(ndx >= 0 && ndx < ScriptAction::NUM_ITEMS, ("Out of range.\n"));
+	if (ndx <0 || ndx >= Condition::NUM_ITEMS) ndx = 0;
+	DEBUG_ASSERTCRASH (!m_conditionTemplates[ndx].getName().isEmpty(), ("Need to initialize Condition enum=%d.\n", ndx));
+	return &m_conditionTemplates[ndx];
+}  // end getConditionTemplate
+
+//-------------------------------------------------------------------------------------------------
+/** Fills the named object cache initally. */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::createNamedCache( void )
+{
+	m_namedObjects.clear();
+
+	if( !TheGameLogic )
+	{
+		return;
+	}
+	Object* pObj = TheGameLogic->getFirstObject();
+
+	while (pObj) {
+		if (!pObj->getName().isEmpty()) {
+			NamedRequest req;
+			req.first = pObj->getName();
+			req.second = pObj;
+			m_namedObjects.push_back(req);
+		}
+		pObj = pObj->getNextObject();
+	}
+}
+
+void ScriptEngine::appendSequentialScript(const SequentialScript *scriptToSequence)
+{
+	// (G52) the queue it goes on first (the first in the list for its object or team, as ever), so that a script
+	// the same as the one waiting at its back is counted there before a new one is made
+	SequentialScript *firstScript = NULL;
+	VecSequentialScriptPtrIt it;
+	for (it = m_sequentialScripts.begin(); it != m_sequentialScripts.end(); ++it) {
+		SequentialScript *seqScript = (*it);
+		if (!seqScript) {
+			continue;
+		}
+
+		if ((scriptToSequence->m_objectID && scriptToSequence->m_objectID == seqScript->m_objectID) ||
+				 (scriptToSequence->m_teamToExecOn && scriptToSequence->m_teamToExecOn == seqScript->m_teamToExecOn)) {
+			firstScript = seqScript;
+			break;
+		}
+	}
+
+	SequentialScript *lastScript = NULL;
+	if (firstScript) {
+		/* 2026-12-13 (G51): the back of the queue from the first script's note of it.  The engine
+			 walked the whole queue to its end for every script put on it, and a skirmish AI team's generic
+			 script puts one on every frame it holds true; on a 48-player map 200 teams' queues grew to
+			 thousands each, and the walks took half of every logic frame late in a match (the game ran at a
+			 third of its speed).  The walk is now made once at most (after a load, when the note is not
+			 there yet); the script goes on exactly where the walk would have put it. */
+		lastScript = firstScript->m_lastScriptInSequence;
+		if (lastScript == NULL) {
+			lastScript = firstScript;
+			while (lastScript->m_nextScriptInSequence) {
+				lastScript = lastScript->m_nextScriptInSequence;
+			}
+		}
+
+		/* 2026-12-14 (G52): the very same script already waiting at the back (not the first, which runs
+			 and changes): it waits once more, counted on that entry.  The queue holds the same scripts in the same
+			 order as with a new entry each, which a 48-player map's computer teams made a quarter of a million of
+			 in five minutes (every save and every replay truth went through each of them). */
+		if (lastScript != firstScript && lastScript->isSameWaitingScriptAs(scriptToSequence)) {
+			++lastScript->m_copies;
+			return;
+		}
+	}
+
+	SequentialScript *newSequentialScript = newInstance( SequentialScript );
+	(*newSequentialScript) = (*scriptToSequence);
+
+	// Must set this to NULL, as we don't want an infinite loop.
+	newSequentialScript->m_nextScriptInSequence = NULL;
+	// (G51) the copy is not the first of a queue (yet): it knows no last one
+	newSequentialScript->m_lastScriptInSequence = NULL;
+	// (G52) and it is one script
+	newSequentialScript->m_copies = 1;
+
+	// reset the instruction pointer
+	newSequentialScript->m_currentInstruction = -1;
+
+	if (firstScript) {
+		lastScript->m_nextScriptInSequence = newSequentialScript;
+		firstScript->m_lastScriptInSequence = newSequentialScript;
+	} else {
+		m_sequentialScripts.push_back(newSequentialScript);
+	}
+
+	// do not delete either of these here.
+}
+
+void ScriptEngine::removeSequentialScript(SequentialScript *scriptToRemove)
+{
+	
+}
+
+void ScriptEngine::removeAllSequentialScripts(Object *obj)
+{
+	if (!obj) {
+		return;
+	}
+
+	ObjectID id = obj->getID();
+	VecSequentialScriptPtrIt it;
+	for (it = m_sequentialScripts.begin(); it != m_sequentialScripts.end(); /* empty */) {
+		SequentialScript *seqScript = (*it);
+		if (!seqScript) {
+      ++it;
+			continue;
+		}
+		if (seqScript->m_objectID == id) {
+			it = cleanupSequentialScript(it, TRUE);
+		}
+    else
+		  ++it;
+	}
+}
+
+void ScriptEngine::removeAllSequentialScripts(Team *team)
+{
+	// this function will remove all pending scripts for this team, so just call it.
+	notifyOfTeamDestruction(team);
+}
+
+void ScriptEngine::notifyOfObjectCreationOrDestruction(void)
+{
+	m_frameObjectCountChanged = TheGameLogic->getFrame();
+}
+
+void ScriptEngine::notifyOfTeamDestruction(Team *teamDestroyed)
+{
+	if (!teamDestroyed) {
+		return;		
+	}
+
+	VecSequentialScriptPtrIt it;
+	for (it = m_sequentialScripts.begin(); it != m_sequentialScripts.end(); /* empty */) {
+		SequentialScript *seqScript = (*it);
+		if (!seqScript) {
+			continue;
+		}
+		
+		if (seqScript->m_teamToExecOn == teamDestroyed) {
+			it = cleanupSequentialScript(it, TRUE);
+			continue;
+		}
+		++it;
+	}
+
+	if (m_callingTeam == teamDestroyed)
+		m_callingTeam = NULL;
+	if (m_conditionTeam == teamDestroyed)
+		m_conditionTeam = NULL;
+}
+
+void ScriptEngine::setSequentialTimer(Object *obj, Int frameCount)
+{
+	if (!obj) {
+		return;
+	}
+
+	ObjectID id = obj->getID();
+	VecSequentialScriptPtrIt it;
+	for (it = m_sequentialScripts.begin(); it != m_sequentialScripts.end(); ++it) {
+		SequentialScript *seqScript = (*it);
+		if (!seqScript) {
+			continue;
+		}
+
+		if (seqScript->m_objectID == id) {
+			// this is it.
+			seqScript->m_framesToWait = frameCount;
+			return;
+		}
+	}
+}
+
+void ScriptEngine::setSequentialTimer(Team *team, Int frameCount)
+{
+	if (!team) {
+		return;
+	}
+
+	VecSequentialScriptPtrIt it;
+	for (it = m_sequentialScripts.begin(); it != m_sequentialScripts.end(); ++it) {
+		SequentialScript *seqScript = (*it);
+		if (!seqScript) {
+			continue;
+		}
+
+		if (seqScript->m_teamToExecOn == team) {
+			// this is it.
+			seqScript->m_framesToWait = frameCount;
+			return;
+		}
+	}
+}
+
+
+Bool ScriptEngine::isThrottledTeamMoveAction( Int actionType )
+{
+	switch( actionType )
+	{
+		case ScriptAction::MOVE_TEAM_TO:
+		case ScriptAction::TEAM_FOLLOW_WAYPOINTS:
+		case ScriptAction::TEAM_FOLLOW_WAYPOINTS_EXACT:
+		case ScriptAction::SKIRMISH_FOLLOW_APPROACH_PATH:
+		case ScriptAction::SKIRMISH_MOVE_TO_APPROACH_PATH:
+		case ScriptAction::CREATE_REINFORCEMENT_TEAM:
+		case ScriptAction::SKIRMISH_ATTACK_NEAREST_GROUP_WITH_VALUE:
+			return TRUE;
+	}
+	return FALSE;
+}
+
+//
+// How many of those team moves may be issued in one logic frame.  One is enough to keep the AI
+// moving at the same rate it always did - a team reaches its move instruction once, not every
+// frame - while a lobby full of AI players can no longer stack seven searches onto one frame.
+//
+static const Int MAX_TEAM_MOVES_PER_FRAME = 1;
+
+void ScriptEngine::evaluateAndProgressAllSequentialScripts( void )
+{
+	VecSequentialScriptPtrIt it, lastIt;
+	lastIt = m_sequentialScripts.end();
+
+	SEQ_ADD(theSeqCount, (Int)m_sequentialScripts.size());
+	Int teamMovesThisFrame = 0;
+	Int spinCount = 0;
+	for (it = m_sequentialScripts.begin(); it != m_sequentialScripts.end(); /* empty */) {
+		SEQ_BUMP(theSeqIters);
+		if (it == lastIt) {
+			++spinCount;
+		} else {
+			spinCount = 0;
+		}
+
+		if (spinCount > MAX_SPIN_COUNT) {
+			SequentialScript *seqScript = (*it);
+			if (seqScript) {
+				DEBUG_LOG(("Sequential script %s appears to be in an infinite loop.\n", 
+					seqScript->m_scriptToExecuteSequentially->getName().str()));
+			}
+			++it;
+			continue;
+		}
+
+		lastIt = it;
+		
+		Bool itAdvanced = false;
+
+		SequentialScript *seqScript = (*it);
+		if (seqScript == NULL) {
+			it = cleanupSequentialScript(it, false);
+			continue;
+		}
+
+		Team *team = seqScript->m_teamToExecOn;
+		Object *obj = TheGameLogic->findObjectByID(seqScript->m_objectID);
+		if (!(obj || team)) {
+			it = cleanupSequentialScript(it, false);
+			itAdvanced = true;
+			continue;
+		}
+		m_currentPlayer = NULL;
+		if (obj) {
+			m_currentPlayer = obj->getControllingPlayer();
+		} else if (team) {
+			m_currentPlayer = team->getControllingPlayer();
+		}
+		if (m_currentPlayer && !m_currentPlayer->isSkirmishAIPlayer()) {
+			m_currentPlayer = NULL;
+		}
+
+		/* (G188, rules generation 50) A team's sequence goes on when the whole team is idle, and nearly always somebody is not: on every
+			 tick the team was gone through to find the group it is in, and the group for the first who is busy.  He is remembered and asked
+			 first, and as long as he is busy there is no more to be known.  Every eighth tick it is done in full, as ever. */
+		const Bool watchesOne = team != NULL && obj == NULL && TheGameLogic->getRulesGeneration() >= RULES_GENERATION_G164;
+		if( watchesOne && seqScript->m_framesToWait != 0 && ( ( TheGameLogic->getFrame() + (UnsignedInt)team->getID() ) & 7 ) != 0 )
+		{
+			if( seqScript->m_framesToWait > 0 )
+			{
+				--seqScript->m_framesToWait;		// it only counts down
+				++it;
+				continue;
+			}
+			const Object *busy = TheGameLogic->findObjectByID( seqScript->m_busyOne );
+			if( busy != NULL && busy->getTeam() == team && busy->getAI() != NULL && !busy->getAI()->isIdle() && !busy->isEffectivelyDead() )
+			{
+				++it;
+				continue;
+			}
+		}
+
+		AIUpdateInterface *ai = obj ? obj->getAIUpdateInterface() : NULL;
+		SEQ_SUB_BEGIN();
+		REPLAY_TRACE(( "SQ t%u o%u", team ? (UnsignedInt)team->getID() : 0u, obj ? (UnsignedInt)obj->getID() : 0u ));
+		// (G165, rules generation 50) the group the team is in already, when it is in one by itself
+		AIGroup *aigroup = (team && TheGameLogic->getRulesGeneration() >= RULES_GENERATION_G164) ? AIGroup::findGroupOfTeam(team) : NULL;
+		if (aigroup == NULL && team) {
+			aigroup = TheAI->createGroup();
+			team->getTeamAsAIGroup(aigroup);
+			SEQ_BUMP(theSeqGroups);
+			SEQ_ADD(theSeqMembers, (Int)aigroup->getCount());
+		}
+		SEQ_SUB_END(theSeqGroupMS);
+
+		if( ai || aigroup ) {
+			const ObjectID busyOne = aigroup ? aigroup->findBusy() : INVALID_ID;
+			if( watchesOne )
+				seqScript->m_busyOne = busyOne;		// (G188)
+			if (((ai && (ai->isIdle()) || (aigroup && busyOne == INVALID_ID)) && 
+				seqScript->m_framesToWait < 1) || (seqScript->m_framesToWait == 0)) {
+				
+				// We want to supress messages if we're repeatedly waiting for an event to occur, cause 
+				// it KILLS our debug framerate.
+				Bool displayMessage = TRUE;
+
+				// Time to progress to the next task.
+				if (seqScript->m_dontAdvanceInstruction) {
+					seqScript->m_dontAdvanceInstruction = FALSE;
+					displayMessage = FALSE;
+				} else {
+					++seqScript->m_currentInstruction;
+				}
+
+				AsciiString msg = "Advancing SeqScript '";
+				msg.concat(seqScript->m_scriptToExecuteSequentially->getName());
+				msg.concat("' on ");
+				AsciiString name;
+				if (team) name = team->getName();
+				if (obj) name = obj->getName();
+				msg.concat(name);
+				msg.concat(" -- ");
+
+				int instruction = seqScript->m_currentInstruction;
+				ScriptAction *action = seqScript->m_scriptToExecuteSequentially->getAction();
+				while (action && instruction) {
+					--instruction;
+					action = action->getNext();
+				}
+
+				if (action) {
+					m_conditionTeam = team;
+					m_conditionObject = obj;
+					seqScript->m_framesToWait = -1;
+
+					// Save off the next action
+					ScriptAction *nextAction = action->getNext();
+					action->setNextAction(NULL);
+					if (action->getActionType() == ScriptAction::SKIRMISH_WAIT_FOR_COMMANDBUTTON_AVAILABLE_ALL) {
+						if (!TheScriptConditions->evaluateSkirmishCommandButtonIsReady(NULL, action->getParameter(1), action->getParameter(2), true)) {
+							seqScript->m_dontAdvanceInstruction = TRUE;
+						}
+					} else if (action->getActionType() == ScriptAction::SKIRMISH_WAIT_FOR_COMMANDBUTTON_AVAILABLE_PARTIAL) {
+						if (!TheScriptConditions->evaluateSkirmishCommandButtonIsReady(NULL, action->getParameter(1), action->getParameter(2), false)) {
+							seqScript->m_dontAdvanceInstruction = TRUE;
+						}
+					} else if (action->getActionType() == ScriptAction::TEAM_WAIT_FOR_NOT_CONTAINED_ALL) {
+						if (TheScriptConditions->evaluateTeamIsContained(action->getParameter(0), true)) {
+							seqScript->m_dontAdvanceInstruction = TRUE;
+						}
+					} else if (action->getActionType() == ScriptAction::TEAM_WAIT_FOR_NOT_CONTAINED_PARTIAL) {
+						if (TheScriptConditions->evaluateTeamIsContained(action->getParameter(0), false)) {
+							seqScript->m_dontAdvanceInstruction = TRUE;
+						}
+					} else if (m_currentPlayer && teamMovesThisFrame >= MAX_TEAM_MOVES_PER_FRAME &&
+										 isThrottledTeamMoveAction( action->getActionType() )) {
+						//
+						// A skirmish AI team wants a full-map group path and one has already been paid for
+						// this frame.  Hold the instruction and come back to it next frame - the script is
+						// not skipped, only delayed, and the team is idle either way.
+						//
+						seqScript->m_dontAdvanceInstruction = TRUE;
+					} else {
+						if (m_currentPlayer && isThrottledTeamMoveAction( action->getActionType() )) {
+							++teamMovesThisFrame;
+						}
+#ifdef DEBUG_LOGGING
+						const Real seqActionBefore = theSeqActionMS;
+#endif
+						SEQ_SUB_BEGIN();
+						executeActions(action);
+						SEQ_SUB_END(theSeqActionMS);
+						SEQ_BUMP(theSeqActions);
+#ifdef DEBUG_LOGGING
+						if( theSeqActionMS - seqActionBefore > theSeqWorstActionMS )
+						{
+							theSeqWorstActionMS = theSeqActionMS - seqActionBefore;
+							theSeqWorstAction = (Int)action->getActionType();
+						}
+#endif
+					}
+
+					if (displayMessage) {
+						msg.concat(action->getUiText());
+						AppendDebugMessage(msg, false);
+					} else {
+						msg.clear();
+					}
+
+					action->setNextAction(nextAction);
+					
+					// Check to see if executing our action told us to wait. If so, skip to the next Sequential script
+					if (seqScript->m_dontAdvanceInstruction) {
+						++it;
+						itAdvanced = true;
+						continue;
+					}
+
+					if (ai && ai->isIdle()) {
+						// pretend like we've already advanced to allow multiple checks on this object this frame.
+						itAdvanced = true;
+					} else if (team) {
+						// attempt to rebuild the aigroup, as it probably expired during the action execution
+						SEQ_SUB_BEGIN();
+						aigroup = TheGameLogic->getRulesGeneration() >= RULES_GENERATION_G164 ? AIGroup::findGroupOfTeam(team) : NULL;		// (G165)
+						if (aigroup == NULL) {
+							aigroup = TheAI->createGroup();
+							team->getTeamAsAIGroup(aigroup);
+						}
+						SEQ_BUMP(theSeqGroups);
+						SEQ_ADD(theSeqMembers, aigroup ? (Int)aigroup->getCount() : 0);
+						SEQ_SUB_END(theSeqGroupMS);
+					}
+
+					if (aigroup && aigroup->isIdle()) {
+						// pretend like we've already advanced to allow multiple checks on this object this frame.
+						itAdvanced = true;
+					}
+
+					if (itAdvanced) {	// check to make sure they aren't dead.
+						if (obj && obj->isEffectivelyDead()) {
+							it = cleanupSequentialScript(it, true);
+							continue;
+						}
+
+						if (aigroup && aigroup->isGroupAiDead()) {
+							it = cleanupSequentialScript(it, true);
+							continue;
+						}
+					}
+				} else {
+					if (seqScript->m_timesToLoop != 0) {
+						if (seqScript->m_timesToLoop != -1) {
+							--seqScript->m_timesToLoop;
+						}
+
+						seqScript->m_framesToWait = -1;
+						appendSequentialScript(seqScript);
+					}
+
+					it = cleanupSequentialScript(it, false);
+					itAdvanced = true;
+				}
+			} else if (seqScript->m_framesToWait > 0) {
+				--seqScript->m_framesToWait;
+			}
+		}
+
+		if (!itAdvanced) {
+			++it;
+		}
+	}
+	m_currentPlayer = NULL;
+}
+
+ScriptEngine::VecSequentialScriptPtrIt ScriptEngine::cleanupSequentialScript(VecSequentialScriptPtrIt it, Bool cleanDanglers)
+{
+	SequentialScript *seqScript;
+	seqScript = (*it);
+	if (!seqScript) {
+		return it;				
+	}
+
+	SequentialScript *scriptToDelete = seqScript;
+	if (cleanDanglers) {
+		while (seqScript) {
+			scriptToDelete = seqScript;
+			seqScript = seqScript->m_nextScriptInSequence;
+			scriptToDelete->deleteInstance();
+			scriptToDelete = NULL;
+		}
+		(*it) = NULL;
+	} else {
+		// we want to make sure to not delete any dangling scripts.
+		SequentialScript *nextScript = scriptToDelete->m_nextScriptInSequence;
+		/* 2026-12-14 (G52): the next entry may stand for the same script waiting several times: the first of
+			 them comes to the front on its own, as one entry each brought it, and the rest wait behind it in a new
+			 entry, counted one fewer (when they were the back of the queue, that entry is the back now). */
+		if (nextScript && nextScript->m_copies > 1) {
+			SequentialScript *rest = newInstance( SequentialScript );
+			(*rest) = (*nextScript);		// the same values, and what waited behind them
+			rest->m_lastScriptInSequence = NULL;
+			rest->m_copies = nextScript->m_copies - 1;
+			nextScript->m_copies = 1;
+			nextScript->m_nextScriptInSequence = rest;
+			if (scriptToDelete->m_lastScriptInSequence == nextScript) {
+				scriptToDelete->m_lastScriptInSequence = rest;
+			}
+		}
+		(*it) = nextScript;
+		// (G51) the next one is now the first of the queue: it takes over the note of the queue's last one
+		// (the same one: only the first went; or none, and the next one queued walks to it once)
+		if (*it) {
+			(*it)->m_lastScriptInSequence = scriptToDelete->m_lastScriptInSequence;
+		}
+		scriptToDelete->deleteInstance();
+		scriptToDelete = NULL;
+	}
+
+
+	if ((*it) == NULL) {
+		return m_sequentialScripts.erase(it);
+	}
+
+	return it;
+}
+
+Bool ScriptEngine::hasUnitCompletedSequentialScript( Object *object, const AsciiString& sequentialScriptName )
+{
+
+	return FALSE;
+}
+
+Bool ScriptEngine::hasTeamCompletedSequentialScript( Team *team, const AsciiString& sequentialScriptName )
+{
+
+	return FALSE;
+}
+
+Bool ScriptEngine::getEnableVTune() const
+{
+#ifdef DO_VTUNE_STUFF
+	return st_EnableVTune;
+#else
+	return false;
+#endif
+}
+
+void ScriptEngine::setEnableVTune(Bool value)
+{
+#ifdef DO_VTUNE_STUFF
+	st_EnableVTune = value;
+#endif
+}
+
+//----SequentialScript-----------------------------------------------------------------------------
+SequentialScript::SequentialScript() : m_teamToExecOn(NULL), 
+																			 m_objectID(INVALID_ID), 
+																			 m_scriptToExecuteSequentially(NULL), 
+																			 m_currentInstruction(START_INSTRUCTION),
+																			 m_timesToLoop(0),
+																			 m_framesToWait(-1),
+																			 m_dontAdvanceInstruction(FALSE),
+																			 m_nextScriptInSequence(NULL),
+																			 m_lastScriptInSequence(NULL),
+																			 m_copies(1),
+																			 m_busyOne(INVALID_ID)
+{
+}
+
+// ------------------------------------------------------------------------------------------------
+/** (G52) Whether this one, waiting in a queue, is exactly the script appendSequentialScript would put behind it as
+	* a copy of 'source': every value the copy would have.  The copy starts at the first instruction; the rest are
+	* source's own.  (A waiting script keeps every value it was queued with till it comes to the front.) */
+// ------------------------------------------------------------------------------------------------
+Bool SequentialScript::isSameWaitingScriptAs( const SequentialScript *source ) const
+{
+	return m_teamToExecOn == source->m_teamToExecOn
+		&& m_objectID == source->m_objectID
+		&& m_scriptToExecuteSequentially == source->m_scriptToExecuteSequentially
+		&& m_currentInstruction == START_INSTRUCTION
+		&& m_timesToLoop == source->m_timesToLoop
+		&& m_framesToWait == source->m_framesToWait
+		&& m_dontAdvanceInstruction == source->m_dontAdvanceInstruction;
+}
+
+// ------------------------------------------------------------------------------------------------
+/** CRC */
+// ------------------------------------------------------------------------------------------------
+void SequentialScript::crc( Xfer *xfer )
+{
+
+}  // end crc
+
+// ------------------------------------------------------------------------------------------------
+/** (G51) Set while the first script of a queue goes through the ones behind it (SequentialScript::xfer):
+	* each of those then does only its own part.  One for each thread: a save can be taken on a helper core. */
+// ------------------------------------------------------------------------------------------------
+static thread_local Bool theSequentialQueueInLoop = FALSE;
+
+namespace
+{
+	struct SequentialQueueLoopFlag
+	{
+		SequentialQueueLoopFlag() { theSequentialQueueInLoop = TRUE; }
+		~SequentialQueueLoopFlag() { theSequentialQueueInLoop = FALSE; }		// a load that throws leaves it down too
+	};
+}
+
+// ------------------------------------------------------------------------------------------------
+/** Xfer Method
+	* Version Info:
+	* 1: Initial version
+	* 2: 2026-11-22 (v141): the scripts queued behind this one
+	* 3: 2026-12-14 (G52): how many times the same script waits here (m_copies) */
+// ------------------------------------------------------------------------------------------------
+void SequentialScript::xfer( Xfer *xfer )
+{
+
+	// version
+	XferVersion currentVersion = 4;
+	XferVersion version = currentVersion;
+	xfer->xferVersion( &version, currentVersion );
+
+	// team
+	TeamID teamID = m_teamToExecOn ? m_teamToExecOn->getID() : TEAM_ID_INVALID;
+	xfer->xferUser( &teamID, sizeof( TeamID ) );
+	if( xfer->getXferMode() == XFER_LOAD )
+	{
+
+		// tie up pointer
+		m_teamToExecOn = TheTeamFactory->findTeamByID( teamID );
+
+		// sanity
+		if( teamID != TEAM_ID_INVALID && m_teamToExecOn == NULL )
+		{
+
+			DEBUG_CRASH(( "SequentialScript::xfer - Unable to find team by ID (#%d) for m_teamToExecOn\n", 
+										teamID ));
+			throw SC_INVALID_DATA;
+
+		}  // end if
+
+	}  // end if
+
+	// object id
+	xfer->xferObjectID( &m_objectID );
+
+	// saving
+	AsciiString scriptName;
+	if( xfer->getXferMode() == XFER_SAVE )
+	{
+
+		// write script name
+		scriptName = m_scriptToExecuteSequentially->getName();
+		xfer->xferAsciiString( &scriptName );
+
+	}  // end if, save
+	else
+	{
+
+		// read script name
+		xfer->xferAsciiString( &scriptName );
+
+		// script pointer
+		DEBUG_ASSERTCRASH( m_scriptToExecuteSequentially == NULL, ("SequentialScript::xfer - m_scripttoExecuteSequentially\n") );
+			
+		// find script
+		m_scriptToExecuteSequentially = const_cast<Script*>(TheScriptEngine->findScriptByName(scriptName));
+
+		// sanity	
+		DEBUG_ASSERTCRASH( m_scriptToExecuteSequentially != NULL,
+											 ("SequentialScript::xfer - m_scriptToExecuteSequentially is NULL but should not be\n") );
+
+	}  // end else, load
+
+	// current instruction
+	xfer->xferInt( &m_currentInstruction );
+
+	// times to loop
+	xfer->xferInt( &m_timesToLoop );
+
+	// frames to wait
+	xfer->xferInt( &m_framesToWait );
+
+	// dont advance instruction
+	xfer->xferBool( &m_dontAdvanceInstruction );
+
+	// (G52) how many times this same script waits here, one after the other; a save from before had one entry each
+	if( version >= 4 )
+		xfer->xferObjectID( &m_busyOne );		// (G188)
+	if( version >= 3 )
+	{
+		xfer->xferInt( &m_copies );
+		if( m_copies < 1 )
+		{
+			DEBUG_CRASH(( "SequentialScript::xfer - %d copies of a script\n", m_copies ));
+			throw SC_INVALID_DATA;
+		}
+	}
+	else
+		m_copies = 1;
+
+	/* 2026-11-22 (v141): a team or unit given a sequential script while it is still running
+		 one gets the new one queued behind it (appendSequentialScript), and the engine's save only wrote
+		 the scripts at the head of each queue.  A load lost every queued one, so when the running script
+		 ended the team stood still where the saved game went on with the next: two frames after the
+		 last of its units died a computer team's next script ordered the team on, the dead units were
+		 given goals and paths, and the replay went its own way from there (both drifts of the test
+		 replay, at 15876 and 22480).  Each script now carries the one queued behind it, and that one
+		 the next. */
+	if( version >= 2 )
+	{
+		Bool hasNext = m_nextScriptInSequence != NULL;
+		xfer->xferBool( &hasNext );
+		if( xfer->getXferMode() == XFER_LOAD )
+		{
+			DEBUG_ASSERTCRASH( m_nextScriptInSequence == NULL, ("SequentialScript::xfer - a script loaded over one already queued\n") );
+			m_nextScriptInSequence = hasNext ? newInstance( SequentialScript ) : NULL;
+		}
+		if( hasNext )
+		{
+			/* 2026-12-13 (G51): the scripts queued behind are gone through one after the other here, by the
+				 first of the queue, not each from inside the one before.  The bytes and their order are the same as
+				 ever (a save's xferSnapshot adds none of its own), but one call inside the other took 112 bytes of
+				 the stack a script on a save and 160 on a load, and a computer team's queue on a 48-player map grows
+				 by a script every frame: past 9,000 after five minutes, where the save at a rewind dot was at the
+				 edge of the thread's 1 MB and a load of it over it. */
+			if( theSequentialQueueInLoop )
+				return;		// one of those behind the first: the first goes on to the next
+			SequentialQueueLoopFlag inLoop;
+			for( SequentialScript *next = m_nextScriptInSequence; next != NULL; next = next->m_nextScriptInSequence )
+				xfer->xferSnapshot( next );		// its own part and whether one follows (loaded: that one made)
+		}
+	}
+
+}  // end xfer
+
+// ------------------------------------------------------------------------------------------------
+/** Load post process */
+// ------------------------------------------------------------------------------------------------
+void SequentialScript::loadPostProcess( void )
+{
+
+}  // end loadPostProcess
+
+#ifdef NOT_IN_USE
+//----SequentialScriptStatus Stuff ----------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------
+/** CRC */
+// ------------------------------------------------------------------------------------------------
+void SequentialScriptStatus::crc( Xfer *xfer )
+{
+
+}  // end crc
+
+// ------------------------------------------------------------------------------------------------
+/** Xfer Method
+	* Version Info:
+	* 1: Initial version */
+// ------------------------------------------------------------------------------------------------
+void SequentialScriptStatus::xfer( Xfer *xfer )
+{
+
+	// version
+	XferVersion currentVersion = 1;
+	XferVersion version = currentVersion;
+	xfer->xferVersion( &version, currentVersion );
+
+	// object id
+	xfer->xferObjectID( &m_objectID );
+
+	// sequential script completed
+	xfer->xferAsciiString( &m_sequentialScriptCompleted );
+
+	// is executing sequentially
+	xfer->xferBool( &m_isExecutingSequentially );
+
+}  // end xfer
+
+// ------------------------------------------------------------------------------------------------
+// Load post process */
+// ------------------------------------------------------------------------------------------------
+void SequentialScriptStatus::loadPostProcess( void )
+{
+
+}  // end loadPostProcess
+#endif
+
+//----Particle Editor Stuff------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+/** Updates the particle editor if its present */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::particleEditorUpdate( void )
+{
+	if (!st_ParticleDLL) {
+		return;
+	}
+
+	_updateCurrentParticleCount();
+	
+	Bool busyWait = false;
+	do {
+		if (m_firstUpdate) {
+			_appendAllParticleSystems();
+			_appendAllThingTemplates();
+		} else {
+			switch (_getEditorBehavior())
+			{			
+				case 0x00:
+				{
+					busyWait = false;
+					return;
+				}
+
+				case 0x01:
+				case 0x02:
+				{
+					_updateAndSetCurrentSystem();
+					busyWait = false;
+					break;
+				}
+				
+				case 0x03:
+				{
+					AsciiString particleSystemName = _getParticleSystemName();
+					_addUpdatedParticleSystem(particleSystemName);
+					ParticleSystemTemplate *pTemp = const_cast<ParticleSystemTemplate*>(TheParticleSystemManager->findTemplate(particleSystemName));
+					if (pTemp) {
+						// make sure that this system is fully up to date.
+						_updateAsciiStringParmsToSystem(pTemp);
+					}
+					_writeOutINI();
+					busyWait = false;
+					break;
+				}
+
+				case 0x04:
+				{
+					AsciiString particleSystemName = _getParticleSystemName();
+					_reloadParticleSystemFromINI(particleSystemName);
+					busyWait = false;
+					return;
+				}
+				
+				case 0x05:
+				{
+					int newCap = _getNewCurrentParticleCap();
+					if (newCap >= 0) {
+						// the client's particle cap (LOGIC-THREAD.md hazard 24): after the tick
+						LogicThread::callAfterTick( [newCap]() { TheWritableGlobalData->m_maxParticleCount = newCap; } );
+					}
+					busyWait = false;
+				}
+
+				case 0x06:
+				{
+					_reloadTextures();
+					busyWait = false;
+					break;
+				}
+
+				// destroy all particle systems
+				case 0x07:
+				{
+
+					TheParticleSystemManager->reset();
+
+/*
+					//iterate through particle system list and remove each particle system
+					ParticleSystemManager::ParticleSystemList particleSysList;
+					ParticleSystemManager::ParticleSystemListIt it;
+					while (true)
+					{
+						// reassign values into variables
+						particleSysList = TheParticleSystemManager->getAllParticleSystems();
+						it = particleSysList.begin();
+						if (it == particleSysList.end())
+							break;
+
+						// check to make sure the particle system is valid
+						ParticleSystem *sys = (*it);
+						if (!sys)
+							continue;
+
+						//before removing the system, make sure to remove all of its particles individually
+						while (sys->getParticleCount() > 0) {
+							TheParticleSystemManager->removeParticle(sys->getFirstParticle());
+							sys->removeParticle(sys->getFirstParticle());
+						}
+
+						TheParticleSystemManager->removeParticleSystem(sys);
+						++it;
+					}
+*/
+
+					//Int particleNum = TheParticleSystemManager->getParticleCount();
+					_updateCurrentParticleCount(); // probably don't need this...
+				}
+
+				case 0xFE:
+				{
+					busyWait = true;
+					break;
+				}
+
+				case 0xFF:
+				{
+					busyWait = false;
+					break;
+				}
+			}
+		}
+	} while (busyWait);
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Is time frozen by a script? */
+//-------------------------------------------------------------------------------------------------
+Bool ScriptEngine::isTimeFrozenScript( void )
+{
+	return m_freezeByScript;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Freeze time */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::doFreezeTime( void )
+{
+	m_freezeByScript = TRUE;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Unfreeze time */
+//-------------------------------------------------------------------------------------------------
+void ScriptEngine::doUnfreezeTime( void )
+{
+	m_freezeByScript = FALSE;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** For Debug and Internal builds, returns whether to continue (!pause), for release, returns false */
+//-------------------------------------------------------------------------------------------------
+Bool ScriptEngine::isTimeFrozenDebug(void)
+{
+	typedef Bool (*funcptr)(void);
+
+	if (st_DebugDLL) {
+		if (st_LastCurrentFrame != st_CurrentFrame) {
+			st_LastCurrentFrame = st_CurrentFrame;
+
+			ToolProc proc = findToolProc(st_DebugDLL, "CanAppContinue");
+			if (proc) {
+				st_CanAppCont = ((funcptr)proc)();
+
+				if (st_CanAppCont) {
+				}
+			}
+		}
+		return !st_CanAppCont;
+	}
+	return false;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** For Debug and Internal builds, returns whether we are running fast (skipping draw) */
+//-------------------------------------------------------------------------------------------------
+Bool ScriptEngine::isTimeFast(void)
+{
+	typedef Bool (*funcptr)(void);
+
+	if (st_DebugDLL) {
+		ToolProc proc = findToolProc(st_DebugDLL, "CanAppContinue");
+ 		proc = findToolProc(st_DebugDLL, "RunAppFast");
+		if (proc && ((funcptr)proc)()) {
+			st_AppIsFast = true;
+		} else {
+			if (st_AppIsFast) {
+				st_AppIsFast = false;
+			} 
+		}
+		if (st_AppIsFast) {
+			if ((TheGameLogic->getFrame()%10) == 0) {
+				return false;
+			}	 
+			return true;
+		} else {
+			return false;
+		}
+	}
+	return false;
+}
+
+void ScriptEngine::forceUnfreezeTime(void)
+{
+	typedef void (*funcptr)(void);
+
+	if (st_DebugDLL) {
+		ToolProc proc = findToolProc(st_DebugDLL, "ForceAppContinue");
+		if (proc) {
+			((funcptr)proc)();
+		}
+	}
+}
+
+void ScriptEngine::AppendDebugMessage(const AsciiString& strToAdd, Bool forcePause)
+{
+#ifdef INTENSE_DEBUG
+	DEBUG_LOG(("-SCRIPT- %d %s\n", TheGameLogic->getFrame(), strToAdd.str()));
+#endif
+	typedef void (*funcptr)(const char*);
+	if (!st_DebugDLL) {
+		return;
+	}
+
+	ToolProc proc;
+	if (forcePause) {
+		proc = findToolProc(st_DebugDLL, "AppendMessageAndPause");
+	} else {
+		proc = findToolProc(st_DebugDLL, "AppendMessage");
+	}
+
+	if (!proc) {
+		return;
+	}
+	AsciiString msg;
+	msg.format("%d ", TheGameLogic->getFrame());
+	msg.concat(strToAdd);
+	((funcptr)proc)(msg.str());
+}
+
+void ScriptEngine::AdjustDebugVariableData(const AsciiString& variableName, Int value, Bool forcePause)
+{
+	_adjustVariable(variableName, value, (forcePause != 0));
+}
+
+// ------------------------------------------------------------------------------------------------
+/** CRC */
+// ------------------------------------------------------------------------------------------------
+void ScriptEngine::crc( Xfer *xfer )
+{
+	// Nothing, as in retail.  The script counters and flags are not the same on every machine: the
+	// scripts a network game runs follow the local player: MultiplayerScripts.scb sets the _FACTION
+	// counter from <Local Player>'s faction, and the music, speech and victory timers key off it.  Two
+	// players of different factions hold different values from the first frames on, and none of it
+	// reaches an object (retail never CRCed it).  CRCing them
+	// (v3.0.0) put every mixed-faction network game out of sync at the first CRC frame.
+
+}  // end crc
+
+// ------------------------------------------------------------------------------------------------
+/** Version Info:
+	* 1: Initial version */
+// ------------------------------------------------------------------------------------------------
+static void xferListAsciiString( Xfer *xfer, ListAsciiString *list )
+{
+
+	// sanity
+	DEBUG_ASSERTCRASH( list != NULL, ("xferListAsciiString - Invalid parameters\n") );
+
+	// version
+	XferVersion currentVersion = 1;
+	XferVersion version = currentVersion;
+	xfer->xferVersion( &version, currentVersion );
+
+	// size of list
+	UnsignedShort count = list->size();
+	xfer->xferUnsignedShort( &count );
+
+	// list data
+	AsciiString string;
+	if( xfer->getXferMode() == XFER_SAVE )
+	{
+
+		// write each string
+		ListAsciiStringIt it;
+		for( it = list->begin(); it != list->end(); ++it )
+		{
+
+			string = *it;
+			xfer->xferAsciiString( &string );
+
+		}  // end for, it
+
+	}  // end if, save
+	else
+	{
+
+		// this list should be empty upon loading
+		if( list->empty() == FALSE )
+		{
+
+			DEBUG_CRASH(( "xferListAsciiString - list should be empty upon loading but is not\n" ));
+			throw SC_INVALID_DATA;
+
+		}  // end if
+
+		// read each string
+		for( UnsignedShort i = 0; i < count; ++i )
+		{
+
+			// read string
+			xfer->xferAsciiString( &string );
+
+			// put on list
+			list->push_back( string );
+
+		}  // end for, i
+
+	}  // end else, load
+
+}  // end xferListAsciiString
+
+// ------------------------------------------------------------------------------------------------
+/** Version Info:
+	* 1: Initial version */
+// ------------------------------------------------------------------------------------------------
+static void xferListAsciiStringUINT( Xfer *xfer, ListAsciiStringUINT *list )
+{
+
+	// sanity
+	DEBUG_ASSERTCRASH( list != NULL, ("xferListAsciiStringUINT - Invalid parameters\n") );
+
+	// version
+	XferVersion currentVersion = 1;
+	XferVersion version = currentVersion;
+	xfer->xferVersion( &version, currentVersion );
+
+	// size of list
+	UnsignedShort count = list->size();
+	xfer->xferUnsignedShort( &count );
+
+	// list data
+	AsciiString string;
+	UnsignedInt unsignedIntData;
+	if( xfer->getXferMode() == XFER_SAVE )
+	{
+
+		// write each string
+		ListAsciiStringUINTIt it;
+		for( it = list->begin(); it != list->end(); ++it )
+		{
+
+			// string
+			string = it->first;
+			xfer->xferAsciiString( &string );
+
+			// unsigned int data
+			unsignedIntData = it->second;
+			xfer->xferUnsignedInt( &unsignedIntData );
+
+		}  // end for, it
+
+	}  // end if, save
+	else
+	{
+		PairAsciiStringUINT newPair;
+
+		// this list should be empty upon loading
+		if( list->empty() == FALSE )
+		{
+
+			DEBUG_CRASH(( "xferListAsciiStringUINT - list should be empty upon loading but is not\n" ));
+			throw SC_INVALID_DATA;
+
+		}  // end if
+
+		// read each string
+		for( UnsignedShort i = 0; i < count; ++i )
+		{
+
+			// read string
+			xfer->xferAsciiString( &string );
+
+			// read unsigned int data
+			xfer->xferUnsignedInt( &unsignedIntData );
+
+			// put on list
+			newPair.first = string;
+			newPair.second = unsignedIntData;
+			list->push_back( newPair );
+
+		}  // end for, i
+
+	}  // end else, load
+
+}  // end xferListAsciiStringUINT
+
+// ------------------------------------------------------------------------------------------------
+/** Version Info:
+	* 1: Initial version */
+// ------------------------------------------------------------------------------------------------
+static void xferListAsciiStringObjectID( Xfer *xfer, ListAsciiStringObjectID *list )
+{
+
+	// sanity
+	DEBUG_ASSERTCRASH( list != NULL, ("xferListAsciiStringObjectID - Invalid parameters\n") );
+
+	// version
+	XferVersion currentVersion = 1;
+	XferVersion version = currentVersion;
+	xfer->xferVersion( &version, currentVersion );
+
+	// size of list
+	UnsignedShort count = list->size();
+	xfer->xferUnsignedShort( &count );
+
+	// list data
+	AsciiString string;
+	ObjectID objectID;
+	if( xfer->getXferMode() == XFER_SAVE )
+	{
+
+		// write each string
+		ListAsciiStringObjectIDIt it;
+		for( it = list->begin(); it != list->end(); ++it )
+		{
+
+			// string
+			string = it->first;
+			xfer->xferAsciiString( &string );
+
+			// object id
+			objectID = it->second;
+			xfer->xferObjectID( &objectID );
+
+		}  // end for, it
+
+	}  // end if, save
+	else
+	{
+		AsciiStringObjectIDPair newPair;
+
+		// this list should be empty upon loading
+		if( list->empty() == FALSE )
+		{
+
+			DEBUG_CRASH(( "xferListAsciiStringObjectID - list should be empty upon loading but is not\n" ));
+			throw SC_INVALID_DATA;
+
+		}  // end if
+
+		// read each string
+		for( UnsignedShort i = 0; i < count; ++i )
+		{
+
+			// read string
+			xfer->xferAsciiString( &string );
+
+			// read object id data
+			xfer->xferObjectID( &objectID );
+
+			// put on list
+			newPair.first = string;
+			newPair.second = objectID;
+			list->push_back( newPair );
+
+		}  // end for, i
+
+	}  // end else, load
+
+}  // end xferListAsciiStringObjectID
+
+// ------------------------------------------------------------------------------------------------
+/** Version Info:
+	* 1: Initial version */
+// ------------------------------------------------------------------------------------------------
+static void xferListAsciiStringCoord3D( Xfer *xfer, ListAsciiStringCoord3D *list )
+{
+
+	// sanity
+	DEBUG_ASSERTCRASH( list != NULL, ("xferListAsciiStringCoord3D - Invalid parameters\n") );
+
+	// version
+	XferVersion currentVersion = 1;
+	XferVersion version = currentVersion;
+	xfer->xferVersion( &version, currentVersion );
+
+	// size of list
+	UnsignedShort count = list->size();
+	xfer->xferUnsignedShort( &count );
+
+	// list data
+	AsciiString string;
+	Coord3D coord;
+	if( xfer->getXferMode() == XFER_SAVE )
+	{
+
+		// write each string
+		ListAsciiStringCoord3DIt it;
+		for( it = list->begin(); it != list->end(); ++it )
+		{
+
+			// string
+			string = it->first;
+			xfer->xferAsciiString( &string );
+
+			// coord
+			coord = it->second;
+			xfer->xferCoord3D( &coord );
+
+		}  // end for, it
+
+	}  // end if, save
+	else
+	{
+		AsciiStringCoord3DPair newPair;
+
+		// this list should be empty upon loading
+		if( list->empty() == FALSE )
+		{
+
+			DEBUG_CRASH(( "xferListAsciiStringCoord3D - list should be empty upon loading but is not\n" ));
+			throw SC_INVALID_DATA;
+
+		}  // end if
+
+		// read each string
+		for( UnsignedShort i = 0; i < count; ++i )
+		{
+
+			// read string
+			xfer->xferAsciiString( &string );
+
+			// read coord 
+			xfer->xferCoord3D( &coord );
+
+			// put on list
+			newPair.first = string;
+			newPair.second = coord;
+			list->push_back( newPair );
+
+		}  // end for, i
+
+	}  // end else, load
+
+}  // ene xferListAsciiStringCoord3D
+
+// ------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------
+void ScriptEngine::setGlobalDifficulty( GameDifficulty difficulty )
+{
+	DEBUG_LOG(("ScriptEngine::setGlobalDifficulty(%d)\n", ((Int)difficulty)));
+	m_gameDifficulty = difficulty;
+}
+
+// ------------------------------------------------------------------------------------------------
+/** Xfer method 
+	* Version Info:
+	* 1: Initial version
+	* 2: Added m_namedReveals and m_allObjectTypeLists (CBD)
+	* 3: Added m_objectsShouldReceiveDifficultyBonus (JKMCD)
+	* 4: current music track info
+	* 5: add ChooseVictimAlwaysUsesNormal
+	*/
+// ------------------------------------------------------------------------------------------------
+void ScriptEngine::xfer( Xfer *xfer )
+{
+	Int i;
+
+	// version
+	// 6: 2026-11-21: the frame an object was last made or destroyed
+	// 7: 2026-11-21: the counts "player has lost an object of a type" compares against
+	// 8: (2026-11-25, the 64 player version) 64 players' object counts
+	// 9: (G27, 2026-12-11) the script's hold on the controls, the frame it took them, the frame the match was
+	//    won on - at the end, so a check against an older build's save passes over them (QuickSaves.cpp)
+	// 10: (G28, 2026-12-11) the holds that have ended this match (getHoldRelease), last of all
+	const XferVersion currentVersion = 10;
+	XferVersion version = currentVersion;
+	xfer->xferVersion( &version, currentVersion );
+
+	// sequential script count and data
+	UnsignedShort sequentialScriptCount = m_sequentialScripts.size();
+	xfer->xferUnsignedShort( &sequentialScriptCount );
+	SequentialScript *sequentialScript;
+	if( xfer->getXferMode() == XFER_SAVE )
+	{
+
+		// save each element
+		VecSequentialScriptPtrIt it;
+		for( it = m_sequentialScripts.begin(); it != m_sequentialScripts.end(); ++it )
+		{
+
+			// get data
+			sequentialScript = *it;
+
+			// xfer data
+			xfer->xferSnapshot( sequentialScript );
+
+		}  // end for, it
+
+	}  // end if, save
+	else
+	{
+
+		// this list should be empty on loading
+		if( m_sequentialScripts.size() != 0 )
+		{
+
+			DEBUG_CRASH(( "ScriptEngine::xfer - m_sequentialScripts should be empty but is not\n" ));
+			throw SC_INVALID_DATA;
+
+		}  // end if
+
+		// read each entry
+		for( UnsignedShort i = 0; i < sequentialScriptCount; ++i )
+		{
+
+			// allocate new sequential script and put on our list
+			sequentialScript = newInstance( SequentialScript );
+
+			// tie to our list
+			m_sequentialScripts.push_back( sequentialScript );
+
+			// xfer data
+			xfer->xferSnapshot( sequentialScript );
+
+			// (G52) the first of a queue runs, and is one script: one saved as more (no save this game writes) has the
+			// rest wait behind it, as cleanupSequentialScript has them when an entry comes to the front
+			if( sequentialScript->m_copies > 1 )
+			{
+				SequentialScript *rest = newInstance( SequentialScript );
+				(*rest) = (*sequentialScript);
+				rest->m_lastScriptInSequence = NULL;
+				rest->m_copies = sequentialScript->m_copies - 1;
+				rest->m_currentInstruction = SequentialScript::START_INSTRUCTION;
+				sequentialScript->m_copies = 1;
+				sequentialScript->m_nextScriptInSequence = rest;
+			}
+
+		}  // end for i
+
+	}  // end else, load
+
+	// counters
+	// (G56b) a load writes the tables' names and counts: their indexes are made again on the next ask (a save
+	// leaves the engine as it was, the index too)
+	if( xfer->getXferMode() == XFER_LOAD )
+	{
+		m_flagsByNameValid = FALSE;
+		m_teamFlagIndicesValid = FALSE;	// (G115v)
+		m_countersByNameValid = FALSE;
+	}
+	UnsignedShort countersSize = m_numCounters;
+	xfer->xferUnsignedShort( &countersSize );
+	if( countersSize > MAX_COUNTERS )
+	{
+
+		DEBUG_CRASH(( "ScriptEngine::xfer - MAX_COUNTERS has changed size, need to version this\n" ));
+		throw SC_INVALID_DATA;
+
+	}  // end if
+	for( i = 0; i < countersSize; ++i )
+	{
+
+		// value
+		xfer->xferInt( &m_counters[ i ].value );
+
+		// name
+		xfer->xferAsciiString( &m_counters[ i ].name );
+
+		// countdown timer
+		xfer->xferBool( &m_counters[ i ].isCountdownTimer );
+		
+	}  // end for, i
+
+	// num counters
+	xfer->xferInt( &m_numCounters );
+
+	// flags
+	UnsignedShort flagsSize = m_numFlags;
+	xfer->xferUnsignedShort( &flagsSize );
+	if( flagsSize > MAX_FLAGS )
+	{
+	
+		DEBUG_CRASH(( "ScriptEngine::xfer - MAX_FLAGS has changed size, need to version this\n" ));
+		throw SC_INVALID_DATA;
+
+	}  // end if
+	for( i = 0; i < flagsSize; ++i )
+	{
+
+		// value
+		xfer->xferBool( &m_flags[ i ].value );
+		
+		// name
+		xfer->xferAsciiString( &m_flags[ i ].name );
+
+	}  // end for i
+		
+	// num flags
+	xfer->xferInt( &m_numFlags );
+
+	// attack priority info
+	UnsignedShort attackPriorityInfoSize = m_numAttackInfo;
+	xfer->xferUnsignedShort( &attackPriorityInfoSize );
+	if( attackPriorityInfoSize > MAX_ATTACK_PRIORITIES )
+	{
+
+		DEBUG_CRASH(( "ScriptEngine::xfer - MAX_ATTACK_PRIORITIES size has changed, need to version this\n" ));
+		throw SC_INVALID_DATA;
+
+	}  // end if
+	for( i = 0; i < attackPriorityInfoSize; ++i )
+	{
+
+		// xfer each data
+		xfer->xferSnapshot( &m_attackPriorityInfo[ i ] );
+
+	}  // end for i
+
+	// num attack info
+	xfer->xferInt( &m_numAttackInfo );
+
+	// end game timers
+	xfer->xferInt( &m_endGameTimer );
+	xfer->xferInt( &m_closeWindowTimer );
+
+	// named objects
+	UnsignedShort namedObjectsCount = m_namedObjects.size();
+	xfer->xferUnsignedShort( &namedObjectsCount );
+	AsciiString namedObjectName;
+	Object *obj;
+	ObjectID objectID;
+	if( xfer->getXferMode() == XFER_SAVE )
+	{
+
+		// iterate elemnts
+		VecNamedRequestsIt it;
+		for( it = m_namedObjects.begin(); it != m_namedObjects.end(); ++it )
+		{
+
+			// write name
+			namedObjectName = it->first;
+			xfer->xferAsciiString( &namedObjectName );
+
+			// write object id (note that object may be NULL)
+			obj = it->second;
+			objectID = obj ? obj->getID() : INVALID_ID;
+			xfer->xferObjectID( &objectID );
+
+		}  // end for i
+
+	}  // end if, save
+	else
+	{
+		NamedRequest req;
+
+		//
+		// list should be empty, it is legal for it to not be empty at this point
+		// according to John M., so we're clearing it now
+		//
+		m_namedObjects.clear();
+
+		// read each element
+		for( UnsignedShort i = 0; i < namedObjectsCount; ++i )
+		{
+
+			// read name
+			xfer->xferAsciiString( &namedObjectName );
+
+			// read object id and turn into object pointer
+			xfer->xferObjectID( &objectID );
+			obj = TheGameLogic->findObjectByID( objectID );
+			if( obj == NULL && objectID != INVALID_ID )
+			{
+
+				DEBUG_CRASH(( "ScriptEngine::xfer - Unable to find object by ID for m_namedObjects\n" ));
+				throw SC_INVALID_DATA;
+
+			}  // end if
+
+			// assign
+			req.first = namedObjectName;
+			req.second = obj;
+			m_namedObjects.push_back( req );
+
+		}  // end for, i
+
+	}  // end else, load
+
+	// first update
+	xfer->xferBool( &m_firstUpdate );
+	if( xfer->getXferMode() == XFER_LOAD )
+		m_askedAheadFor = 0xffffffff;		// (G164) asked anew, on what was loaded
+
+	// trade (this needs a better descriptive name (CBD)
+	xfer->xferUser( &m_fade, sizeof( TFade ) );
+
+	// min fade
+	xfer->xferReal( &m_minFade );
+
+	// max fade
+	xfer->xferReal( &m_maxFade );
+
+	// curr fade value
+	xfer->xferReal( &m_curFadeValue );
+
+	// current fade frame
+	xfer->xferInt( &m_curFadeFrame );
+
+	// fade frames increase
+	xfer->xferInt( &m_fadeFramesIncrease );
+
+	// fade frames hold
+	xfer->xferInt( &m_fadeFramesHold );
+
+	// fade frames decrease
+	xfer->xferInt( &m_fadeFramesDecrease );
+
+	// complete video
+	xferListAsciiString( xfer, &m_completedVideo );
+
+	// testing speech
+	xferListAsciiStringUINT( xfer, &m_testingSpeech );
+
+	// testing audio
+	xferListAsciiStringUINT( xfer, &m_testingAudio );
+
+	// ui interactions
+	xferListAsciiString( xfer, &m_uiInteractions );
+
+	// triggered special powers
+	UnsignedShort triggeredSpecialPowersSize = (UnsignedShort)ThePlayerList->getSavedPlayerCount();
+	xfer->xferUnsignedShort( &triggeredSpecialPowersSize );
+	if( triggeredSpecialPowersSize > MAX_PLAYER_COUNT )	// (2026-11-25, the 64 player version) EA's saves have 16
+	{
+	
+		DEBUG_CRASH(( "ScriptEngine::xfer - MAX_PLAYER_COUNT has changed, m_triggeredSpecialPowers size is now different and we must version this\n" ));
+		throw SC_INVALID_DATA;
+
+	}  // end if
+	for( i = 0; i < triggeredSpecialPowersSize; ++i )
+		xferListAsciiStringObjectID( xfer, &m_triggeredSpecialPowers[ i ] );
+
+	// midway special powers
+	UnsignedShort midwaySpecialPowersSize = (UnsignedShort)ThePlayerList->getSavedPlayerCount();
+	xfer->xferUnsignedShort( &midwaySpecialPowersSize );
+	if( midwaySpecialPowersSize > MAX_PLAYER_COUNT )	// (2026-11-25, the 64 player version) EA's saves have 16
+	{
+	
+		DEBUG_CRASH(( "ScriptEngine::xfer - MAX_PLAYER_COUNT has changed, m_midwaySpecialPowers size is now different and we must version this\n" ));
+		throw SC_INVALID_DATA;
+
+	}  // end if
+	for( i = 0; i < midwaySpecialPowersSize; ++i )
+		xferListAsciiStringObjectID( xfer, &m_midwaySpecialPowers[ i ] );
+
+	// finished special powers
+	UnsignedShort finishedSpecialPowersSize = (UnsignedShort)ThePlayerList->getSavedPlayerCount();
+	xfer->xferUnsignedShort( &finishedSpecialPowersSize );
+	if( finishedSpecialPowersSize > MAX_PLAYER_COUNT )	// (2026-11-25, the 64 player version) EA's saves have 16
+	{
+	
+		DEBUG_CRASH(( "ScriptEngine::xfer - MAX_PLAYER_COUNT has changed, m_finishedSpecialPowers size is now different and we must version this\n" ));
+		throw SC_INVALID_DATA;
+
+	}  // end if
+	for( i = 0; i < finishedSpecialPowersSize; ++i )
+		xferListAsciiStringObjectID( xfer, &m_finishedSpecialPowers[ i ] );
+
+	// completed upgrades
+	UnsignedShort completedUpgradesSize = (UnsignedShort)ThePlayerList->getSavedPlayerCount();
+	xfer->xferUnsignedShort( &completedUpgradesSize );
+	if( completedUpgradesSize > MAX_PLAYER_COUNT )	// (2026-11-25, the 64 player version) EA's saves have 16
+	{
+	
+		DEBUG_CRASH(( "ScriptEngine::xfer - MAX_PLAYER_COUNT has changed, m_completedUpgrades size is now different and we must version this\n" ));
+		throw SC_INVALID_DATA;
+
+	}  // end if
+	for( i = 0; i < completedUpgradesSize; ++i )
+		xferListAsciiStringObjectID( xfer, &m_completedUpgrades[ i ] );
+
+	// acquired sciences
+	UnsignedShort acquiredSciencesSize = (UnsignedShort)ThePlayerList->getSavedPlayerCount();
+	xfer->xferUnsignedShort( &acquiredSciencesSize );
+	if( acquiredSciencesSize > MAX_PLAYER_COUNT )	// (2026-11-25, the 64 player version) EA's saves have 16
+	{
+	
+		DEBUG_CRASH(( "ScriptEngine::xfer - MAX_PLAYER_COUNT has changed, m_acquiredSciences size is now different and we must version this\n" ));
+		throw SC_INVALID_DATA;
+
+	}  // end if
+	for( i = 0; i < acquiredSciencesSize; ++i )
+		xfer->xferScienceVec( &m_acquiredSciences[ i ] );
+
+	// topple directions
+	xferListAsciiStringCoord3D( xfer, &m_toppleDirections );
+
+	// breeze info
+	xfer->xferReal(	&m_breezeInfo.m_direction );
+	xfer->xferReal(	&m_breezeInfo.m_directionVec.x );
+	xfer->xferReal(	&m_breezeInfo.m_directionVec.y );
+	xfer->xferReal( &m_breezeInfo.m_intensity );
+	xfer->xferReal( &m_breezeInfo.m_lean );
+	xfer->xferReal( &m_breezeInfo.m_randomness );
+	xfer->xferShort( &m_breezeInfo.m_breezePeriod );
+	xfer->xferShort( &m_breezeInfo.m_breezeVersion );
+
+	// game difficulty
+	xfer->xferUser( &m_gameDifficulty, sizeof( GameDifficulty ) );
+
+	// freeze by script
+	xfer->xferBool( &m_freezeByScript );
+	
+	// version 2
+	if( version >= 2 )
+	{
+
+		// number of entries in named reveals
+		UnsignedShort namedRevealCount = m_namedReveals.size();
+		xfer->xferUnsignedShort( &namedRevealCount );
+
+		// named reveal data
+		if( xfer->getXferMode() == XFER_SAVE )
+		{
+
+			// iterate vector
+			VecNamedRevealIt it;
+			for( it = m_namedReveals.begin(); it != m_namedReveals.end(); ++it )
+			{
+
+				// name
+				xfer->xferAsciiString( &it->m_revealName );
+
+				// waypoint name
+				xfer->xferAsciiString( &it->m_waypointName );
+
+				// radius
+				xfer->xferReal( &it->m_radiusToReveal );
+
+				// player name
+				xfer->xferAsciiString( &it->m_playerName );
+				
+			}  // end for, it
+
+		}  // end if, save
+		else
+		{
+
+			// the vector should be emtpy now
+			if( m_namedReveals.empty() == FALSE )
+			{
+
+				DEBUG_CRASH(( "ScriptEngine::xfer - m_namedReveals should be empty but is not!\n" ));
+				throw SC_INVALID_DATA;
+
+			}  // end if
+
+			// read all entries
+			NamedReveal reveal;
+			for( UnsignedShort i = 0; i < namedRevealCount; ++i )
+			{
+				
+				// read name
+				xfer->xferAsciiString( &reveal.m_revealName );
+
+				// read waypoint name
+				xfer->xferAsciiString( &reveal.m_waypointName );
+
+				// read radius
+				xfer->xferReal( &reveal.m_radiusToReveal );
+				
+				// read player name
+				xfer->xferAsciiString( &reveal.m_playerName );
+
+				// put on list
+				m_namedReveals.push_back( reveal );
+
+			}  // end for, i
+
+		}  // end else, load
+
+		// all object type lists size
+		UnsignedShort allObjectTypesCount = m_allObjectTypeLists.size();
+		xfer->xferUnsignedShort( &allObjectTypesCount );
+
+		// all object type lists data
+		if( xfer->getXferMode() == XFER_SAVE )
+		{
+			
+			// iterate list
+			AllObjectTypesIt it;
+			ObjectTypes *objectTypes;
+			for( it = m_allObjectTypeLists.begin(); it != m_allObjectTypeLists.end(); ++it )
+			{
+
+				// get object types from iterator
+				objectTypes = *it;
+
+				// save object types
+				xfer->xferSnapshot( objectTypes );
+
+			}  // end for, it
+
+		}  // end if, save
+		else
+		{
+
+			// sanity, the list should be empty now
+			if( m_allObjectTypeLists.empty() == FALSE )
+			{
+
+				DEBUG_CRASH(( "ScriptEngine::xfer - m_allObjectTypeLists should be empty but is not!\n" ));
+				throw SC_INVALID_DATA;
+
+			}  // end if
+
+			// read all data
+			ObjectTypes *objectTypes;
+			for( UnsignedShort i = 0; i < allObjectTypesCount; ++i )
+			{
+
+				// allocate a new object types
+				objectTypes = newInstance( ObjectTypes );
+
+				// xfer object types data
+				xfer->xferSnapshot( objectTypes );
+
+				// put on list
+				m_allObjectTypeLists.push_back( objectTypes );
+
+			}  // end for, i
+
+		}  //  end else, load
+
+	}  // end if, version 2
+
+	if (version >= 3) {
+		xfer->xferBool(&m_objectsShouldReceiveDifficultyBonus);
+	} else {
+		m_objectsShouldReceiveDifficultyBonus = TRUE;
+	}
+
+	if (version >= 4)
+	{
+		xfer->xferAsciiString(&m_currentTrackName);
+	}
+
+	if (version >= 5)
+	{
+		xfer->xferBool(&m_ChooseVictimAlwaysUsesNormal);
+	}
+	else
+	{
+		m_ChooseVictimAlwaysUsesNormal = false;
+	}
+
+	/* 2026-11-21: the conditions that count units keep their answer for as long as this frame
+		 has not moved, so it is part of what they will answer next.  It was left out, and the objects a
+		 load builds set it to the frame of the load.  Kept here and put back once the load is over. */
+	if (version >= 6)
+	{
+		UnsignedInt countClock = m_frameObjectCountChanged;
+		xfer->xferUnsignedInt(&countClock);
+		if (xfer->getXferMode() == XFER_LOAD)
+		{
+			m_loadedFrameObjectCountChanged = countClock;
+			m_hasLoadedFrameObjectCountChanged = TRUE;
+			m_frameObjectCountChanged = countClock;
+		}
+	}
+
+	/* 2026-11-21: "player has lost an object of a type" answers yes when the count is below what
+		 it was the last time the condition asked, and that last count was not saved: a load started every
+		 count at none, so a loss between that last asking and the save was never seen afterwards. */
+	if (version >= 7)
+	{
+		for (Int p = 0; p < (version >= 8 ? ThePlayerList->getSavedPlayerCount() : LEGACY_PLAYER_COUNT); ++p)
+		{
+			UnsignedShort count = (UnsignedShort)m_objectCounts[p].size();
+			xfer->xferUnsignedShort(&count);
+			if (xfer->getXferMode() == XFER_LOAD)
+			{
+				m_objectCounts[p].clear();
+				for (UnsignedShort k = 0; k < count; ++k)
+				{
+					AsciiString typeName;
+					Int typeCount = 0;
+					xfer->xferAsciiString(&typeName);
+					xfer->xferInt(&typeCount);
+					m_objectCounts[p][typeName] = typeCount;
+				}
+			}
+			else
+			{
+				for (ObjectTypeCount::iterator it = m_objectCounts[p].begin(); it != m_objectCounts[p].end(); ++it)
+				{
+					AsciiString typeName = it->first;
+					Int typeCount = it->second;
+					xfer->xferAsciiString(&typeName);
+					xfer->xferInt(&typeCount);
+				}
+			}
+		}
+	}
+
+	/* (G27, 2026-12-11) The script's hold on the controls.  Not saved before, a load put the controls in the
+		 player's hands whatever the script was doing: a Challenge replay rewound into its intro and taken command of
+		 could build a Dozer half a minute before the intro gives anyone the controls.  9 bytes, after the block's older
+		 parts (an older build's save is checked without them, QuickSaves.cpp).  A save from before says nothing: the
+		 hold is unknown after it (isInputHoldKnown) until something says what it is there. */
+	if (version >= 9)
+	{
+		xfer->xferBool(&m_inputHeldByScript);
+		xfer->xferUnsignedInt(&m_inputHeldSinceFrame);
+		xfer->xferUnsignedInt(&m_runWinFrame);
+		if (xfer->getXferMode() == XFER_LOAD)
+			m_inputHoldKnown = TRUE;
+	}
+	else if (xfer->getXferMode() == XFER_LOAD)
+	{
+		m_inputHoldKnown = FALSE;
+	}
+
+	/* (G28, 2026-12-11) The holds that have ended this match, each as (the frame it was taken, the frame the
+		 controls came back): their count, the pairs, and the count once more, the block's last 4 bytes, so a match's
+		 save is read from its end for when an intro gives the controls back (QuickSaves_holdReleaseAfter). */
+	if (version >= 10)
+	{
+		UnsignedInt count = (UnsignedInt)m_holdReleases.size();
+		xfer->xferUnsignedInt(&count);
+		if (xfer->getXferMode() == XFER_LOAD)
+		{
+			m_holdReleases.clear();
+			if (count > 100000)
+				throw XFER_INVALID_PARAMETERS;
+		}
+		for (UnsignedInt i = 0; i < count; ++i)
+		{
+			UnsignedInt since = 0, released = 0;
+			if (xfer->getXferMode() != XFER_LOAD)
+			{
+				since = m_holdReleases[i].first;
+				released = m_holdReleases[i].second;
+			}
+			xfer->xferUnsignedInt(&since);
+			xfer->xferUnsignedInt(&released);
+			if (xfer->getXferMode() == XFER_LOAD)
+				m_holdReleases.push_back(std::make_pair(since, released));
+		}
+		UnsignedInt countAgain = count;
+		xfer->xferUnsignedInt(&countAgain);
+		if (xfer->getXferMode() == XFER_LOAD && countAgain != count)
+			throw XFER_INVALID_PARAMETERS;
+	}
+	else if (xfer->getXferMode() == XFER_LOAD)
+	{
+		m_holdReleases.clear();
+	}
+
+	if( xfer->getXferMode() == XFER_LOAD ) {
+		// We are doing a load.  If there is no fade active, do a black fade in to start.
+		// 2026-11-20: not for a replay's rewind point: the picture holds through that load, and
+		// the fade hid every health bar and production picture for a second after each jump
+		if (m_fade == FADE_NONE && !TheGameLogic->isLoadingWithoutScreen()) {
+			m_fade = FADE_MULTIPLY; //default to a fade in from black.
+			m_curFadeFrame = 0;
+			m_minFade = 1.0f;
+			m_maxFade = 0.0f;	
+			m_fadeFramesIncrease = 0;
+			m_fadeFramesHold = 0;
+			m_fadeFramesDecrease = FRAMES_TO_FADE_IN_AT_START;
+			m_curFadeValue = 0.0f;
+		}
+	}
+}  // end xfer
+
+// ------------------------------------------------------------------------------------------------
+/** 2026-11-21: the parts of the script state a replay drift is to be compared by, one line each:
+	* every sequential script with where it stands, then the counters and flags in use.  The save of the
+	* whole engine only says at which value it first differs, which names nothing. */
+// ------------------------------------------------------------------------------------------------
+void ScriptEngine::describeForReplay( std::vector< AsciiString > &lines ) const
+{
+	// 2026-11-23 (Multi-Core 7): each line written into the list's own string where there is one, so a list
+	// kept from the last time is written again without a new string per line (the replay's truth takes this on
+	// a helper every rewind point, and every new string waited on the allocator's lock); the same lines
+	size_t used = 0;
+	#define DESCRIBE_LINE( args ) do { if( used == lines.size() ) lines.push_back( AsciiString() ); lines[ used++ ].format args; } while( 0 )
+	DESCRIBE_LINE( ( "sequential scripts %d", (Int)m_sequentialScripts.size() ) );
+	for( VecSequentialScriptPtr::const_iterator it = m_sequentialScripts.begin(); it != m_sequentialScripts.end(); ++it )
+	{
+		const SequentialScript *seq = *it;
+		DESCRIBE_LINE( ( "seq %s team %u object %u instruction %d loop %d wait %d hold %d",
+			seq->m_scriptToExecuteSequentially ? seq->m_scriptToExecuteSequentially->getName().str() : "(none)",
+			seq->m_teamToExecOn ? (UnsignedInt)seq->m_teamToExecOn->getID() : 0, (UnsignedInt)seq->m_objectID,
+			seq->m_currentInstruction, seq->m_timesToLoop, seq->m_framesToWait, (Int)seq->m_dontAdvanceInstruction ) );
+		// (v141) and the ones queued behind it, which a load used to lose
+		for( const SequentialScript *next = seq ? seq->m_nextScriptInSequence : NULL; next; next = next->m_nextScriptInSequence )
+		{
+			// (G52) an entry for the same script waiting several times says how many ("x9000"), one line for them all
+			char copies[ 24 ] = "";
+			if( next->m_copies > 1 )
+				snprintf( copies, sizeof( copies ), " x%d", next->m_copies );
+			DESCRIBE_LINE( ( "  then %s team %u object %u instruction %d loop %d wait %d hold %d%s",
+				next->m_scriptToExecuteSequentially ? next->m_scriptToExecuteSequentially->getName().str() : "(none)",
+				next->m_teamToExecOn ? (UnsignedInt)next->m_teamToExecOn->getID() : 0, (UnsignedInt)next->m_objectID,
+				next->m_currentInstruction, next->m_timesToLoop, next->m_framesToWait, (Int)next->m_dontAdvanceInstruction,
+				copies ) );
+		}
+	}
+	DESCRIBE_LINE( ( "counters %d", m_numCounters ) );
+	for( Int i = 1; i < m_numCounters && i < MAX_COUNTERS; ++i )
+	{
+		DESCRIBE_LINE( ( "counter %s = %d%s", m_counters[ i ].name.str(), m_counters[ i ].value, m_counters[ i ].isCountdownTimer ? " timer" : "" ) );
+	}
+	DESCRIBE_LINE( ( "flags %d", m_numFlags ) );
+	for( Int i = 1; i < m_numFlags && i < MAX_FLAGS; ++i )
+	{
+		DESCRIBE_LINE( ( "flag %s = %d", m_flags[ i ].name.str(), (Int)m_flags[ i ].value ) );
+	}
+	DESCRIBE_LINE( ( "named objects %d, attack priorities %d", (Int)m_namedObjects.size(), m_numAttackInfo ) );
+	lines.resize( used );
+	#undef DESCRIBE_LINE
+}
+
+// ------------------------------------------------------------------------------------------------
+/** 2026-12-13 (G51): for the profile, one line: how many queues of sequential scripts there are,
+	* how many scripts wait in them in all, the longest one, and the scripts most queued.  Reads only. */
+// ------------------------------------------------------------------------------------------------
+void ScriptEngine::describeSequentialQueues( char *out, Int room ) const
+{
+	enum { KINDS = 24 };
+	const Script *kind[ KINDS ];
+	Int kindCount[ KINDS ];
+	Int kinds = 0;
+	Int queues = 0, scripts = 0, entries = 0, longest = 0, over100 = 0;
+	const SequentialScript *longestFirst = NULL;
+	for( VecSequentialScriptPtr::const_iterator it = m_sequentialScripts.begin(); it != m_sequentialScripts.end(); ++it )
+	{
+		const SequentialScript *first = *it;
+		if( first == NULL )
+			continue;
+		++queues;
+		Int length = 0;
+		Int lastAt = -1;
+		for( const SequentialScript *seq = first; seq; seq = seq->m_nextScriptInSequence )
+		{
+			// (G52) an entry stands for m_copies scripts
+			length += seq->m_copies;
+			++entries;
+			// a queue is mostly the same script over and over: the one before is looked at first
+			if( lastAt >= 0 && kind[ lastAt ] == seq->m_scriptToExecuteSequentially )
+			{
+				kindCount[ lastAt ] += seq->m_copies;
+				continue;
+			}
+			Int at = 0;
+			while( at < kinds && kind[ at ] != seq->m_scriptToExecuteSequentially )
+				++at;
+			if( at < kinds )
+				kindCount[ at ] += seq->m_copies;
+			else if( kinds < KINDS )
+			{
+				kind[ kinds ] = seq->m_scriptToExecuteSequentially;
+				kindCount[ kinds++ ] = seq->m_copies;
+			}
+			else
+				at = -1;
+			lastAt = at;
+		}
+		scripts += length;
+		if( length > 100 )
+			++over100;
+		if( length > longest )
+		{
+			longest = length;
+			longestFirst = first;
+		}
+	}
+	Int used = snprintf( out, room, "%d queues, %d scripts in them in %d entries, %d queues over 100, the longest %d ('%s' on %s %s)",
+		queues, scripts, entries, over100, longest,
+		longestFirst && longestFirst->m_scriptToExecuteSequentially ? longestFirst->m_scriptToExecuteSequentially->getName().str() : "-",
+		longestFirst && longestFirst->m_teamToExecOn ? "team" : "object",
+		longestFirst && longestFirst->m_teamToExecOn ? longestFirst->m_teamToExecOn->getName().str() : "" );
+	// the scripts most queued, the most first
+	for( Int rank = 0; rank < 4 && used > 0 && used < room; ++rank )
+	{
+		Int best = -1;
+		for( Int at = 0; at < kinds; ++at )
+			if( kindCount[ at ] > 0 && ( best < 0 || kindCount[ at ] > kindCount[ best ] ) )
+				best = at;
+		if( best < 0 )
+			break;
+		const Int wrote = snprintf( out + used, room - used, "%s'%s' %d", rank ? ", " : " | most queued: ",
+			kind[ best ] ? kind[ best ]->getName().str() : "-", kindCount[ best ] );
+		if( wrote < 0 || wrote >= room - used )
+			break;
+		used += wrote;
+		kindCount[ best ] = -kindCount[ best ];
+	}
+}
+
+#ifdef DEBUG_LOGGING
+// ------------------------------------------------------------------------------------------------
+/** (G52) A queue as the scripts it runs, one after the other, however its entries count them. */
+// ------------------------------------------------------------------------------------------------
+namespace
+{
+	struct SeqScriptCursor
+	{
+		const SequentialScript *entry;
+		Int copy;		///< which of the entry's copies, 0 the first
+		SeqScriptCursor( const SequentialScript *first ) : entry( first ), copy( 0 ) { }
+		Bool atEnd( void ) const { return entry == NULL; }
+		void next( void )
+		{
+			if( ++copy >= entry->m_copies )
+			{
+				entry = entry->m_nextScriptInSequence;
+				copy = 0;
+			}
+		}
+	};
+
+	Bool sameScriptValues( const SequentialScript *a, const SequentialScript *b )
+	{
+		return a->m_teamToExecOn == b->m_teamToExecOn && a->m_objectID == b->m_objectID
+			&& a->m_scriptToExecuteSequentially == b->m_scriptToExecuteSequentially
+			&& a->m_currentInstruction == b->m_currentInstruction && a->m_timesToLoop == b->m_timesToLoop
+			&& a->m_framesToWait == b->m_framesToWait && a->m_dontAdvanceInstruction == b->m_dontAdvanceInstruction;
+	}
+
+	/// two queues script by script: -1 the same, else where the first difference is (or where one of them ends)
+	Int firstScriptDifference( const SequentialScript *a, const SequentialScript *b )
+	{
+		SeqScriptCursor ca( a ), cb( b );
+		Int at = 0;
+		while( !ca.atEnd() && !cb.atEnd() )
+		{
+			if( !sameScriptValues( ca.entry, cb.entry ) )
+				return at;
+			ca.next();
+			cb.next();
+			++at;
+		}
+		return ( ca.atEnd() && cb.atEnd() ) ? -1 : at;
+	}
+
+	/// two queues kept alike entry by entry: the same values and counts in the same places
+	Bool sameEntries( const SequentialScript *a, const SequentialScript *b )
+	{
+		for( ; a != NULL && b != NULL; a = a->m_nextScriptInSequence, b = b->m_nextScriptInSequence )
+			if( a->m_copies != b->m_copies || !sameScriptValues( a, b ) )
+				return FALSE;
+		return a == NULL && b == NULL;
+	}
+
+	/// a queue written as the game wrote one before G52 (SequentialScript version 2): an entry for each script
+	void xferQueueTheOldWay( Xfer *xfer, const SequentialScript *first )
+	{
+		SeqScriptCursor c( first );
+		while( !c.atEnd() )
+		{
+			const SequentialScript *seq = c.entry;
+			XferVersion version = 2;
+			xfer->xferVersion( &version, 2 );
+			TeamID teamID = seq->m_teamToExecOn ? seq->m_teamToExecOn->getID() : TEAM_ID_INVALID;
+			xfer->xferUser( &teamID, sizeof( TeamID ) );
+			ObjectID objectID = seq->m_objectID;
+			xfer->xferObjectID( &objectID );
+			AsciiString scriptName = seq->m_scriptToExecuteSequentially ? seq->m_scriptToExecuteSequentially->getName() : AsciiString();
+			xfer->xferAsciiString( &scriptName );
+			Int currentInstruction = seq->m_currentInstruction, timesToLoop = seq->m_timesToLoop, framesToWait = seq->m_framesToWait;
+			xfer->xferInt( &currentInstruction );
+			xfer->xferInt( &timesToLoop );
+			xfer->xferInt( &framesToWait );
+			Bool hold = seq->m_dontAdvanceInstruction;
+			xfer->xferBool( &hold );
+			c.next();
+			Bool hasNext = !c.atEnd();
+			xfer->xferBool( &hasNext );
+		}
+	}
+
+	/// queues loaded into scratch scripts, none of them in the game: false if the load stopped
+	Bool loadScratchQueues( const std::vector< char > &bytes, size_t queues, std::vector< SequentialScript * > &into )
+	{
+		XferLoad load;
+		load.setOptions( XO_NO_POST_PROCESSING );		// nothing of these for the game's own after-load list
+		load.openFromMemory( "SequentialQueuesRoundTrip", bytes.empty() ? NULL : &bytes[ 0 ], bytes.size() );
+		Bool whole = TRUE;
+		try
+		{
+			for( size_t q = 0; q < queues; ++q )
+			{
+				SequentialScript *first = newInstance( SequentialScript );
+				into.push_back( first );
+				load.xferSnapshot( first );
+			}
+		}
+		catch( ... )
+		{
+			whole = FALSE;
+		}
+		load.close();
+		return whole;
+	}
+
+	void deleteScratchQueues( std::vector< SequentialScript * > &queues )
+	{
+		for( size_t q = 0; q < queues.size(); ++q )
+		{
+			SequentialScript *seq = queues[ q ];
+			while( seq )
+			{
+				SequentialScript *next = seq->m_nextScriptInSequence;
+				seq->deleteInstance();
+				seq = next;
+			}
+		}
+		queues.clear();
+	}
+
+	Real msSince( Int64 start )
+	{
+		const Int64 freq = Clock_Ticks_Per_Second();
+		return freq > 0 ? (Real)( (double)( Clock_Ticks() - start ) * 1000.0 / (double)freq ) : 0.0f;
+	}
+}
+
+// ------------------------------------------------------------------------------------------------
+/** 2026-12-14 (G52): the profile's proof that a save and a load leave the sequential queues as they were.
+	* Every queue is saved into memory as a save saves it, loaded back into scratch scripts (none of them in the
+	* game: no post-load list, deleted after), compared with the game's own script by script and entry by entry, and
+	* saved again to compare the bytes.  Then written as the game wrote them before G52 (an entry for each script,
+	* version 2) and loaded the same way, which has to give the same scripts.  Reads the game's queues only. */
+// ------------------------------------------------------------------------------------------------
+void ScriptEngine::testSequentialQueuesRoundTrip( char *out, Int room )
+{
+	std::vector< SequentialScript * > firsts;
+	Int scripts = 0, entries = 0;
+	for( VecSequentialScriptPtrIt it = m_sequentialScripts.begin(); it != m_sequentialScripts.end(); ++it )
+	{
+		if( *it == NULL )
+			continue;
+		firsts.push_back( *it );
+		for( const SequentialScript *seq = *it; seq; seq = seq->m_nextScriptInSequence )
+		{
+			scripts += seq->m_copies;
+			++entries;
+		}
+	}
+
+	// saved as a save saves them, and loaded back
+	Int64 start = Clock_Ticks();
+	std::vector< char > saved;
+	{
+		XferSave save;
+		save.openInMemory( "SequentialQueuesRoundTrip" );
+		for( size_t q = 0; q < firsts.size(); ++q )
+			save.xferSnapshot( firsts[ q ] );
+		save.takeData( saved );
+	}
+	const Real saveMS = msSince( start );
+	std::vector< SequentialScript * > loaded;
+	start = Clock_Ticks();
+	const Bool loadedAll = loadScratchQueues( saved, firsts.size(), loaded );
+	const Real loadMS = msSince( start );
+	Int queuesDiffering = 0, firstQueue = -1, firstScript = -1;
+	if( loadedAll )
+	{
+		for( size_t q = 0; q < firsts.size(); ++q )
+		{
+			const Int at = firstScriptDifference( firsts[ q ], loaded[ q ] );
+			if( at >= 0 || !sameEntries( firsts[ q ], loaded[ q ] ) )
+			{
+				if( queuesDiffering++ == 0 )
+				{
+					firstQueue = (Int)q;
+					firstScript = at;
+				}
+			}
+		}
+	}
+	// saved again from what was loaded
+	std::vector< char > savedAgain;
+	if( loadedAll )
+	{
+		XferSave save;
+		save.openInMemory( "SequentialQueuesRoundTrip" );
+		for( size_t q = 0; q < loaded.size(); ++q )
+			save.xferSnapshot( loaded[ q ] );
+		save.takeData( savedAgain );
+	}
+	const Bool sameBytes = loadedAll && savedAgain == saved;
+	deleteScratchQueues( loaded );
+
+	// the old way: an entry for each script; (G53) not past 50,000 scripts, where it takes a second and more
+	const Bool tryOldWay = scripts <= 50000;
+	start = Clock_Ticks();
+	std::vector< char > savedOld;
+	if( tryOldWay )
+	{
+		XferSave save;
+		save.openInMemory( "SequentialQueuesRoundTrip" );
+		for( size_t q = 0; q < firsts.size(); ++q )
+			xferQueueTheOldWay( &save, firsts[ q ] );
+		save.takeData( savedOld );
+	}
+	const Real saveOldMS = msSince( start );
+	std::vector< SequentialScript * > loadedOld;
+	start = Clock_Ticks();
+	const Bool loadedAllOld = tryOldWay && loadScratchQueues( savedOld, firsts.size(), loadedOld );
+	const Real loadOldMS = msSince( start );
+	Int oldDiffering = 0, oldFirstQueue = -1, oldFirstScript = -1;
+	if( loadedAllOld )
+	{
+		for( size_t q = 0; q < firsts.size(); ++q )
+		{
+			const Int at = firstScriptDifference( firsts[ q ], loadedOld[ q ] );
+			if( at >= 0 && oldDiffering++ == 0 )
+			{
+				oldFirstQueue = (Int)q;
+				oldFirstScript = at;
+			}
+		}
+	}
+	deleteScratchQueues( loadedOld );
+
+	char loadedText[ 160 ], oldText[ 160 ];
+	if( !loadedAll )
+		snprintf( loadedText, sizeof( loadedText ), "THE LOAD STOPPED" );
+	else if( queuesDiffering == 0 )
+		snprintf( loadedText, sizeof( loadedText ), "the same, script by script and entry by entry" );
+	else
+		snprintf( loadedText, sizeof( loadedText ), "DIFFERENT in %d queues (the first: queue %d, script %d)", queuesDiffering, firstQueue, firstScript );
+	if( !tryOldWay )
+		snprintf( oldText, sizeof( oldText ), "not tried (more than 50,000 scripts)" );
+	else if( !loadedAllOld )
+		snprintf( oldText, sizeof( oldText ), "THE LOAD STOPPED" );
+	else if( oldDiffering == 0 )
+		snprintf( oldText, sizeof( oldText ), "the same scripts" );
+	else
+		snprintf( oldText, sizeof( oldText ), "DIFFERENT in %d queues (the first: queue %d, script %d)", oldDiffering, oldFirstQueue, oldFirstScript );
+	snprintf( out, room, "%d queues, %d scripts in %d entries | saved %u bytes in %.1f ms, loaded in %.1f ms: %s | saved again: %s"
+		" | the old way (an entry a script) %u bytes, saved in %.1f ms, loaded in %.1f ms: %s",
+		(Int)firsts.size(), scripts, entries, (UnsignedInt)saved.size(), saveMS, loadMS, loadedText,
+		sameBytes ? "the same bytes" : "DIFFERENT BYTES", (UnsignedInt)savedOld.size(), saveOldMS, loadOldMS, oldText );
+}
+#else
+void ScriptEngine::testSequentialQueuesRoundTrip( char *out, Int room )
+{
+	if( room > 0 )
+		out[ 0 ] = 0;
+}
+#endif
+
+// ------------------------------------------------------------------------------------------------
+/** 2026-11-21: objects destroyed or made while a load finishes move the clock; the game that was
+	* saved had not seen them, so the saved value goes back on.  Called again at the very end of a load. */
+// ------------------------------------------------------------------------------------------------
+void ScriptEngine::restoreObjectCountClockAfterLoad( void )
+{
+	if( m_hasLoadedFrameObjectCountChanged )
+		m_frameObjectCountChanged = m_loadedFrameObjectCountChanged;
+}
+
+// ------------------------------------------------------------------------------------------------
+/** Load post process */
+// ------------------------------------------------------------------------------------------------
+void ScriptEngine::loadPostProcess( void )
+{
+	ScriptEngine_forgetSideScripts();		// (G115h)
+	restoreObjectCountClockAfterLoad();
+
+	// Now that we've loaded everything, go through and set them all back in sync with what we
+	// currently think they should be.
+	TheScriptActions->doEnableOrDisableObjectDifficultyBonuses(m_objectsShouldReceiveDifficultyBonus);
+
+	// (G27) the client as the script left it on the saved frame: in an intro or a cinematic the controls stay away
+	// from the player until the script gives them back.  The load's reset had given them to him.  A save from before
+	// version 9 does not say (isInputHoldKnown); the client is left as the load left it then.
+	if (m_inputHoldKnown)
+	{
+		TheScriptActions->giveInputHoldToClient(m_inputHeldByScript);
+		if (m_inputHeldByScript)
+			DEBUG_LOG(("INPUT HOLD: frame %u, loaded where a script holds the controls (since frame %u): the player gets them when it gives them back\n",
+				TheGameLogic->getFrame(), m_inputHeldSinceFrame));
+	}
+	else
+		DEBUG_LOG(("INPUT HOLD: frame %u, loaded from a save from before G27: whether a script holds the controls is not known yet\n",
+			TheGameLogic->getFrame()));
+
+	if (m_currentTrackName.isNotEmpty())
+	{
+		AudioEventRTS event(m_currentTrackName);
+		event.setPlayerIndex(ThePlayerList->getLocalPlayer()->getPlayerIndex());
+		TheAudio->addAudioEvent(&event);
+	}
+
+}  // end loadPostProcess
+
+//#if defined(_DEBUG) || defined(_INTERNAL)
+void ScriptEngine::debugVictory( void )
+{
+	ScriptAction *action = newInstance(ScriptAction)(ScriptAction::VICTORY);
+	TheScriptActions->executeAction(action);
+}
+//#endif
+
+Bool ScriptEngine::hasShownMPLocalDefeatWindow(void)
+{
+	return m_shownMPLocalDefeatWindow;
+}
+
+void ScriptEngine::markMPLocalDefeatWindowShown(void)
+{
+	m_shownMPLocalDefeatWindow = TRUE;
+}
+
+// ------------------------------------------------------------------------------------------------
+/** Misc helper functions (ParticleEdit, etc) */
+// ------------------------------------------------------------------------------------------------
+
+void _appendMessage(const AsciiString& str, Bool isTrueMessage, Bool shouldPause)
+{
+	REPLAY_TRACE(( "S %s %d", str.str(), (Int)isTrueMessage ));
+	typedef void (*funcptr)(const char*);
+
+	AsciiString msg;
+	msg.format("%d ", TheGameLogic->getFrame());
+	if (isTrueMessage) {
+		msg.concat("Run script - ");
+	} else {
+		msg.concat("Run script false -");
+	}
+	msg.concat(str);
+
+#ifdef INTENSE_DEBUG
+	DEBUG_LOG(("-SCRIPT- %s\n", msg.str()));
+#endif
+	if (!st_DebugDLL) {
+		return;
+	}
+
+	ToolProc proc;
+	if (shouldPause) {
+		proc = findToolProc(st_DebugDLL, "AppendMessageAndPause");
+	} else {
+		proc = findToolProc(st_DebugDLL, "AppendMessage");
+	}
+	if (!proc) {
+		return;
+	}
+
+	((funcptr)proc)(msg.str());
+}
+
+void _adjustVariable(const AsciiString& str, Int value, Bool shouldPause)
+{
+	typedef void (*funcptr)(const char*, const char*);
+	if (!st_DebugDLL) {
+		return;
+	}
+
+	ToolProc proc;
+	if (shouldPause) {
+		proc = findToolProc(st_DebugDLL, "AdjustVariableAndPause");
+	} else {
+		proc = findToolProc(st_DebugDLL, "AdjustVariable");
+	}
+
+	if (!proc) {
+		return;
+	}
+
+	char buff[12];	// for sprintf
+	sprintf(buff, "%d", value);
+
+	((funcptr)proc)(str.str(), buff);
+}
+
+void _updateFrameNumber( void )
+{
+	if (TheScriptEngine->isTimeFast()) return;
+	typedef void (*funcptr)(int);
+	if (!st_DebugDLL) {
+		return;
+	}
+
+	ToolProc proc;
+	proc = findToolProc(st_DebugDLL, "SetFrameNumber");
+	if (!proc) {
+		return;
+	}
+
+	UnsignedInt frameNum = TheGameLogic->getFrame();
+
+	((funcptr)proc)(frameNum);
+}
+
+void _appendAllParticleSystems( void )
+{
+	typedef void (*funcptr)(const char*);
+	if (!st_ParticleDLL) {
+		return;
+	}
+	ToolProc proc;
+
+	proc = findToolProc(st_ParticleDLL, "RemoveAllParticleSystems");
+	if (proc) {
+		proc();
+	} else {
+		return;
+	}
+
+	proc = findToolProc(st_ParticleDLL, "AppendParticleSystem");
+	if (!proc) {
+		return;
+	}
+
+	// Copy just the names for the list of particle system templates
+	ParticleSystemManager::TemplateMap::iterator begin(TheParticleSystemManager->beginParticleSystemTemplate());
+	ParticleSystemManager::TemplateMap::iterator end(TheParticleSystemManager->endParticleSystemTemplate());
+	for (; begin != end; ++begin) {
+		((funcptr)proc)((*begin).first.str());
+	}
+}
+
+// all ThingTemplates can be thrown with a particle system, so...
+void _appendAllThingTemplates( void )
+{
+	typedef void (*funcptr)(const char*);
+	if (!st_ParticleDLL) {
+		return;
+	}
+	ToolProc proc;
+
+	proc = findToolProc(st_ParticleDLL, "RemoveAllThingTemplates");
+	if (proc) {
+		proc();
+	} else {
+		return;
+	}
+
+	proc = findToolProc(st_ParticleDLL, "AppendThingTemplate");
+	if (!proc) {
+		return;
+	}
+
+	const ThingTemplate *pTemplate = TheThingFactory->firstTemplate();
+	while (pTemplate) {
+		((funcptr)proc)(pTemplate->getName().str());
+		pTemplate = pTemplate->friend_getNextTemplate();
+	}
+
+}
+
+
+void _addUpdatedParticleSystem( AsciiString particleSystemName )
+{
+	typedef void (*funcptr)(const char*);
+	typedef void (*funcptr2)(ParticleSystemTemplate*);
+	if (!st_ParticleDLL) {
+		return;
+	}
+
+	if (TheParticleSystemManager->findTemplate(particleSystemName)) {
+		return;
+	}
+	
+	ToolProc proc, proc2;
+	proc = findToolProc(st_ParticleDLL, "AppendParticleSystem");
+	if (!proc) {
+		return;
+	}
+
+	proc2 = findToolProc(st_ParticleDLL, "UpdateSystemUseParameters");
+	if (!proc2) {
+		return;
+	}
+
+
+	ParticleSystemTemplate *pTemplate = TheParticleSystemManager->newTemplate(particleSystemName);
+	if (!pTemplate) {
+		return;
+	}
+
+	((funcptr)proc)(pTemplate->getName().str());
+	((funcptr2)proc2)(pTemplate);
+}
+
+AsciiString _getParticleSystemName( void )
+{
+	typedef void (*funcptr)(char*);
+
+	if (!st_ParticleDLL) {
+		return AsciiString::TheEmptyString;
+	}
+
+	ToolProc proc;
+	proc = findToolProc(st_ParticleDLL, "GetSelectedParticleSystemName");
+	if (!proc) {
+		return AsciiString::TheEmptyString;
+	}
+
+	static char buff[1024];
+
+	((funcptr) proc)(buff);
+
+	return AsciiString(buff);
+}
+
+void _updatePanelParameters( ParticleSystemTemplate *particleTemplate )
+{
+	typedef void (*funcptr)(ParticleSystemTemplate*);
+	
+	if (!st_ParticleDLL) {
+		return;
+	}
+
+	ToolProc proc;	
+	proc = findToolProc(st_ParticleDLL, "UpdateCurrentParticleSystem");
+	if (!proc) {
+		return;
+	}
+
+	((funcptr) proc)(particleTemplate);
+}
+
+void _updateAsciiStringParmsToSystem( ParticleSystemTemplate *particleTemplate )
+{
+	typedef void (*funcptr)(int, char*, ParticleSystemTemplate **);
+
+	if (!st_ParticleDLL || !particleTemplate) {
+		return;
+	}
+
+	ToolProc proc;	
+	proc = findToolProc(st_ParticleDLL, "GetSelectedParticleAsciiStringParm");
+
+	if (!proc) {
+		return;
+	}
+	
+	char buff[ARBITRARY_BUFF_SIZE];
+	ParticleSystemTemplate* otherTemp;
+
+	((funcptr) proc)(0, buff, &otherTemp); // PARM_ParticleTypeName
+	if (otherTemp == particleTemplate) {
+		particleTemplate->m_particleTypeName.set(buff);	
+	}
+
+	
+	((funcptr) proc)(1, buff, &otherTemp); // PARM_SlaveSystemName
+	if (otherTemp == particleTemplate) {
+		particleTemplate->m_slaveSystemName.set(buff);
+	}
+
+	((funcptr) proc)(2, buff, &otherTemp); // PARM_AttachedSystemName
+	if (otherTemp == particleTemplate) {
+		particleTemplate->m_attachedSystemName.set(buff);	
+	}
+}
+
+extern void _updateAsciiStringParmsFromSystem( ParticleSystemTemplate *particleTemplate )
+{
+	typedef void (*funcptr)(int, const char*, ParticleSystemTemplate**);
+
+	if (!st_ParticleDLL || !particleTemplate) {
+		return;
+	}
+
+	ToolProc proc;	
+	proc = findToolProc(st_ParticleDLL, "UpdateParticleAsciiStringParm");
+
+	if (!proc) {
+		return;
+	}
+
+	((funcptr) proc)(0, particleTemplate->m_particleTypeName.str(), NULL);	// PARM_ParticleTypeName
+	((funcptr) proc)(1, particleTemplate->m_slaveSystemName.str(), NULL);	// PARM_SlaveSystemName
+	((funcptr) proc)(2, particleTemplate->m_attachedSystemName.str(), NULL);	// PARM_AttachedSystemName
+
+}
+
+#define BACKUP_FILE_NAME	"Data\\INI\\ParticleSystem"
+#define BACKUP_EXT				"BAK"
+static void _writeOutINI( void )
+{
+	// currently, this uses NO intelligence. It blindly iterates through all of the 
+	// particle system templates and writes out every field that it thinks it should.
+	const int maxFileLength = 128;
+	char buff[maxFileLength];
+	
+	File *saveFile = NULL;
+	
+	int i = 0;
+	do {
+		if (saveFile) {
+				saveFile->close();
+				saveFile = NULL;
+		}
+		sprintf(buff, "%s%d.%s", BACKUP_FILE_NAME, i, BACKUP_EXT);
+		saveFile = TheFileSystem->openFile(buff, File::READ | File::TEXT);
+		++i;
+	} while (saveFile);
+
+	saveFile = TheFileSystem->openFile(buff, File::WRITE | File::TEXT);
+	if (!saveFile) {
+		return;
+	}
+	
+	// save the old file
+	File *oldINI = TheFileSystem->openFile("Data\\INI\\ParticleSystem.ini", File::READ | File::TEXT);
+	
+	if (oldINI) {
+		char singleChar;
+		while (oldINI->position() != oldINI->size()) {
+			oldINI->read(&singleChar, 1);
+			saveFile->write(&singleChar, 1);
+		}
+		oldINI->close();
+		oldINI = NULL;
+		saveFile->close();
+		saveFile = NULL;
+
+	}
+
+
+	// open the .ini file for writing, truncate.
+	File *newINI = TheFileSystem->openFile("Data\\INI\\ParticleSystem.ini", File::WRITE | File::TEXT);
+
+	if (!newINI) {
+		DEBUG_CRASH(("Unable to open ParticleSystem.ini. Is it write protected?"));
+		return;
+	}
+
+	ParticleSystemManager::TemplateMap::iterator begin(TheParticleSystemManager->beginParticleSystemTemplate());
+	ParticleSystemManager::TemplateMap::iterator end(TheParticleSystemManager->endParticleSystemTemplate());
+
+	for (; begin != end; ++begin) {
+		_writeSingleParticleSystem(newINI, (*begin).second);
+	}
+
+	newINI->close();
+	newINI = NULL;
+}
+
+
+static const std::string HEADER =					"ParticleSystem";
+static const std::string SEP_SPACE =			" ";
+static const std::string SEP_HEAD	=				"  ";
+static const std::string SEP_EOL =				"\n";
+static const std::string SEP_TAB =				"\t";
+static const std::string STR_TRUE	=				"Yes";
+static const std::string STR_FALSE =			"No";
+static const std::string EQ_WITH_SPACES	=	" = ";
+static const std::string STR_R = 					"R:";
+static const std::string STR_G =					"G:";
+static const std::string STR_B =					"B:";
+static const std::string STR_X = 					"X:";
+static const std::string STR_Y =					"Y:";
+static const std::string STR_Z =					"Z:";
+
+static const std::string STR_END =				"End";
+
+static const std::string F_PRIORITY =			"Priority";
+
+static const std::string F_ISONESHOT =		"IsOneShot";
+static const std::string F_SHADER =				"Shader";
+static const std::string F_TYPE =					"Type";
+static const std::string F_PARTICLENAME =	"ParticleName";
+static const std::string F_ANGLEX =				"AngleX";
+static const std::string F_ANGLEY =				"AngleY";
+static const std::string F_ANGLEZ	=				"AngleZ";
+static const std::string F_ANGLERATEX	=		"AngularRateX";
+static const std::string F_ANGLERATEY	=		"AngularRateY";
+static const std::string F_ANGLERATEZ	=		"AngularRateZ";
+static const std::string F_ANGLEDAMP =		"AngularDamping";
+static const std::string F_VELOCITYDAMP	=	"VelocityDamping";
+static const std::string F_GRAVITY =			"Gravity";
+static const std::string F_SLAVESYSTEM =	"SlaveSystem";
+static const std::string F_SLAVEPOS =			"SlavePosOffset";
+static const std::string F_ATTACHED =			"PerParticleAttachedSystem";
+static const std::string F_LIFETIME =			"Lifetime";
+static const std::string F_SYSLIFETIME =	"SystemLifetime";
+static const std::string F_SIZE =					"Size";
+static const std::string F_STARTSIZERATE ="StartSizeRate";
+static const std::string F_SIZERATE =			"SizeRate";
+static const std::string F_SIZERATEDAMP =	"SizeRateDamping";
+
+static const std::string F_ALPHA1 =				"Alpha1";
+static const std::string F_ALPHA2 =				"Alpha2";
+static const std::string F_ALPHA3 =				"Alpha3";
+static const std::string F_ALPHA4 =				"Alpha4";
+static const std::string F_ALPHA5 =				"Alpha5";
+static const std::string F_ALPHA6 =				"Alpha6";
+static const std::string F_ALPHA7 =				"Alpha7";
+static const std::string F_ALPHA8 =				"Alpha8";
+
+static const std::string F_COLOR1 =				"Color1";
+static const std::string F_COLOR2 =				"Color2";
+static const std::string F_COLOR3 =				"Color3";
+static const std::string F_COLOR4 =				"Color4";
+static const std::string F_COLOR5 =				"Color5";
+static const std::string F_COLOR6 =				"Color6";
+static const std::string F_COLOR7 =				"Color7";
+static const std::string F_COLOR8 =				"Color8";
+static const std::string F_COLORSCALE =		"ColorScale";
+
+static const std::string F_BURSTDELAY =		"BurstDelay";
+static const std::string F_BURSTCOUNT =		"BurstCount";
+static const std::string F_INITIALDELAY =	"InitialDelay";
+static const std::string F_DRIFTVELOCITY ="DriftVelocity";
+
+static const std::string F_VELOCITYTYPE =	"VelocityType";
+
+static const std::string F_VELORTHOX =		"VelOrthoX";
+static const std::string F_VELORTHOY =		"VelOrthoY";
+static const std::string F_VELORTHOZ =		"VelOrthoZ";
+
+static const std::string F_VELSPHERE =		"VelSpherical";
+static const std::string F_HEMISPHERE	= 	"VelHemispherical";
+
+static const std::string F_VELCYLRAD =		"VelCylindricalRadial";
+static const std::string F_VELCYLNOR =		"VelCylindricalNormal";
+
+static const std::string F_VELOUTWARD =		"VelOutward";
+static const std::string F_VELOUTOTHER =	"VelOutwardOther";
+
+static const std::string F_VOLUMETYPE = 	"VolumeType";
+
+static const std::string F_VOLLINESTART =	"VolLineStart";
+static const std::string F_VOLLINEEND =		"VolLineEnd";
+
+static const std::string F_VOLBOXHALF	=		"VolBoxHalfSize";
+static const std::string F_VOLSPHERERAD	=	"VolSphereRadius";
+static const std::string F_VOLCYLRAD =		"VolCylinderRadius";
+static const std::string F_VOLCYLLEN =		"VolCylinderLength";
+static const std::string F_ISHOLLOW =			"IsHollow";
+static const std::string F_ISXYPLANAR =		"IsGroundAligned";
+static const std::string F_ISEMITABOVEGROUNDONLY 
+																			=		"IsEmitAboveGroundOnly";
+static const std::string F_ISPARTICLEUPTOWARDSEMITTER 
+																			=		"IsParticleUpTowardsEmitter";
+
+static const std::string F_WINDMOTION = "WindMotion";
+static const std::string F_WINDANGLECHANGEMIN = "WindAngleChangeMin";
+static const std::string F_WINDANGLECHANGEMAX = "WindAngleChangeMax";
+static const std::string F_WINDPINGPONGSTARTANGLEMIN = "WindPingPongStartAngleMin";
+static const std::string F_WINDPINGPONGSTARTANGLEMAX = "WindPingPongStartAngleMax";
+static const std::string F_WINDPINGPONGENDANGLEMIN = "WindPingPongEndAngleMin";
+static const std::string F_WINDPINGPONGENDANGLEMAX = "WindPingPongEndAngleMax";
+
+void _writeSingleParticleSystem( File *out, ParticleSystemTemplate *templ )
+{
+	if (!templ || !out || templ->getName().isEmpty()) {
+		// sanity
+		return;
+	}
+
+	static char buff1[ARBITRARY_BUFF_SIZE];
+	static char buff2[ARBITRARY_BUFF_SIZE];
+	static char buff3[ARBITRARY_BUFF_SIZE];
+	static char buff4[ARBITRARY_BUFF_SIZE];
+	
+
+	// the .append looks REALLY ugly, but this code was written with streams in mind, and so 
+	// these were all originally << (feed-operator for streams)
+	// I might come back and re-write this later, if there are enough complaints. ;-) jkmcd
+	// in the meantime, move along...
+	std::string thisEntry = "";
+	thisEntry.append(HEADER).append(SEP_SPACE).append(templ->getName().str()).append(SEP_EOL);
+	thisEntry.append(SEP_HEAD).append(F_PRIORITY).append(EQ_WITH_SPACES).append(ParticlePriorityNames[templ->m_priority]).append(SEP_EOL);
+	thisEntry.append(SEP_HEAD).append(F_ISONESHOT).append(EQ_WITH_SPACES).append((templ->m_isOneShot ? STR_TRUE : STR_FALSE)).append(SEP_EOL);
+	thisEntry.append(SEP_HEAD).append(F_SHADER).append(EQ_WITH_SPACES).append(ParticleShaderTypeNames[templ->m_shaderType]).append(SEP_EOL);
+	thisEntry.append(SEP_HEAD).append(F_TYPE).append(EQ_WITH_SPACES).append(ParticleTypeNames[templ->m_particleType]).append(SEP_EOL);
+	thisEntry.append(SEP_HEAD).append(F_PARTICLENAME).append(EQ_WITH_SPACES).append(templ->m_particleTypeName.str()).append(SEP_EOL);
+	
+	sprintf(buff1, FORMAT_STRING, templ->m_angleZ.getMinimumValue());
+	sprintf(buff2, FORMAT_STRING, templ->m_angleZ.getMaximumValue());
+	thisEntry.append(SEP_HEAD).append(F_ANGLEZ).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_EOL);
+
+	sprintf(buff1, FORMAT_STRING, templ->m_angularRateZ.getMinimumValue());
+	sprintf(buff2, FORMAT_STRING, templ->m_angularRateZ.getMaximumValue());
+	thisEntry.append(SEP_HEAD).append(F_ANGLERATEZ).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_EOL);
+
+	sprintf(buff1, FORMAT_STRING, templ->m_angularDamping.getMinimumValue());
+	sprintf(buff2, FORMAT_STRING, templ->m_angularDamping.getMaximumValue());
+	thisEntry.append(SEP_HEAD).append(F_ANGLEDAMP).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_EOL);
+
+	sprintf(buff1, FORMAT_STRING, templ->m_velDamping.getMinimumValue());
+	sprintf(buff2, FORMAT_STRING, templ->m_velDamping.getMaximumValue());
+	thisEntry.append(SEP_HEAD).append(F_VELOCITYDAMP).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_EOL);
+	
+	sprintf(buff1, FORMAT_STRING, templ->m_gravity);
+	thisEntry.append(SEP_HEAD).append(F_GRAVITY).append(EQ_WITH_SPACES).append(buff1).append(SEP_EOL);
+	if (!templ->m_slaveSystemName.isEmpty()) {
+		thisEntry.append(SEP_HEAD).append(F_SLAVESYSTEM).append(EQ_WITH_SPACES).append(templ->m_slaveSystemName.str()).append(SEP_EOL);
+		sprintf(buff1, FORMAT_STRING_LEADING_STRING, STR_X.c_str(), templ->m_slavePosOffset.x);
+		sprintf(buff2, FORMAT_STRING_LEADING_STRING, STR_Y.c_str(), templ->m_slavePosOffset.y);
+		sprintf(buff3, FORMAT_STRING_LEADING_STRING, STR_Z.c_str(), templ->m_slavePosOffset.z);
+		thisEntry.append(SEP_HEAD).append(F_SLAVEPOS).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_SPACE).append(buff3).append(SEP_EOL);
+	}
+
+	if (!templ->m_attachedSystemName.isEmpty()) {
+		thisEntry.append(SEP_HEAD).append(F_ATTACHED).append(EQ_WITH_SPACES).append(templ->m_attachedSystemName.str()).append(SEP_EOL);
+	}
+
+	sprintf(buff1, FORMAT_STRING, templ->m_lifetime.getMinimumValue());
+	sprintf(buff2, FORMAT_STRING, templ->m_lifetime.getMaximumValue());
+	thisEntry.append(SEP_HEAD).append(F_LIFETIME).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_EOL);
+
+	sprintf(buff1, "%d", templ->m_systemLifetime);
+	thisEntry.append(SEP_HEAD).append(F_SYSLIFETIME).append(EQ_WITH_SPACES).append(buff1).append(SEP_EOL);
+
+	sprintf(buff1, FORMAT_STRING, templ->m_startSize.getMinimumValue());
+	sprintf(buff2, FORMAT_STRING, templ->m_startSize.getMaximumValue());
+	thisEntry.append(SEP_HEAD).append(F_SIZE).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_EOL);
+	
+	sprintf(buff1, FORMAT_STRING, templ->m_startSizeRate.getMinimumValue());
+	sprintf(buff2, FORMAT_STRING, templ->m_startSizeRate.getMaximumValue());
+	thisEntry.append(SEP_HEAD).append(F_STARTSIZERATE).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_EOL);
+	
+	sprintf(buff1, FORMAT_STRING, templ->m_sizeRate.getMinimumValue());
+	sprintf(buff2, FORMAT_STRING, templ->m_sizeRate.getMaximumValue());
+	thisEntry.append(SEP_HEAD).append(F_SIZERATE).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_EOL);
+	
+	sprintf(buff1, FORMAT_STRING, templ->m_sizeRateDamping.getMinimumValue());
+	sprintf(buff2, FORMAT_STRING, templ->m_sizeRateDamping.getMaximumValue());
+	thisEntry.append(SEP_HEAD).append(F_SIZERATEDAMP).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_EOL);
+
+	sprintf(buff1, FORMAT_STRING, templ->m_alphaKey[0].var.getMinimumValue());
+	sprintf(buff2, FORMAT_STRING, templ->m_alphaKey[0].var.getMaximumValue());
+	sprintf(buff3, "%d", templ->m_alphaKey[0].frame);
+	thisEntry.append(SEP_HEAD).append(F_ALPHA1).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_SPACE).append(buff3).append(SEP_EOL);
+
+	sprintf(buff1, FORMAT_STRING, templ->m_alphaKey[1].var.getMinimumValue());
+	sprintf(buff2, FORMAT_STRING, templ->m_alphaKey[1].var.getMaximumValue());
+	sprintf(buff3, "%d", templ->m_alphaKey[1].frame);
+	thisEntry.append(SEP_HEAD).append(F_ALPHA2).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_SPACE).append(buff3).append(SEP_EOL);
+
+	sprintf(buff1, FORMAT_STRING, templ->m_alphaKey[2].var.getMinimumValue());
+	sprintf(buff2, FORMAT_STRING, templ->m_alphaKey[2].var.getMaximumValue());
+	sprintf(buff3, "%d", templ->m_alphaKey[2].frame);
+	thisEntry.append(SEP_HEAD).append(F_ALPHA3).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_SPACE).append(buff3).append(SEP_EOL);
+	
+	sprintf(buff1, FORMAT_STRING, templ->m_alphaKey[3].var.getMinimumValue());
+	sprintf(buff2, FORMAT_STRING, templ->m_alphaKey[3].var.getMaximumValue());
+	sprintf(buff3, "%d", templ->m_alphaKey[3].frame);
+	thisEntry.append(SEP_HEAD).append(F_ALPHA4).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_SPACE).append(buff3).append(SEP_EOL);
+	
+	sprintf(buff1, FORMAT_STRING, templ->m_alphaKey[4].var.getMinimumValue());
+	sprintf(buff2, FORMAT_STRING, templ->m_alphaKey[4].var.getMaximumValue());
+	sprintf(buff3, "%d", templ->m_alphaKey[4].frame);
+	thisEntry.append(SEP_HEAD).append(F_ALPHA5).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_SPACE).append(buff3).append(SEP_EOL);
+	
+	sprintf(buff1, FORMAT_STRING, templ->m_alphaKey[5].var.getMinimumValue());
+	sprintf(buff2, FORMAT_STRING, templ->m_alphaKey[5].var.getMaximumValue());
+	sprintf(buff3, "%d", templ->m_alphaKey[5].frame);
+	thisEntry.append(SEP_HEAD).append(F_ALPHA6).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_SPACE).append(buff3).append(SEP_EOL);
+	
+	sprintf(buff1, FORMAT_STRING, templ->m_alphaKey[6].var.getMinimumValue());
+	sprintf(buff2, FORMAT_STRING, templ->m_alphaKey[6].var.getMaximumValue());
+	sprintf(buff3, "%d", templ->m_alphaKey[6].frame);
+	thisEntry.append(SEP_HEAD).append(F_ALPHA7).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_SPACE).append(buff3).append(SEP_EOL);
+	
+	sprintf(buff1, FORMAT_STRING, templ->m_alphaKey[7].var.getMinimumValue());
+	sprintf(buff2, FORMAT_STRING, templ->m_alphaKey[7].var.getMaximumValue());
+	sprintf(buff3, "%d", templ->m_alphaKey[7].frame);
+	thisEntry.append(SEP_HEAD).append(F_ALPHA8).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_SPACE).append(buff3).append(SEP_EOL);
+
+	sprintf(buff1, "%s%d", STR_R.c_str(), REAL_TO_INT(templ->m_colorKey[0].color.red * 255 + 0.5));
+	sprintf(buff2, "%s%d", STR_G.c_str(), REAL_TO_INT(templ->m_colorKey[0].color.green * 255 + 0.5));
+	sprintf(buff3, "%s%d", STR_B.c_str(), REAL_TO_INT(templ->m_colorKey[0].color.blue * 255 + 0.5));
+	sprintf(buff4, "%d", templ->m_colorKey[0].frame);
+	thisEntry.append(SEP_HEAD).append(F_COLOR1).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_SPACE).append(buff3).append(SEP_SPACE).append(buff4).append(SEP_EOL);
+
+	sprintf(buff1, "%s%d", STR_R.c_str(), REAL_TO_INT(templ->m_colorKey[1].color.red * 255 + 0.5));
+	sprintf(buff2, "%s%d", STR_G.c_str(), REAL_TO_INT(templ->m_colorKey[1].color.green * 255 + 0.5));
+	sprintf(buff3, "%s%d", STR_B.c_str(), REAL_TO_INT(templ->m_colorKey[1].color.blue * 255 + 0.5));
+	sprintf(buff4, "%d", templ->m_colorKey[1].frame);
+	thisEntry.append(SEP_HEAD).append(F_COLOR2).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_SPACE).append(buff3).append(SEP_SPACE).append(buff4).append(SEP_EOL);
+
+	sprintf(buff1, "%s%d", STR_R.c_str(), REAL_TO_INT(templ->m_colorKey[2].color.red * 255 + 0.5));
+	sprintf(buff2, "%s%d", STR_G.c_str(), REAL_TO_INT(templ->m_colorKey[2].color.green * 255 + 0.5));
+	sprintf(buff3, "%s%d", STR_B.c_str(), REAL_TO_INT(templ->m_colorKey[2].color.blue * 255 + 0.5));
+	sprintf(buff4, "%d", templ->m_colorKey[2].frame);
+	thisEntry.append(SEP_HEAD).append(F_COLOR3).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_SPACE).append(buff3).append(SEP_SPACE).append(buff4).append(SEP_EOL);
+	
+	sprintf(buff1, "%s%d", STR_R.c_str(), REAL_TO_INT(templ->m_colorKey[3].color.red * 255 + 0.5));
+	sprintf(buff2, "%s%d", STR_G.c_str(), REAL_TO_INT(templ->m_colorKey[3].color.green * 255 + 0.5));
+	sprintf(buff3, "%s%d", STR_B.c_str(), REAL_TO_INT(templ->m_colorKey[3].color.blue * 255 + 0.5));
+	sprintf(buff4, "%d", templ->m_colorKey[3].frame);
+	thisEntry.append(SEP_HEAD).append(F_COLOR4).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_SPACE).append(buff3).append(SEP_SPACE).append(buff4).append(SEP_EOL);
+	
+	sprintf(buff1, "%s%d", STR_R.c_str(), REAL_TO_INT(templ->m_colorKey[4].color.red * 255 + 0.5));
+	sprintf(buff2, "%s%d", STR_G.c_str(), REAL_TO_INT(templ->m_colorKey[4].color.green * 255 + 0.5));
+	sprintf(buff3, "%s%d", STR_B.c_str(), REAL_TO_INT(templ->m_colorKey[4].color.blue * 255 + 0.5));
+	sprintf(buff4, "%d", templ->m_colorKey[4].frame);
+	thisEntry.append(SEP_HEAD).append(F_COLOR5).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_SPACE).append(buff3).append(SEP_SPACE).append(buff4).append(SEP_EOL);
+	
+	sprintf(buff1, "%s%d", STR_R.c_str(), REAL_TO_INT(templ->m_colorKey[5].color.red * 255 + 0.5));
+	sprintf(buff2, "%s%d", STR_G.c_str(), REAL_TO_INT(templ->m_colorKey[5].color.green * 255 + 0.5));
+	sprintf(buff3, "%s%d", STR_B.c_str(), REAL_TO_INT(templ->m_colorKey[5].color.blue * 255 + 0.5));
+	sprintf(buff4, "%d", templ->m_colorKey[5].frame);
+	thisEntry.append(SEP_HEAD).append(F_COLOR6).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_SPACE).append(buff3).append(SEP_SPACE).append(buff4).append(SEP_EOL);
+	
+	sprintf(buff1, "%s%d", STR_R.c_str(), REAL_TO_INT(templ->m_colorKey[6].color.red * 255 + 0.5));
+	sprintf(buff2, "%s%d", STR_G.c_str(), REAL_TO_INT(templ->m_colorKey[6].color.green * 255 + 0.5));
+	sprintf(buff3, "%s%d", STR_B.c_str(), REAL_TO_INT(templ->m_colorKey[6].color.blue * 255 + 0.5));
+	sprintf(buff4, "%d", templ->m_colorKey[6].frame);
+	thisEntry.append(SEP_HEAD).append(F_COLOR7).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_SPACE).append(buff3).append(SEP_SPACE).append(buff4).append(SEP_EOL);
+	
+	sprintf(buff1, "%s%d", STR_R.c_str(), REAL_TO_INT(templ->m_colorKey[7].color.red * 255 + 0.5));
+	sprintf(buff2, "%s%d", STR_G.c_str(), REAL_TO_INT(templ->m_colorKey[7].color.green * 255 + 0.5));
+	sprintf(buff3, "%s%d", STR_B.c_str(), REAL_TO_INT(templ->m_colorKey[7].color.blue * 255 + 0.5));
+	sprintf(buff4, "%d", templ->m_colorKey[7].frame);
+	thisEntry.append(SEP_HEAD).append(F_COLOR8).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_SPACE).append(buff3).append(SEP_SPACE).append(buff4).append(SEP_EOL);
+	
+	sprintf(buff1, FORMAT_STRING, templ->m_colorScale.getMinimumValue());
+	sprintf(buff2, FORMAT_STRING, templ->m_colorScale.getMaximumValue());
+	thisEntry.append(SEP_HEAD).append(F_COLORSCALE).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_EOL);
+	
+	sprintf(buff1, FORMAT_STRING, templ->m_burstDelay.getMinimumValue());
+	sprintf(buff2, FORMAT_STRING, templ->m_burstDelay.getMaximumValue());
+	thisEntry.append(SEP_HEAD).append(F_BURSTDELAY).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_EOL);
+	
+	sprintf(buff1, FORMAT_STRING, templ->m_burstCount.getMinimumValue());
+	sprintf(buff2, FORMAT_STRING, templ->m_burstCount.getMaximumValue());
+	thisEntry.append(SEP_HEAD).append(F_BURSTCOUNT).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_EOL);
+	
+	sprintf(buff1, FORMAT_STRING, templ->m_initialDelay.getMinimumValue());
+	sprintf(buff2, FORMAT_STRING, templ->m_initialDelay.getMaximumValue());
+	thisEntry.append(SEP_HEAD).append(F_INITIALDELAY).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_EOL);
+	
+	sprintf(buff1, FORMAT_STRING_LEADING_STRING, STR_X.c_str(), templ->m_driftVelocity.x);
+	sprintf(buff2, FORMAT_STRING_LEADING_STRING, STR_Y.c_str(), templ->m_driftVelocity.y);
+	sprintf(buff3, FORMAT_STRING_LEADING_STRING, STR_Z.c_str(), templ->m_driftVelocity.z);
+	thisEntry.append(SEP_HEAD).append(F_DRIFTVELOCITY).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_SPACE).append(buff3).append(SEP_EOL);
+
+	thisEntry.append(SEP_HEAD).append(F_VELOCITYTYPE).append(EQ_WITH_SPACES).append(EmissionVelocityTypeNames[templ->m_emissionVelocityType]).append(SEP_EOL);
+
+	if (templ->m_emissionVelocityType == ParticleSystemInfo::ORTHO) {
+
+		sprintf(buff1, FORMAT_STRING, templ->m_emissionVelocity.ortho.x.getMinimumValue());
+		sprintf(buff2, FORMAT_STRING, templ->m_emissionVelocity.ortho.x.getMaximumValue());
+		thisEntry.append(SEP_HEAD).append(F_VELORTHOX).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_EOL);
+		
+		sprintf(buff1, FORMAT_STRING, templ->m_emissionVelocity.ortho.y.getMinimumValue());
+		sprintf(buff2, FORMAT_STRING, templ->m_emissionVelocity.ortho.y.getMaximumValue());
+		thisEntry.append(SEP_HEAD).append(F_VELORTHOY).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_EOL);
+		
+		sprintf(buff1, FORMAT_STRING, templ->m_emissionVelocity.ortho.z.getMinimumValue());
+		sprintf(buff2, FORMAT_STRING, templ->m_emissionVelocity.ortho.z.getMaximumValue());
+		thisEntry.append(SEP_HEAD).append(F_VELORTHOZ).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_EOL);
+	} else if (templ->m_emissionVelocityType == ParticleSystemInfo::SPHERICAL) {
+		sprintf(buff1, FORMAT_STRING, templ->m_emissionVelocity.spherical.speed.getMinimumValue());
+		sprintf(buff2, FORMAT_STRING, templ->m_emissionVelocity.spherical.speed.getMaximumValue());
+		thisEntry.append(SEP_HEAD).append(F_VELSPHERE).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_EOL);
+
+	} else if (templ->m_emissionVelocityType == ParticleSystemInfo::HEMISPHERICAL) {
+		sprintf(buff1, FORMAT_STRING, templ->m_emissionVelocity.hemispherical.speed.getMinimumValue());
+		sprintf(buff2, FORMAT_STRING, templ->m_emissionVelocity.hemispherical.speed.getMaximumValue());
+		thisEntry.append(SEP_HEAD).append(F_HEMISPHERE).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_EOL);
+
+	} else if (templ->m_emissionVelocityType == ParticleSystemInfo::CYLINDRICAL) {
+		sprintf(buff1, FORMAT_STRING, templ->m_emissionVelocity.cylindrical.radial.getMinimumValue());
+		sprintf(buff2, FORMAT_STRING, templ->m_emissionVelocity.cylindrical.radial.getMaximumValue());
+		thisEntry.append(SEP_HEAD).append(F_VELCYLRAD).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_EOL);
+
+		sprintf(buff1, FORMAT_STRING, templ->m_emissionVelocity.cylindrical.normal.getMinimumValue());
+		sprintf(buff2, FORMAT_STRING, templ->m_emissionVelocity.cylindrical.normal.getMaximumValue());
+		thisEntry.append(SEP_HEAD).append(F_VELCYLNOR).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_EOL);
+
+	} else if (templ->m_emissionVelocityType == ParticleSystemInfo::OUTWARD) {
+		sprintf(buff1, FORMAT_STRING, templ->m_emissionVelocity.outward.speed.getMinimumValue());
+		sprintf(buff2, FORMAT_STRING, templ->m_emissionVelocity.outward.speed.getMaximumValue());
+		thisEntry.append(SEP_HEAD).append(F_VELOUTWARD).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_EOL);
+
+		sprintf(buff1, FORMAT_STRING, templ->m_emissionVelocity.outward.otherSpeed.getMinimumValue());
+		sprintf(buff2, FORMAT_STRING, templ->m_emissionVelocity.outward.otherSpeed.getMaximumValue());
+		thisEntry.append(SEP_HEAD).append(F_VELOUTOTHER).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_EOL);
+	}	
+
+	thisEntry.append(SEP_HEAD).append(F_VOLUMETYPE).append(EQ_WITH_SPACES).append(EmissionVolumeTypeNames[templ->m_emissionVolumeType]).append(SEP_EOL);
+
+	if (templ->m_emissionVolumeType == ParticleSystemInfo::POINT) {
+		// nothing to output here for lines
+	} else if (templ->m_emissionVolumeType == ParticleSystemInfo::LINE) {
+		sprintf(buff1, FORMAT_STRING_LEADING_STRING, STR_X.c_str(), templ->m_emissionVolume.line.start.x);
+		sprintf(buff2, FORMAT_STRING_LEADING_STRING, STR_Y.c_str(), templ->m_emissionVolume.line.start.y);
+		sprintf(buff3, FORMAT_STRING_LEADING_STRING, STR_Z.c_str(), templ->m_emissionVolume.line.start.z);
+		thisEntry.append(SEP_HEAD).append(F_VOLLINESTART).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_SPACE).append(buff3).append(SEP_EOL);
+
+		sprintf(buff1, FORMAT_STRING_LEADING_STRING, STR_X.c_str(), templ->m_emissionVolume.line.end.x);
+		sprintf(buff2, FORMAT_STRING_LEADING_STRING, STR_Y.c_str(), templ->m_emissionVolume.line.end.y);
+		sprintf(buff3, FORMAT_STRING_LEADING_STRING, STR_Z.c_str(), templ->m_emissionVolume.line.end.z);
+		thisEntry.append(SEP_HEAD).append(F_VOLLINEEND).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_SPACE).append(buff3).append(SEP_EOL);
+
+	} else if (templ->m_emissionVolumeType == ParticleSystemInfo::BOX) {
+		sprintf(buff1, FORMAT_STRING_LEADING_STRING, STR_X.c_str(), templ->m_emissionVolume.box.halfSize.x);
+		sprintf(buff2, FORMAT_STRING_LEADING_STRING, STR_Y.c_str(), templ->m_emissionVolume.box.halfSize.y);
+		sprintf(buff3, FORMAT_STRING_LEADING_STRING, STR_Z.c_str(), templ->m_emissionVolume.box.halfSize.z);
+		thisEntry.append(SEP_HEAD).append(F_VOLBOXHALF).append(EQ_WITH_SPACES).append(buff1).append(SEP_SPACE).append(buff2).append(SEP_SPACE).append(buff3).append(SEP_EOL);
+
+	} else if (templ->m_emissionVolumeType == ParticleSystemInfo::SPHERE) {
+		sprintf(buff1, FORMAT_STRING, templ->m_emissionVolume.sphere.radius);
+		thisEntry.append(SEP_HEAD).append(F_VOLSPHERERAD).append(EQ_WITH_SPACES).append(buff1).append(SEP_EOL);
+
+	} else if (templ->m_emissionVolumeType == ParticleSystemInfo::CYLINDER) {
+		sprintf(buff1, FORMAT_STRING, templ->m_emissionVolume.cylinder.radius);
+		thisEntry.append(SEP_HEAD).append(F_VOLCYLRAD).append(EQ_WITH_SPACES).append(buff1).append(SEP_EOL);
+
+		sprintf(buff1, FORMAT_STRING, templ->m_emissionVolume.cylinder.length);
+		thisEntry.append(SEP_HEAD).append(F_VOLCYLLEN).append(EQ_WITH_SPACES).append(buff1).append(SEP_EOL);
+	}
+
+	thisEntry.append(SEP_HEAD).append(F_ISHOLLOW).append(EQ_WITH_SPACES).append((templ->m_isEmissionVolumeHollow ? STR_TRUE : STR_FALSE)).append(SEP_EOL);
+	thisEntry.append(SEP_HEAD).append(F_ISXYPLANAR).append(EQ_WITH_SPACES).append((templ->m_isGroundAligned ? STR_TRUE : STR_FALSE)).append(SEP_EOL);
+	thisEntry.append(SEP_HEAD).append(F_ISEMITABOVEGROUNDONLY).append(EQ_WITH_SPACES).append((templ->m_isEmitAboveGroundOnly ? STR_TRUE : STR_FALSE)).append(SEP_EOL);
+	thisEntry.append(SEP_HEAD).append(F_ISPARTICLEUPTOWARDSEMITTER).append(EQ_WITH_SPACES).append((templ->m_isParticleUpTowardsEmitter ? STR_TRUE : STR_FALSE)).append(SEP_EOL);
+
+	// wind angle and stuff
+	thisEntry.append(SEP_HEAD).append(F_WINDMOTION).append(EQ_WITH_SPACES).append(WindMotionNames[templ->m_windMotion]).append(SEP_EOL);
+
+	sprintf( buff1, "%f", templ->m_windAngleChangeMin );
+	thisEntry.append(SEP_HEAD).append(F_WINDANGLECHANGEMIN).append(EQ_WITH_SPACES).append(buff1).append(SEP_EOL);
+	sprintf( buff1, "%f", templ->m_windAngleChangeMax );
+	thisEntry.append(SEP_HEAD).append(F_WINDANGLECHANGEMAX).append(EQ_WITH_SPACES).append(buff1).append(SEP_EOL);
+
+	sprintf( buff1, "%f", templ->m_windMotionStartAngleMin );
+	thisEntry.append(SEP_HEAD).append(F_WINDPINGPONGSTARTANGLEMIN).append(EQ_WITH_SPACES).append(buff1).append(SEP_EOL);
+	sprintf( buff1, "%f", templ->m_windMotionStartAngleMax );
+	thisEntry.append(SEP_HEAD).append(F_WINDPINGPONGSTARTANGLEMAX).append(EQ_WITH_SPACES).append(buff1).append(SEP_EOL);
+
+	sprintf( buff1, "%f", templ->m_windMotionEndAngleMin );
+	thisEntry.append(SEP_HEAD).append(F_WINDPINGPONGENDANGLEMIN).append(EQ_WITH_SPACES).append(buff1).append(SEP_EOL);
+	sprintf( buff1, "%f", templ->m_windMotionEndAngleMax );
+	thisEntry.append(SEP_HEAD).append(F_WINDPINGPONGENDANGLEMAX).append(EQ_WITH_SPACES).append(buff1).append(SEP_EOL);
+
+	thisEntry.append(STR_END).append(SEP_EOL).append(SEP_EOL);
+
+//	fwrite(thisEntry.c_str(), thisEntry.size(), 1, out);
+	out->write(thisEntry.c_str(), thisEntry.size());
+}
+
+static int _getEditorBehavior( void )
+{
+	typedef int (*funcptr)( void );
+
+	if (!st_ParticleDLL) {
+		return 0x00;
+	}
+
+	ToolProc proc;	
+	proc = findToolProc(st_ParticleDLL, "NextParticleEditorBehavior");
+
+	if (!proc) {
+		return 0x00;
+	}
+
+	return ((funcptr)proc)();
+}
+
+static void _updateAndSetCurrentSystem( void )
+{
+	AsciiString particleSystemName = _getParticleSystemName();
+	_addUpdatedParticleSystem(particleSystemName);
+	ParticleSystemTemplate *pTemp = const_cast<ParticleSystemTemplate*>(TheParticleSystemManager->findTemplate(particleSystemName));
+	if (pTemp) {
+		_updateAsciiStringParmsToSystem(pTemp);
+		_updateAsciiStringParmsFromSystem(pTemp);
+		_updatePanelParameters(pTemp);
+
+		if( st_particleSystemNeedsStopping ) 
+		{
+			st_particleSystem->stop();
+			st_particleSystem->destroy();
+			st_particleSystemNeedsStopping = FALSE;
+		}
+		st_particleSystem = TheParticleSystemManager->createParticleSystem(pTemp);
+		if( st_particleSystem ) 
+		{
+			if( st_particleSystem->isSystemForever() )
+				st_particleSystemNeedsStopping = TRUE;// Only infinite lifetime systems need to be stopped.
+			// You can't stop others, because you can't know if they have deleted themselves.  That used
+			// to be a tiny memory overwrite, now it is a crash since destroy() now has a function call.
+
+			ParticleSystemTemplate *parentTemp = TheParticleSystemManager->findParentTemplate(pTemp->getName(), 0);
+			if (parentTemp) {
+				ParticleSystem *parentSystem = NULL;
+				parentSystem = TheParticleSystemManager->createParticleSystem(parentTemp);
+
+				if (parentSystem) {
+					ParticleSystem::mergeRelatedParticleSystems(parentSystem, st_particleSystem, true);
+					parentSystem->stop();
+					parentSystem->destroy();
+				}
+			}
+
+			Coord3D pos;
+			pos.x = pos.y = 50 * MAP_XY_FACTOR;
+			pos.z = TheTerrainLogic->getGroundHeight(pos.x, pos.y) + 5 * MAP_XY_FACTOR;
+			st_particleSystem->setPosition(&pos);
+		}
+	}
+}
+
+static void _reloadParticleSystemFromINI( AsciiString particleSystemName )
+{
+	if (!st_ParticleDLL || particleSystemName.isEmpty()) {
+		return;
+	}
+
+	// Here's what we're doing
+	// Find the entry in Data\\INI\\ParticleSystem.ini
+	// put that whole entry into a temp file
+	// force the INI to reload with INI_LOAD_OVERWRITE
+	// force the particle system editor to recognize that the system has changed without its consent.
+
+	static char linebuff[INI_MAX_CHARS_PER_LINE + 1];
+	linebuff[0] = 0;
+
+	// save the old file
+	File *iniFile = TheFileSystem->openFile("Data\\INI\\ParticleSystem.ini", File::READ | File::TEXT);
+	File *outTempINI = NULL;
+
+	if (!iniFile) {
+		return;
+	}
+	
+	try {
+		// find the entry
+		while (!((iniFile->eof()) || INI::isDeclarationOfType("ParticleSystem", particleSystemName, linebuff))) {
+			iniFile->nextLine(linebuff, INI_MAX_CHARS_PER_LINE);
+		}
+
+		{	// copy it to a temp file
+			if (iniFile->eof()) {
+				throw 0;
+			}
+			
+			outTempINI = TheFileSystem->openFile("temporary.ini", File::WRITE | File::TEXT);
+			if (!outTempINI) {	
+				throw 0;
+			}
+
+
+			while (!(iniFile->eof() || INI::isEndOfBlock(linebuff)) ) {
+				outTempINI->write(linebuff, strlen(linebuff));
+				iniFile->nextLine(linebuff, INI_MAX_CHARS_PER_LINE);
+			}
+
+			if (iniFile->eof()) {
+				throw 1;
+			}
+			
+
+			// write out the closing "END"
+			outTempINI->write(linebuff, strlen(linebuff));
+			outTempINI->close();
+			outTempINI = NULL;
+		}
+
+		// force the current system to stop.
+		if (st_particleSystemNeedsStopping) 
+		{
+			st_particleSystem->stop();
+			st_particleSystem->destroy();
+			st_particleSystemNeedsStopping = FALSE;
+		}
+		// reload that entry
+		INI ini;
+		ini.load("temporary.ini", INI_LOAD_OVERWRITE, NULL);
+		
+		// delete the file
+//		unlink("temporary.ini");
+
+		// force the particle system to update itself
+		ParticleSystemTemplate *pTemp = const_cast<ParticleSystemTemplate*>(TheParticleSystemManager->findTemplate(particleSystemName));
+		_updateAsciiStringParmsFromSystem(pTemp);
+		_updatePanelParameters(pTemp);
+
+	} catch (int why) {
+		switch(why) 
+		{
+			case 2:	
+			case 1: if (outTempINI) { outTempINI->close(); }
+			case 0: if (iniFile) { iniFile->close(); }
+		}
+	}
+
+}
+
+static int _getNewCurrentParticleCap( void )
+{
+	typedef int (*funcptr)( void );
+
+	if (!st_ParticleDLL) {
+		return -1;
+	}
+
+	ToolProc proc;	
+	proc = findToolProc(st_ParticleDLL, "GetNewParticleCap");
+
+	if (!proc) {
+		return -1;
+	}
+
+	return ((funcptr)proc)();
+}
+
+static void _updateCurrentParticleCap( void )
+{
+	typedef void (*funcptr)( int );
+
+	if (!st_ParticleDLL) {
+		return;
+	}
+
+	ToolProc proc;	
+	proc = findToolProc(st_ParticleDLL, "UpdateCurrentParticleCap");
+
+	if (!proc) {
+		return;
+	}
+
+	((funcptr)proc)(TheGlobalData->m_maxParticleCount);
+}
+
+static void _updateCurrentParticleCount( void )
+{
+	typedef void (*funcptr)( int );
+
+	if (!st_ParticleDLL) {
+		return;
+	}
+
+	ToolProc proc;	
+	proc = findToolProc(st_ParticleDLL, "UpdateCurrentNumParticles");
+
+	if (!proc) {
+		return;
+	}
+
+	((funcptr)proc)(TheParticleSystemManager->getParticleCount());
+}
+
+static void _reloadTextures( void )
+{
+	// Need no interaction with the particle editor now.
+	ReloadAllTextures();
+}
+
+#ifdef DO_VTUNE_STUFF
+static void _initVTune()
+{
+	// always try loading it, even if -vtune wasn't specified.
+	st_vTuneDLL = loadToolDLL("vtuneapi.dll");
+// nope, not here...
+//DEBUG_ASSERTCRASH(st_vTuneDLL != NULL, "VTuneAPI DLL not found!"));
+	
+	if (st_vTuneDLL)
+	{
+		VTPause = (VTProc)::findToolProc(st_vTuneDLL, "VTPause");
+		VTResume = (VTProc)::findToolProc(st_vTuneDLL, "VTResume");
+		DEBUG_ASSERTCRASH(VTPause != NULL && VTResume != NULL, ("VTuneAPI procs not found!\n"));
+	}
+	else
+	{
+		VTPause = NULL;
+		VTResume = NULL;
+	}
+
+	if (TheGlobalData->m_vTune) 
+	{
+		// if -vtune was specified, start it paused.
+		st_EnableVTune = false;
+		if (VTPause)
+			VTPause();		
+		// only complain about it being missing if they were expecting it to be present
+		DEBUG_ASSERTCRASH(st_vTuneDLL != NULL, ("VTuneAPI DLL not found!\n"));
+	}
+	else
+	{
+		// otherwise enable it.
+		st_EnableVTune = true;
+		if (VTResume)
+			VTResume();
+	}
+}
+
+static void _updateVTune()
+{
+	if (!st_vTuneDLL) 
+		return;
+
+	if (st_EnableVTune)
+	{
+		if (VTResume)
+			VTResume();
+	}
+	else
+	{
+		if (VTPause)
+			VTPause();		
+	}
+}
+
+static void _cleanUpVTune()
+{
+	if (st_vTuneDLL) 
+	{
+		freeToolDLL(st_vTuneDLL);
+	}
+	st_vTuneDLL = NULL;
+	VTPause = NULL;
+	VTResume = NULL;
+}
+#endif	// VTUNE
+

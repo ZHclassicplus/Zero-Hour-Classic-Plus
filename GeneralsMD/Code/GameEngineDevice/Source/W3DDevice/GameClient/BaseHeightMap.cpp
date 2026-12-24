@@ -1,0 +1,3620 @@
+/*
+**	Command & Conquer Generals Zero Hour(tm)
+**	Copyright 2025 Electronic Arts Inc.
+**
+**	This program is free software: you can redistribute it and/or modify
+**	it under the terms of the GNU General Public License as published by
+**	the Free Software Foundation, either version 3 of the License, or
+**	(at your option) any later version.
+**
+**	This program is distributed in the hope that it will be useful,
+**	but WITHOUT ANY WARRANTY; without even the implied warranty of
+**	MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+**	GNU General Public License for more details.
+**
+**	You should have received a copy of the GNU General Public License
+**	along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+// Modified 2025-2026 by Olcay Seygan for Zero Hour Reforged; see the git history.
+// Modified 2026 by İlyas Akın for the macOS/Linux port; see NOTICE.md and the git history.
+// Modified for Zero Hour Classic +, December 2026, by Criteria with Claude (AI by Anthropic)
+
+////////////////////////////////////////////////////////////////////////////////
+//																																						//
+//  (c) 2001-2003 Electronic Arts Inc.																				//
+//																																						//
+////////////////////////////////////////////////////////////////////////////////
+
+// FILE: Heightmap.cpp ////////////////////////////////////////////////
+//-----------------------------------------------------------------------------
+//                                                                          
+//                       Westwood Studios Pacific.                          
+//                                                                          
+//                       Confidential Information                           
+//                Copyright (C) 2001 - All Rights Reserved                  
+//                                                                          
+//-----------------------------------------------------------------------------
+//
+// Project:   RTS3
+//
+// File name: Heightmap.cpp
+//
+// Created:   Mark W., John Ahlquist, April/May 2001
+//
+// Desc:      Draw the terrain and scorchmarks in a scene.
+//
+//-----------------------------------------------------------------------------
+
+//-----------------------------------------------------------------------------
+//         Includes                                                      
+//-----------------------------------------------------------------------------
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <assetmgr.h>
+#include <texture.h>
+#include <tri.h>
+#include <colmath.h>
+#include <coltest.h>
+#include <rinfo.h>
+#include <camera.h>
+#include "d3dx9runtime.h"
+#include "Common/GlobalData.h"
+#include "Common/JobSystem.h"
+#include "Common/PerfTimer.h"
+
+#include "GameClient/TerrainVisual.h"
+#include "GameClient/View.h"
+#include "GameClient/Water.h"
+
+#include "GameLogic/AIPathfind.h"
+#include "GameLogic/TerrainLogic.h"
+#include "GameLogic/PolygonTrigger.h"		// (look)
+#include "WW3D2/dx11runtime.h"		// (G462)
+#include "W3DDevice/GameClient/TerrainTex.h"
+#include "W3DDevice/GameClient/W3DDynamicLight.h"
+#include "W3DDevice/GameClient/W3DScene.h"
+#include "W3DDevice/GameClient/W3DTerrainTracks.h"
+#include "W3DDevice/GameClient/W3DBibBuffer.h"
+#include "W3DDevice/GameClient/W3DPropBuffer.h"
+#include "W3DDevice/GameClient/W3DTreeBuffer.h"
+#include "W3DDevice/GameClient/W3DRoadBuffer.h"
+#include "W3DDevice/GameClient/W3DBridgeBuffer.h"
+#include "W3DDevice/GameClient/W3DWaypointBuffer.h"
+#include "W3DDevice/GameClient/W3DCustomEdging.h"
+#include "W3DDevice/GameClient/WorldHeightMap.h"
+#include "GameLogic/TerrainHeightSampling.h"
+#include "W3DDevice/GameClient/W3DShaderManager.h"
+#include "W3DDevice/GameClient/W3DShadow.h"
+#include "W3DDevice/GameClient/W3DWater.h"
+#include "W3DDevice/GameClient/W3DShroud.h"
+#include "GameLogic/GameLogic.h"
+#include "WW3D2/dx8wrapper.h"
+#include "WW3D2/light.h"
+#include "WW3D2/scene.h"
+#include "WW3D2/ww3d.h"
+#include "WW3D2/dx8indexbuffer.h"
+#include "WW3D2/dx8vertexbuffer.h"
+#include "coltest.h"
+#include "colmath.h"
+#include <vector>
+#include "Lib/Clock.h"
+#include "W3DDevice/GameClient/W3DPoly.h"
+#include "W3DDevice/GameClient/W3DCustomScene.h"
+
+#include "Common/PerfTimer.h"
+#include "Common/UnitTimings.h" //Contains the DO_UNIT_TIMINGS define jba.		 
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <xmmintrin.h>		// (G131) _mm_prefetch
+#endif
+#include "W3DDevice/GameClient/BaseHeightMap.h"
+
+#include "W3DDevice/GameClient/HeightMap.h"
+#include "W3DDevice/GameClient/FlatHeightMap.h"
+#include "W3DDevice/GameClient/W3DSmudge.h"
+#include "W3DDevice/GameClient/W3DSnow.h"
+
+#ifdef _INTERNAL
+// for occasional debugging...
+//#pragma optimize("", off)
+//#pragma MESSAGE("************************************** WARNING, optimization disabled for debugging purposes")
+#endif
+
+extern FlatHeightMapRenderObjClass *TheFlatHeightMap;
+extern HeightMapRenderObjClass *TheHeightMap;
+
+//-----------------------------------------------------------------------------
+//         Private Data                                                     
+//-----------------------------------------------------------------------------
+#define SC_DETAIL_BLEND ( SHADE_CNST(ShaderClass::PASS_LEQUAL, ShaderClass::DEPTH_WRITE_ENABLE, ShaderClass::COLOR_WRITE_ENABLE, ShaderClass::SRCBLEND_ONE, \
+	ShaderClass::DSTBLEND_ZERO, ShaderClass::FOG_DISABLE, ShaderClass::GRADIENT_MODULATE, ShaderClass::SECONDARY_GRADIENT_DISABLE, ShaderClass::TEXTURING_ENABLE, \
+	ShaderClass::ALPHATEST_DISABLE, ShaderClass::CULL_MODE_ENABLE, ShaderClass::DETAILCOLOR_SCALE, ShaderClass::DETAILALPHA_DISABLE) )
+
+static ShaderClass detailOpaqueShader(SC_DETAIL_BLEND);
+
+LogicHeightMapData BaseHeightMapRenderObjClass::s_logicHeights;
+
+//-----------------------------------------------------------------------------
+//         Global Functions & Data                                              
+//-----------------------------------------------------------------------------
+/// The one-of for the terrain rendering object.
+BaseHeightMapRenderObjClass *TheTerrainRenderObject=NULL;
+
+/** Entry point so that trees can be drawn at the appropriate point in the rendering pipe for 
+    transparent objects. */
+void DoTrees(RenderInfoClass & rinfo)
+{
+	if (TheTerrainRenderObject) {
+		TheTerrainRenderObject->renderTrees(&rinfo.Camera);
+	}
+}
+
+void oversizeTheTerrain(Int amount)
+{
+	if (TheTerrainRenderObject) 
+	{
+		TheTerrainRenderObject->oversizeTerrain(amount);
+	}
+}
+
+#define DEFAULT_MAX_BATCH_SHORELINE_TILES		512	//maximum number of terrain tiles rendered per call (must fit in one VB)
+#define DEFAULT_MAX_MAP_SHORELINE_TILES		4096	//default size of array allocated to hold all map shoreline tiles.
+
+#define ADJUST_FROM_INDEX_TO_REAL(k) ((k-m_map->getBorderSizeInline())*MAP_XY_FACTOR)
+inline Int IABS(Int x) {	if (x>=0) return x; return -x;};
+
+//-----------------------------------------------------------------------------
+//         Private Functions                                               
+//-----------------------------------------------------------------------------
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::freeMapResources
+//=============================================================================
+/** Frees the w3d resources used to draw the terrain. */
+//=============================================================================
+Int BaseHeightMapRenderObjClass::freeMapResources(void)
+{
+#ifdef DO_SCORCH
+	freeScorchBuffers();
+#endif
+	REF_PTR_RELEASE(m_vertexMaterialClass);
+	REF_PTR_RELEASE(m_stageZeroTexture);
+	REF_PTR_RELEASE(m_stageOneTexture);
+	REF_PTR_RELEASE(m_stageTwoTexture);
+	REF_PTR_RELEASE(m_stageThreeTexture);
+	REF_PTR_RELEASE(m_destAlphaTexture);
+	REF_PTR_RELEASE(m_map);
+
+	return 0;
+}
+
+#ifdef DO_SCORCH
+//=============================================================================
+// BaseHeightMapRenderObjClass::drawScorches
+static void forgetKeptShore( void );		// (G401)
+
+//=============================================================================
+/** Draws the scorch marks. */
+//=============================================================================
+void BaseHeightMapRenderObjClass::drawScorches(void)
+{
+
+	updateGroundMarks();
+	updateScorches();
+	if (m_curNumScorchIndices == 0) {
+		return;
+	}
+	DX8Wrapper::Set_Index_Buffer(m_indexScorch,0);
+	DX8Wrapper::Set_Vertex_Buffer(m_vertexScorch);
+	DX8Wrapper::Set_Shader(ShaderClass::_PresetAlphaShader);
+
+	DX8Wrapper::Set_Texture(0,m_scorchTexture);
+	if (Is_Hidden() == 0) {
+		DX8Wrapper::Draw_Triangles(	0,m_curNumScorchIndices/3, 0,	m_curNumScorchVertices);
+	}
+}
+#endif
+
+
+//-----------------------------------------------------------------------------
+//         Public Functions                                                
+//-----------------------------------------------------------------------------
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::~BaseHeightMapRenderObjClass
+//=============================================================================
+/** Destructor. Releases w3d assets. */
+//=============================================================================
+BaseHeightMapRenderObjClass::~BaseHeightMapRenderObjClass(void)
+{
+	freeMapResources();
+	if (m_treeBuffer) {
+		delete m_treeBuffer;
+ 		m_treeBuffer = NULL;
+	}
+	if (m_propBuffer) {
+		delete m_propBuffer;
+ 		m_propBuffer = NULL;
+	}
+	if (m_bibBuffer) {
+		delete m_bibBuffer;
+ 		m_bibBuffer = NULL;
+	}
+#ifdef DO_ROADS
+	if (m_roadBuffer) {
+		delete m_roadBuffer;
+ 		m_roadBuffer = NULL;
+	}
+#endif
+	if (m_bridgeBuffer) {
+		delete m_bridgeBuffer;
+	}
+
+	if( m_waypointBuffer )
+	{
+		delete m_waypointBuffer;
+		m_waypointBuffer = NULL;
+	}
+	if (m_shroud) {
+		delete m_shroud;
+		m_shroud = NULL;
+	}
+	if (m_shoreLineTilePositions)	{
+		delete [] m_shoreLineTilePositions;
+		m_shoreLineTilePositions = NULL;
+	}
+	forgetKeptShore();		// (G401)
+	if (m_shoreLineSortInfos)
+	{
+		delete [] m_shoreLineSortInfos;
+		m_shoreLineSortInfos = NULL;
+	}
+}
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::BaseHeightMapRenderObjClass
+//=============================================================================
+/** Constructor. Mostly nulls out the member variables. */
+//=============================================================================
+BaseHeightMapRenderObjClass::BaseHeightMapRenderObjClass(void)
+{
+	m_x=0;
+	m_y=0;
+	m_needFullUpdate = false;
+	m_numDirtyRegions = 0;		// (G86d)
+	m_showImpassableAreas = false;
+	m_updating = false;
+	//Set height to the maximum value that can be stored.
+	//We should refine this with actual value.
+	m_maxHeight=(pow(256.0, sizeof(HeightSampleType))-1.0)*MAP_HEIGHT_SCALE;
+	m_minHeight=0;
+	m_shoreLineTilePositions=NULL;
+	m_numShoreLineTiles=0;
+	m_shoreLineSortInfos=NULL;
+	m_shoreLineSortInfosSize=0;
+	m_shoreLineSortInfosXMajor=TRUE;
+	m_shoreLineTileSortMaxCoordinate=0;
+	m_shoreLineTileSortMinCoordinate=0;
+	m_numVisibleShoreLineTiles=0;
+	m_shoreLineTilePositionsSize=0;
+	m_currentMinWaterOpacity = -1.0f;
+
+	m_vertexMaterialClass=NULL;
+	m_stageZeroTexture=NULL;
+	m_stageOneTexture=NULL;
+	m_stageTwoTexture=NULL;
+	m_stageThreeTexture=NULL;
+	m_destAlphaTexture=NULL;
+	m_map=NULL;
+	m_depthFade.X = 0.0f;
+	m_depthFade.Y = 0.0f;
+	m_depthFade.Z = 0.0f;
+	m_useDepthFade = false;
+	m_staticDiffuseGeneration = 1;
+	m_staticDiffuseStale = true;
+	m_staticDiffuseFrame = 0;
+	m_terrainContentVersion = 0;
+	m_disableTextures = false;
+	TheTerrainRenderObject = this;
+	m_treeBuffer = NULL; 
+
+	m_treeBuffer = NEW W3DTreeBuffer;
+
+	m_propBuffer = NULL; 
+
+	m_propBuffer = NEW W3DPropBuffer;
+
+
+	m_bibBuffer = NULL;
+	m_bibBuffer = NEW W3DBibBuffer;
+	m_curImpassableSlope = 45.0f;	// default to 45 degrees.
+	m_bridgeBuffer = NULL;
+	m_bridgeBuffer = NEW W3DBridgeBuffer;
+	m_waypointBuffer = NEW W3DWaypointBuffer;
+#ifdef DO_ROADS
+	m_roadBuffer = NULL;
+	m_roadBuffer = NEW W3DRoadBuffer;
+#endif
+#ifdef DO_SCORCH
+	m_vertexScorch = NULL;
+	m_indexScorch = NULL;
+	m_scorchTexture = NULL;
+	m_currentTextureLOD = 0;
+	clearAllScorches();
+#endif
+#if defined(_DEBUG) || defined(_INTERNAL)
+	if (TheGlobalData->m_shroudOn)
+		m_shroud = NEW W3DShroud;
+	else
+		m_shroud = NULL;
+#else
+	m_shroud = NEW W3DShroud;
+#endif
+	DX8Wrapper::SetCleanupHook(this);
+}
+
+void BaseHeightMapRenderObjClass::setTextureLOD(Int lod)
+{
+	// Remembered because the scorch texture is thrown away and rebuilt on a device reset, and the
+	// rebuilt one has to come back at the quality the player asked for rather than at full size.
+	m_currentTextureLOD = lod;
+
+	if (m_treeBuffer)
+		m_treeBuffer->setTextureLOD(lod);
+	if (m_map)
+		m_map->setTextureLOD(lod);
+#ifdef DO_SCORCH
+	// The terrain and the trees followed the texture quality setting and the scorch marks did not,
+	// so on Low the ground went soft underneath craters that stayed sharp.
+	applyScorchTextureLOD();
+#endif
+}
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::applyScorchTextureLOD
+//=============================================================================
+/** Push the current texture quality into the scorch texture, whenever there is one. */
+//=============================================================================
+void BaseHeightMapRenderObjClass::applyScorchTextureLOD(void)
+{
+#ifdef DO_SCORCH
+	if (m_scorchTexture && m_scorchTexture->Peek_D3D_Texture())
+		m_scorchTexture->Peek_D3D_Texture()->SetLOD((UnsignedInt)m_currentTextureLOD);
+		Direct3D11_Note_Texture_Lod_Change();	// (2026-11-25) dx11runtime.h
+#endif
+}
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::adjustTerrainLOD
+//=============================================================================
+/** Adjust the terrain Level Of Detail.  If adj > 0 , increases LOD 1 step, if 
+adj < 0 decreases it one step, if adj==0, then just sets up for the current LOD */
+//=============================================================================
+void BaseHeightMapRenderObjClass::adjustTerrainLOD(Int adj) 
+{
+	if (adj>0 && TheGlobalData->m_terrainLOD<TERRAIN_LOD_MAX) TheWritableGlobalData->m_terrainLOD=(TerrainLOD)(TheGlobalData->m_terrainLOD+1);
+	if (adj<0 && TheGlobalData->m_terrainLOD>TERRAIN_LOD_MIN) TheWritableGlobalData->m_terrainLOD=(TerrainLOD)(TheGlobalData->m_terrainLOD-1);
+
+	if (TheGlobalData->m_terrainLOD ==TERRAIN_LOD_AUTOMATIC) {
+		TheWritableGlobalData->m_terrainLOD=TERRAIN_LOD_MAX;
+	}
+
+	if (m_map==NULL) return;
+	if (m_shroud)
+		m_shroud->reset();	//need reset here since initHeightData will load new shroud.
+
+	BaseHeightMapRenderObjClass *newROBJ = NULL;
+	if (TheGlobalData->m_terrainLOD == TERRAIN_LOD_MAX) {
+		newROBJ = TheHeightMap;
+		if (newROBJ==NULL) {
+			newROBJ = NEW_REF( HeightMapRenderObjClass, () );
+		}
+	}	else {
+		newROBJ = TheFlatHeightMap;
+		if (newROBJ==NULL) {
+			newROBJ = NEW_REF( FlatHeightMapRenderObjClass, () );
+		}
+	}
+	// This mode draws no terrain object at all.  Upstream deleted the branch along with the mode
+	// itself; here the mode is still reachable from Options.ini, so the branch stays.
+	if (TheGlobalData->m_terrainLOD == TERRAIN_LOD_STRETCH_CLOUDS)
+		newROBJ = NULL;
+	RTS3DScene *pMyScene = (RTS3DScene *)Scene;
+	if (pMyScene) {
+		pMyScene->Remove_Render_Object(this);
+		pMyScene->Unregister(this, SceneClass::ON_FRAME_UPDATE);
+		// add our terrain render object to the scene
+		if (newROBJ) {
+			pMyScene->Add_Render_Object( newROBJ );
+			pMyScene->Register(newROBJ,SceneClass::ON_FRAME_UPDATE);
+		}
+	}
+
+	if (newROBJ) {
+		// apply the heightmap to the terrain render object
+		newROBJ->initHeightData( m_map->getDrawWidth(), 
+																					 m_map->getDrawHeight(),
+																					 m_map,
+																					 NULL);
+		TheTerrainRenderObject = newROBJ;
+		newROBJ->staticLightingChanged();
+		newROBJ->m_roadBuffer->loadRoads();
+	}
+	if (TheTacticalView) {
+		TheTacticalView->setAngle(TheTacticalView->getAngle() + 1);
+		TheTacticalView->setAngle(TheTacticalView->getAngle() - 1);
+	}
+}
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::ReleaseResources
+//=============================================================================
+/** Releases all w3d assets, to prepare for Reset device call. */
+//=============================================================================
+void BaseHeightMapRenderObjClass::ReleaseResources(void)
+{
+	if (m_treeBuffer) {
+		m_treeBuffer->freeTreeBuffers();
+	}
+	if (m_bibBuffer) {
+		m_bibBuffer->freeBibBuffers();
+	}
+	if (m_bridgeBuffer) {
+		m_bridgeBuffer->freeBridgeBuffers();
+	}
+
+	if( m_waypointBuffer )
+	{
+		m_waypointBuffer->freeWaypointBuffers();
+	}
+	forgetKeptShore();		// (G401)
+	// We need to save the map.
+	WorldHeightMap *pMap=NULL;
+	REF_PTR_SET(pMap, m_map);
+	freeMapResources();
+	m_map = pMap; // ref_ptr_set has already incremented the ref count.
+	if (TheWaterRenderObj)
+		TheWaterRenderObj->ReleaseResources();
+	if (TheTerrainTracksRenderObjClassSystem)
+		TheTerrainTracksRenderObjClassSystem->ReleaseResources();
+	if (TheW3DShadowManager)
+		TheW3DShadowManager->ReleaseResources();
+	if (m_shroud)
+	{	m_shroud->reset();
+		m_shroud->ReleaseResources();
+	}
+
+	if (TheSmudgeManager)
+		TheSmudgeManager->ReleaseResources();
+
+	if (TheSnowManager)
+		((W3DSnowManager *)TheSnowManager)->ReleaseResources();
+
+	//Release any resources that may be used by custom pixel/vertex shaders
+	W3DShaderManager::shutdown();
+#ifdef DO_ROADS
+	if (m_roadBuffer) {
+		m_roadBuffer->freeRoadBuffers();
+	}		  
+#endif
+}
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::ReAcquireResources
+//=============================================================================
+/** Reallocates all W3D assets after a reset.. */
+//=============================================================================
+void BaseHeightMapRenderObjClass::ReAcquireResources(void)
+{
+	W3DShaderManager::init();	//reaquire resources which may be needed by custom shaders
+
+	if (TheWaterRenderObj)
+		TheWaterRenderObj->ReAcquireResources();
+
+	if (TheTerrainTracksRenderObjClassSystem)
+		TheTerrainTracksRenderObjClassSystem->ReAcquireResources();
+
+	if (TheW3DShadowManager)
+		TheW3DShadowManager->ReAcquireResources();
+	if (m_shroud)
+		m_shroud->ReAcquireResources();
+
+	if (m_map)
+	{
+		this->initHeightData(m_x,m_y,m_map, NULL);
+		// Tell lights to update next time through.
+		m_needFullUpdate = true;
+	}
+
+	if (m_treeBuffer) {
+		m_treeBuffer->allocateTreeBuffers();
+	}
+	if (m_bibBuffer) {
+		m_bibBuffer->allocateBibBuffers();
+	}
+	if (m_bridgeBuffer) {
+		m_bridgeBuffer->allocateBridgeBuffers();
+	}
+
+	if (TheSmudgeManager)
+		TheSmudgeManager->ReAcquireResources();
+
+	if (TheSnowManager)
+		((W3DSnowManager *)TheSnowManager)->ReAcquireResources();
+
+	//Waypoint buffers are done dynamically. One line, one node (just rendered multiple times accessing other data).
+	//Internally creates it if needed.
+
+#ifdef DO_ROADS
+	if (m_roadBuffer) {
+		m_roadBuffer->allocateRoadBuffers();
+		m_roadBuffer->loadRoads();
+	}
+#endif
+
+	if (TheTacticalView)
+	{	TheTacticalView->forceRedraw();	//force map to update itself for the current camera position.
+		//for some reason we need to do it twice otherwise we sometimes end up with a black map until
+		//the player moves.
+		TheTacticalView->forceRedraw();
+	}
+}
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::doTheLight
+//=============================================================================
+/** Calculates the diffuse lighting for a vertex in the terrain, taking all of the
+static lights into account as well.  It is possible to just use the normal in the 
+vertex and let D3D do the lighting, but it is slower to render, and can only 
+handle 4 lights at this point. */
+//=============================================================================
+void BaseHeightMapRenderObjClass::doTheLight(VERTEX_FORMAT *vb, Vector3*light, Vector3*normal, RefRenderObjListIterator *pLightsIterator, UnsignedByte alpha)
+{
+#ifdef USE_NORMALS
+	vb->nx = normal->X;
+	vb->ny = normal->Y;
+	vb->nz = normal->Z;
+#else
+	Real shadeR, shadeG, shadeB;
+	Real shade;
+	shadeR = TheGlobalData->m_terrainAmbient[0].red;	//only the first terrain light contributes to ambient
+	shadeG = TheGlobalData->m_terrainAmbient[0].green;
+	shadeB = TheGlobalData->m_terrainAmbient[0].blue;
+
+	if (pLightsIterator) {
+		for (pLightsIterator->First(); !pLightsIterator->Is_Done(); pLightsIterator->Next())
+		{		
+			LightClass *pLight = (LightClass*)pLightsIterator->Peek_Obj();
+			Vector3 lightDirection(vb->x, vb->y, vb->z);
+			Real factor = 1.0f;
+			switch(pLight->Get_Type()) {
+			case LightClass::POINT:
+			case LightClass::SPOT: {
+					Vector3 lightLoc = pLight->Get_Position();
+					lightDirection -= lightLoc;
+					double range, midRange;
+					pLight->Get_Far_Attenuation_Range(midRange, range);
+					if (vb->x < lightLoc.X-range) continue;
+					if (vb->x > lightLoc.X+range) continue;
+					if (vb->y < lightLoc.Y-range) continue;
+					if (vb->y > lightLoc.Y+range) continue;
+					Real dist = lightDirection.Length();
+					if (dist >= range) continue;
+					if (midRange < 0.1) continue;
+#if 1
+					factor = 1.0f - (dist - midRange) / (range - midRange);
+#else
+					// f = 1.0 / (atten0 + d*atten1 + d*d/atten2);
+					if (fabs(range-midRange)<1e-5)	{
+						// if the attenuation range is too small assume uniform with cutoff
+						factor = 1.0;
+					}	else  {
+						factor = 1.0f/(0.1+dist/midRange + 5.0f*dist*dist/(range*range));
+					}
+#endif
+					factor = WWMath::Clamp(factor,0.0f,1.0f);
+				} 
+				break;
+			case LightClass::DIRECTIONAL:
+				lightDirection = pLight->Get_Transform().Get_Z_Vector();
+				factor = 1.0;
+				break;
+			};
+			lightDirection.Normalize();
+			Vector3 lightRay(-lightDirection.X, -lightDirection.Y, -lightDirection.Z);
+			shade = Vector3::Dot_Product(lightRay, *normal); 
+			shade *= factor;
+			Vector3 diffuse;
+			pLight->Get_Diffuse(&diffuse);
+			Vector3 ambient;
+			pLight->Get_Ambient(&ambient);
+			if (shade > 1.0) shade = 1.0;
+			if(shade < 0.0f) shade = 0.0f;
+			shadeR += shade*diffuse.X;
+			shadeG += shade*diffuse.Y;
+			shadeB += shade*diffuse.Z;		
+			shadeR += factor*ambient.X;
+			shadeG += factor*ambient.Y;
+			shadeB += factor*ambient.Z;		
+
+		}
+	} 
+	// Add in global diffuse value.
+	const RGBColor *terrainDiffuse;
+	for (Int lightIndex=0; lightIndex < TheGlobalData->m_numGlobalLights; lightIndex++)
+	{
+		shade = Vector3::Dot_Product(light[lightIndex], *normal); 
+		if (shade > 1.0) shade = 1.0;
+		if(shade < 0.0f) shade = 0.0f;
+		terrainDiffuse=&TheGlobalData->m_terrainDiffuse[lightIndex];
+		shadeR += shade*terrainDiffuse->red;
+		shadeG += shade*terrainDiffuse->green;
+		shadeB += shade*terrainDiffuse->blue;
+	}
+
+	if (shadeR > 1.0) shadeR = 1.0;
+	if(shadeR < 0.0f) shadeR = 0.0f;
+	if (shadeG > 1.0) shadeG = 1.0;
+	if(shadeG < 0.0f) shadeG = 0.0f;
+	if (shadeB > 1.0) shadeB = 1.0;
+	if(shadeB < 0.0f) shadeB = 0.0f;
+
+	if (m_useDepthFade && vb->z <= TheGlobalData->m_waterPositionZ)
+	{	//height is below water level
+		//reduce lighting values based on light fall off as it travels through water.
+		float depthScale = (1.4f - vb->z)/TheGlobalData->m_waterPositionZ;
+		shadeR *= 1.0f - depthScale * (1.0f-m_depthFade.X);
+		shadeG *= 1.0f - depthScale * (1.0f-m_depthFade.Y);
+		shadeB *= 1.0f - depthScale * (1.0f-m_depthFade.Z);
+	}
+
+	shadeR*=255.0f;
+	shadeG*=255.0f;
+	shadeB*=255.0f;
+	vb->diffuse = REAL_TO_INT(shadeB) | (REAL_TO_INT(shadeG) << 8) | (REAL_TO_INT(shadeR) << 16) | ((Int)alpha << 24);
+#endif
+}
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::updateMacroTexture
+//=============================================================================
+/** Updates the macro noise/lightmap texture (pass 3) */
+//=============================================================================
+void BaseHeightMapRenderObjClass::updateMacroTexture(AsciiString textureName)
+{
+	m_macroTextureName = textureName;
+	// Release texture.
+	REF_PTR_RELEASE(m_stageThreeTexture);
+	// Reallocate texture.
+	m_stageThreeTexture=NEW LightMapTerrainTextureClass(m_macroTextureName);	
+}
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::reset
+//=============================================================================
+/** Updates the macro noise/lightmap texture (pass 3) */
+//=============================================================================
+void BaseHeightMapRenderObjClass::reset(void)
+{
+	m_numDirtyRegions = 0;		// (G86d) the last map's rectangles are not this one's
+	if (m_treeBuffer) {
+		m_treeBuffer->clearAllTrees();
+	}
+	if (m_propBuffer) {
+		m_propBuffer->clearAllProps();
+	}
+	clearAllScorches();
+#ifdef TEST_CUSTOM_EDGING
+	m_customEdging ->clearAllEdging();
+#endif
+#ifdef DO_ROADS
+	if (m_roadBuffer) {
+		m_roadBuffer->clearAllRoads();
+	}
+#endif
+	if (m_bridgeBuffer) {
+		m_bridgeBuffer->clearAllBridges();
+	}
+
+	if (m_bibBuffer) {
+		m_bibBuffer->clearAllBibs();
+	}
+
+	m_showAsVisibleCliff.clear();
+
+	if (m_shroud)
+	{	m_shroud->reset();
+		m_shroud->setBorderShroudLevel((W3DShroudLevel)TheGlobalData->m_shroudAlpha);	//assume border is always black at start.
+	}
+}
+
+/**@todo: Ray intersection needs to be optimized with some sort of grid-tracing
+(ala line drawing).  We should also try making the search in a front->back order
+relative to the ray so we can early exit as soon as we have a hit.
+*
+//=============================================================================
+// BaseHeightMapRenderObjClass::Cast_Ray
+//=============================================================================
+/** Return intersection of a ray with the heightmap mesh.
+This is a quick version that just checks every polygon inside
+a 2D bounding rectangle of the ray projected onto the heightfield plane.
+For most of our view-picking cases the ray in almost perpendicular to the
+map plane so this is very quick (small bounding box).  But it can become slow
+for arbitrary rays such as those used in AI visbility checks.(2 units on
+opposite corners of the map would check every polygon in the map).
+*/
+//=============================================================================
+bool BaseHeightMapRenderObjClass::Cast_Ray(RayCollisionTestClass & raytest)
+{
+	TriClass tri;
+	Bool hit = false;
+	Int X,Y;
+	Vector3 normal,P0,P1,P2,P3;
+	Bool hasP0 = false;
+	Bool hasP1 = false;
+
+	if (!m_map)
+		return false;	//need valid pointer to heightmap samples
+//HeightSampleType *pData = m_map->getDataPtr();
+	//Clip ray to extents of heightfield
+	AABoxClass hbox;
+	LineSegClass lineseg,lineseg2;
+	CastResultStruct	result;
+	Int StartCellX = 0;
+	Int EndCellX = 0;
+ 	Int StartCellY = 0;
+	Int EndCellY = 0;
+	const Int overhang = 2*32+m_map->getBorderSizeInline(); // Allow picking past the edge for scrolling & objects.
+ 	Vector3 minPt(MAP_XY_FACTOR*(-overhang), MAP_XY_FACTOR*(-overhang), -MAP_XY_FACTOR);
+	Vector3 maxPt(MAP_XY_FACTOR*(m_map->getXExtent()+overhang), 
+		MAP_XY_FACTOR*(m_map->getYExtent()+overhang), MAP_HEIGHT_SCALE*m_map->getMaxHeightValue()+MAP_XY_FACTOR);
+	MinMaxAABoxClass mmbox(minPt, maxPt);
+	hbox.Init(mmbox);
+
+	lineseg=raytest.Ray;
+
+	//Set initial ray endpoints
+	P0 = raytest.Ray.Get_P0();
+	P1 = raytest.Ray.Get_P1();
+	result.ComputeContactPoint=true;
+
+	Int p;
+	for (p=0; p<3; p++) {
+		//find intersection point of ray and terrain bounding box
+		result.Reset();
+		result.ComputeContactPoint=true;
+		Bool newP0 = false;
+		Bool newP1 = false;
+
+		if (CollisionMath::Collide(lineseg,hbox,&result))
+		{	//ray intersects terrain or starts inside the terrain.
+			// StartBad means the ray already begins inside the box, so there is nothing to clip and
+			// P0 stands as it is.  Treating it as a failure left hasP0 false and threw the whole cast
+			// away, which is what a camera zoomed below the box ceiling did to every ground click.
+			hasP0 = true;
+			if (!result.StartBad)	//check if start point inside terrain
+			{
+				newP0 = P0 != result.ContactPoint;
+				P0 = result.ContactPoint;			//make intersection point the new start of the ray.
+			}
+
+			//reverse direction of original ray and clip again to extent of
+			//heightmap
+			result.Fraction=1.0f;	//reset the result
+			result.StartBad=false;
+			lineseg2.Set(lineseg.Get_P1(),lineseg.Get_P0());	//reverse line segment
+			if (CollisionMath::Collide(lineseg2,hbox,&result))
+			{	hasP1 = true;
+				if (!result.StartBad)	//check if end point inside terrain
+				{
+					newP1 = P1 != result.ContactPoint;
+					P1 = result.ContactPoint;	//make intersection point the new end pont of ray
+				}
+			}
+		}
+
+		// The ray never reached the box, so there is no cell range to search.
+		if (!hasP0 || !hasP1)
+			break;
+
+		// Take the 2D bounding box of ray and check heights
+		// inside this box for intersection.
+		if (P0.X > P1.X) {	//flip start/end points
+			StartCellX = REAL_TO_INT_FLOOR(P1.X/MAP_XY_FACTOR);
+			EndCellX = REAL_TO_INT_CEIL(P0.X/MAP_XY_FACTOR);
+		}	else {
+			StartCellX = REAL_TO_INT_FLOOR(P0.X/MAP_XY_FACTOR);
+			EndCellX = REAL_TO_INT_CEIL(P1.X/MAP_XY_FACTOR);
+		}
+		if (P0.Y > P1.Y) {	//flip start/end points
+			StartCellY = REAL_TO_INT_FLOOR(P1.Y/MAP_XY_FACTOR);
+			EndCellY = REAL_TO_INT_CEIL(P0.Y/MAP_XY_FACTOR);
+		}	else {
+			StartCellY = REAL_TO_INT_FLOOR(P0.Y/MAP_XY_FACTOR);
+			EndCellY = REAL_TO_INT_CEIL(P1.Y/MAP_XY_FACTOR);
+		}
+
+		Int i, j, minHt, maxHt;
+
+		minHt = m_map->getMaxHeightValue();
+		maxHt = 0;
+
+		for (j=StartCellY; j<=EndCellY; j++) {
+			for (i=StartCellX; i<=EndCellX; i++) {
+				Int cur = getClipHeight(i+m_map->getBorderSizeInline(),j+m_map->getBorderSizeInline());	// Int: tall maps
+				if (cur<minHt) minHt = cur;
+				if (maxHt<cur) maxHt = cur;
+			}
+		}
+		Vector3 minPt(MAP_XY_FACTOR*(StartCellX-1), MAP_XY_FACTOR*(StartCellY-1), MAP_HEIGHT_SCALE*(minHt-1));
+		Vector3 maxPt(MAP_XY_FACTOR*(EndCellX+1), MAP_XY_FACTOR*(EndCellY+1), MAP_HEIGHT_SCALE*(maxHt+1));
+		MinMaxAABoxClass mmbox(minPt, maxPt);
+		hbox.Init(mmbox);
+
+		// Narrowing has stopped moving the ends, so another pass would search the same box.  The
+		// cell range above is computed first either way, so an end that needed no clipping still
+		// leaves a range behind instead of the previous pass's.
+		if (!newP0 && !newP1)
+			break;
+	}
+
+	// Neither end was ever placed on the terrain box, so there is nothing to search.
+	if (!hasP0 || !hasP1)
+		return false;
+
+	raytest.Result->ComputeContactPoint=true;	//tell CollisionMath that we need point.
+
+	// Adjust indexes into the bordered height map.
+
+	StartCellX += m_map->getBorderSizeInline();
+	EndCellX += m_map->getBorderSizeInline();
+	StartCellY += m_map->getBorderSizeInline();
+	EndCellY += m_map->getBorderSizeInline();
+
+	Int offset;
+	for (offset = 1; offset < 5; offset *= 3) {
+		for (Y=StartCellY-offset; Y<=EndCellY+offset; Y++) { 
+
+			for (X=StartCellX-offset; X<=EndCellX+offset; X++) {
+				//test the 2 triangles in this cell
+				//	3-----2
+				//  |    /|
+				//  |  /  |
+				//	|/    |
+				//  0-----1
+
+				//bottom triangle first
+				P0.X=ADJUST_FROM_INDEX_TO_REAL(X);
+				P0.Y=ADJUST_FROM_INDEX_TO_REAL(Y);
+				P0.Z=MAP_HEIGHT_SCALE*(float)getClipHeight(X, Y);
+
+				P1.X=ADJUST_FROM_INDEX_TO_REAL(X+1);
+				P1.Y=ADJUST_FROM_INDEX_TO_REAL(Y);
+				P1.Z=MAP_HEIGHT_SCALE*(float)getClipHeight(X+1, Y);
+
+				P2.X=ADJUST_FROM_INDEX_TO_REAL(X+1);
+				P2.Y=ADJUST_FROM_INDEX_TO_REAL(Y+1);
+				P2.Z=MAP_HEIGHT_SCALE*(float)getClipHeight(X+1, Y+1);
+
+				P3.X=ADJUST_FROM_INDEX_TO_REAL(X);
+				P3.Y=ADJUST_FROM_INDEX_TO_REAL(Y+1);
+				P3.Z=MAP_HEIGHT_SCALE*(float)getClipHeight(X, Y+1);
+
+
+				tri.V[0] = &P0; 
+				tri.V[1] = &P1;
+				tri.V[2] = &P2;
+				
+				tri.N = &normal;
+
+				tri.Compute_Normal();
+
+				hit = hit || (Bool)CollisionMath::Collide(raytest.Ray, tri, raytest.Result);
+
+				if (raytest.Result->StartBad)
+					return true;
+
+				//top triangle
+				tri.V[0] = &P2; 
+				tri.V[1] = &P3;
+				tri.V[2] = &P0;
+				
+				tri.N = &normal;
+
+				tri.Compute_Normal();
+
+				hit = hit || (Bool)CollisionMath::Collide(raytest.Ray, tri, raytest.Result);
+
+				if (hit)
+					raytest.Result->SurfaceType = SURFACE_TYPE_DEFAULT;	///@todo: WW3D uses this to return dirt, grass, etc.  Do we need this?
+			}
+			// Don't break.  It is possible to intersect 2 triangles, and the second is closer. if (hit) break;
+		}
+		// Don't break.  It is possible to intersect 2 triangles, and the second is closer. if (hit) break;
+	}
+	return hit;
+}
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::Cast_Ray_Along
+//=============================================================================
+/** (G212) Cast_Ray for a ray that runs far along the ground: a shadow's, from the top of what casts it down the sun's light.
+Cast_Ray makes every triangle of the rectangle between the ray's two ends, twice over, with a normal each: that is right for a click
+of the mouse, whose ray comes down nearly upright, but where a big map's ground goes deep one new piece of wreck kept its shadow's
+helper busy for five to twenty milliseconds, and the picture waited for it.  A ray meets the ground only in the cells it passes over.
+Those and the ones beside them are gone through here in the same order, row by row, a cell's lower triangle first; the first one hit
+is the answer there too (its "hit ||" asks nobody after that), so it is the same answer. */
+//=============================================================================
+bool BaseHeightMapRenderObjClass::Cast_Ray_Along(RayCollisionTestClass & raytest)
+{
+	if (!m_map)
+		return false;
+
+	// the part of the ray inside the map's box, as Cast_Ray's first pass has it
+	const Int border = m_map->getBorderSizeInline();
+	const Int overhang = 2*32+border;
+	Vector3 minPt(MAP_XY_FACTOR*(-overhang), MAP_XY_FACTOR*(-overhang), -MAP_XY_FACTOR);
+	Vector3 maxPt(MAP_XY_FACTOR*(m_map->getXExtent()+overhang),
+		MAP_XY_FACTOR*(m_map->getYExtent()+overhang), MAP_HEIGHT_SCALE*m_map->getMaxHeightValue()+MAP_XY_FACTOR);
+	MinMaxAABoxClass mmbox(minPt, maxPt);
+	AABoxClass hbox;
+	hbox.Init(mmbox);
+	Vector3 from = raytest.Ray.Get_P0();
+	Vector3 to = raytest.Ray.Get_P1();
+	CastResultStruct clip;
+	clip.ComputeContactPoint = true;
+	if (!CollisionMath::Collide(raytest.Ray, hbox, &clip))
+		return false;
+	if (!clip.StartBad)
+		from = clip.ContactPoint;
+	clip.Fraction = 1.0f;
+	clip.StartBad = false;
+	LineSegClass back;
+	back.Set(raytest.Ray.Get_P1(), raytest.Ray.Get_P0());
+	if (!CollisionMath::Collide(back, hbox, &clip))
+		return false;
+	if (!clip.StartBad)
+		to = clip.ContactPoint;
+
+	raytest.Result->ComputeContactPoint = true;	//tell CollisionMath that we need point.
+
+	const Vector3 along = to - from;
+	const Real flat = (Real)sqrt(along.X*along.X + along.Y*along.Y);
+	const Real beyond = 4.0f*MAP_XY_FACTOR / (flat > 1.0f ? flat : 1.0f);		// Cast_Ray looks up to three cells past the ends
+	const Int firstX = REAL_TO_INT_FLOOR(min(from.X, to.X)/MAP_XY_FACTOR) + border;
+	const Int lastX = REAL_TO_INT_CEIL(max(from.X, to.X)/MAP_XY_FACTOR) + border;
+	const Int firstY = REAL_TO_INT_FLOOR(min(from.Y, to.Y)/MAP_XY_FACTOR) + border;
+	const Int lastY = REAL_TO_INT_CEIL(max(from.Y, to.Y)/MAP_XY_FACTOR) + border;
+
+	TriClass tri;
+	Vector3 normal,P0,P1,P2,P3;
+	for (Int offset = 1; offset < 5; offset *= 3)
+	{
+		for (Int Y = firstY-offset; Y <= lastY+offset; Y++)
+		{
+			// the ray over this row of cells and the ones beside it
+			const Real low = ADJUST_FROM_INDEX_TO_REAL(Y) - MAP_XY_FACTOR;
+			const Real high = ADJUST_FROM_INDEX_TO_REAL(Y+1) + MAP_XY_FACTOR;
+			Real t0 = -beyond, t1 = 1.0f + beyond;
+			if (fabs(along.Y) > 0.001f)
+			{
+				const Real a = (low - from.Y) / along.Y, b = (high - from.Y) / along.Y;
+				t0 = max(t0, min(a, b));
+				t1 = min(t1, max(a, b));
+				if (t0 > t1)
+					continue;
+			}
+			else if (from.Y < low || from.Y > high)
+				continue;
+			const Real xa = from.X + along.X*t0, xb = from.X + along.X*t1;
+			const Real za = from.Z + along.Z*t0, zb = from.Z + along.Z*t1;
+			const Real lowest = min(za, zb) - 1.0f, highest = max(za, zb) + 1.0f;
+			const Int beginX = max(firstX-offset, REAL_TO_INT_FLOOR((min(xa, xb) - MAP_XY_FACTOR)/MAP_XY_FACTOR) + border);
+			const Int endX = min(lastX+offset, REAL_TO_INT_FLOOR((max(xa, xb) + MAP_XY_FACTOR)/MAP_XY_FACTOR) + border);
+			for (Int X = beginX; X <= endX; X++)
+			{
+				const Real h0 = MAP_HEIGHT_SCALE*(float)getClipHeight(X, Y);
+				const Real h1 = MAP_HEIGHT_SCALE*(float)getClipHeight(X+1, Y);
+				const Real h2 = MAP_HEIGHT_SCALE*(float)getClipHeight(X+1, Y+1);
+				const Real h3 = MAP_HEIGHT_SCALE*(float)getClipHeight(X, Y+1);
+				if ((h0 > highest && h1 > highest && h2 > highest && h3 > highest) || (h0 < lowest && h1 < lowest && h2 < lowest && h3 < lowest))
+					continue;		// the ray passes wholly under this ground or over it
+				//test the 2 triangles in this cell, as Cast_Ray does
+				P0.X=ADJUST_FROM_INDEX_TO_REAL(X);
+				P0.Y=ADJUST_FROM_INDEX_TO_REAL(Y);
+				P0.Z=h0;
+				P1.X=ADJUST_FROM_INDEX_TO_REAL(X+1);
+				P1.Y=ADJUST_FROM_INDEX_TO_REAL(Y);
+				P1.Z=h1;
+				P2.X=ADJUST_FROM_INDEX_TO_REAL(X+1);
+				P2.Y=ADJUST_FROM_INDEX_TO_REAL(Y+1);
+				P2.Z=h2;
+				P3.X=ADJUST_FROM_INDEX_TO_REAL(X);
+				P3.Y=ADJUST_FROM_INDEX_TO_REAL(Y+1);
+				P3.Z=h3;
+
+				tri.V[0] = &P0;
+				tri.V[1] = &P1;
+				tri.V[2] = &P2;
+				tri.N = &normal;
+				tri.Compute_Normal();
+				bool hit = CollisionMath::Collide(raytest.Ray, tri, raytest.Result);
+				if (!hit)
+				{
+					tri.V[0] = &P2;
+					tri.V[1] = &P3;
+					tri.V[2] = &P0;
+					tri.N = &normal;
+					tri.Compute_Normal();
+					hit = CollisionMath::Collide(raytest.Ray, tri, raytest.Result);
+				}
+				if (hit)
+				{
+					raytest.Result->SurfaceType = SURFACE_TYPE_DEFAULT;
+					return true;
+				}
+			}
+		}
+	}
+	return false;
+}
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::getHeightMapHeight
+//=============================================================================
+/** return the height and normal of the triangle plane containing given location within heightmap. */
+//=============================================================================
+Real BaseHeightMapRenderObjClass::getHeightMapHeight(Real x, Real y, Coord3D* normal) const
+{
+  
+  // SORRY, KIDS
+  // Had to make this function logic safe, so,
+  // even though this is a renderObject, and is thus classified as client-side
+  // it is responsible for reporting height map heights (for reasons I can't say)
+  // but to do so safely, I a going to pass it the logical heighmap from the W3dTerrainVisual
+  // yes another nosequiter. Ugh!
+
+  // M Lorenzen
+
+  // LOGIC-THREAD.md phase 3, step 3b: logic's heights are their own copy now (LogicHeightMapData), the
+  // same bytes as the visual's logical map whenever no tick is running
+	WorldHeightMapData *logicHeights = logicHeightsOrNull();
+	return TerrainHeightSampling::getHeightMapHeight(logicHeights, logicHeights, x, y, normal);
+}
+
+//=============================================================================
+/** (G131) The two rows of heights getHeightMapHeight will read at (x, y), asked for ahead of time. */
+//=============================================================================
+void BaseHeightMapRenderObjClass::prefetchHeight(Real x, Real y) const
+{
+	WorldHeightMapData *heights = logicHeightsOrNull();
+	if (heights == NULL)
+		return;
+	const Int extent = heights->getXExtent();
+	const Int ix = (Int)(x / MAP_XY_FACTOR) + heights->getBorderSizeInline();
+	const Int iy = (Int)(y / MAP_XY_FACTOR) + heights->getBorderSizeInline();
+	if (ix < 0 || iy < 0 || ix >= extent || iy + 1 >= heights->getYExtent())
+		return;
+	const char *row = (const char *)(heights->getDataPtr() + ix + iy * extent);
+#if defined(__GNUC__) || defined(__clang__)
+	__builtin_prefetch(row);
+	__builtin_prefetch(row + extent * sizeof(HeightSampleType));
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+	_mm_prefetch(row, _MM_HINT_T0);
+	_mm_prefetch(row + extent * sizeof(HeightSampleType), _MM_HINT_T0);
+#endif
+}
+
+//=============================================================================
+/** getHeightMapHeight for the render: the same sampling over the drawn map, which the tick does not
+	write (LogicHeightMapData). */
+//=============================================================================
+Real BaseHeightMapRenderObjClass::getDrawHeight(Real x, Real y) const
+{
+	return TerrainHeightSampling::getHeightMapHeight(m_map, m_map, x, y, NULL);
+}
+
+//=============================================================================
+Bool BaseHeightMapRenderObjClass::isClearLineOfSight(const Coord3D& pos, const Coord3D& posOther) const
+{
+	WorldHeightMapData *logicHeights = logicHeightsOrNull();
+	return TerrainHeightSampling::isClearLineOfSight(logicHeights, logicHeights, getMaxHeight(), pos, posOther);
+}
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::getMaxCellHeight
+//=============================================================================
+/** Returns maximum height of the 4 corners containing the given point */
+//=============================================================================
+Real BaseHeightMapRenderObjClass::getMaxCellHeight(Real x, Real y) const
+{
+	WorldHeightMapData *logicHeights = logicHeightsOrNull();
+	return TerrainHeightSampling::getMaxCellHeight(logicHeights, logicHeights, x, y);
+}
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::isCliffCell
+//=============================================================================
+/** Returns true if the cell containing the point is a cliff cell */
+//=============================================================================
+Bool BaseHeightMapRenderObjClass::isCliffCell(Real x, Real y)
+{
+	WorldHeightMap *logicHeightMap = TheTerrainVisual?TheTerrainVisual->getLogicHeightMap():m_map;
+	return TerrainHeightSampling::isCliffCell(m_map, logicHeightMap, x, y);
+}
+
+//=============================================================================
+Real BaseHeightMapRenderObjClass::getCellSteepness(Real x, Real y, Real *middle, Coord2D *up) const
+{
+	return TerrainHeightSampling::getCellSteepness(logicHeightsOrNull(), x, y, middle, up);
+}
+
+//=============================================================================
+//=============================================================================
+Bool BaseHeightMapRenderObjClass::showAsVisibleCliff(Int xIndex, Int yIndex) const
+{
+	if (m_map == NULL)
+	{	
+		return false;
+	}
+
+	Int xSize = m_map->getXExtent();
+
+	return m_showAsVisibleCliff[xIndex + yIndex * xSize];
+}
+
+//=============================================================================
+//=============================================================================
+Bool BaseHeightMapRenderObjClass::evaluateAsVisibleCliff(Int xIndex, Int yIndex, Real valuesGreaterThanRad)
+{
+	// This one never changes, so don't bother recomputing it.
+	static const Real distance[4] = 
+	{
+		0.0f,
+		1.0 * MAP_XY_FACTOR,
+		sqrt(2.0f) * MAP_XY_FACTOR,
+		1.0 * MAP_XY_FACTOR,
+	};
+
+	// Note: getHeight will protect us from going out of bounds by returning 0 if we give it
+	// a value outside of its bounds.
+	HeightSampleType bytes[4] = 
+	{ 
+		m_map->getHeight(xIndex + 0, yIndex + 0), 
+		m_map->getHeight(xIndex + 1, yIndex + 0), 
+		m_map->getHeight(xIndex + 1, yIndex + 1), 
+		m_map->getHeight(xIndex + 0, yIndex + 1),
+	};
+
+	Real heights[4] = 
+	{
+		INT_TO_REAL(bytes[0]) * MAP_HEIGHT_SCALE,
+		INT_TO_REAL(bytes[1]) * MAP_HEIGHT_SCALE,
+		INT_TO_REAL(bytes[2]) * MAP_HEIGHT_SCALE,
+		INT_TO_REAL(bytes[3]) * MAP_HEIGHT_SCALE,
+	};
+
+	Bool anyImpassable = FALSE;	
+
+	for (Int i = 1; i < 4 && !anyImpassable; ++i) {
+		if (fabs((heights[i] - heights[0]) / distance[i]) > valuesGreaterThanRad) {
+			anyImpassable = TRUE;
+		}
+	}
+
+	return anyImpassable;
+}
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::oversizeTerrain
+//=============================================================================
+/** Sets the terrain oversize amount. */
+//=============================================================================
+void BaseHeightMapRenderObjClass::oversizeTerrain(Int tilesToOversize) 
+{
+	// Not needed with flat version. [3/20/2003]
+}
+
+
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::Get_Obj_Space_Bounding_Sphere
+//=============================================================================
+/** WW3D method that returns object bounding sphere used in frustum culling*/
+//=============================================================================
+void BaseHeightMapRenderObjClass::Get_Obj_Space_Bounding_Sphere(SphereClass & sphere) const
+{
+	Int x = 0; Int y = 0;
+	if (m_map) {
+		x = m_map->getXExtent();
+		y = m_map->getYExtent();
+	}
+	Vector3	ObjSpaceCenter((float)x*0.5f*MAP_XY_FACTOR,(float)y*0.5f*MAP_XY_FACTOR,(float)m_minHeight+(m_maxHeight-m_minHeight)*0.5f);
+	float length = ObjSpaceCenter.Length();
+	
+	if (m_map) {
+		ObjSpaceCenter.X += m_map->getDrawOrgX()*MAP_XY_FACTOR;
+		ObjSpaceCenter.Y += m_map->getDrawOrgY()*MAP_XY_FACTOR;
+	}
+	sphere.Init(ObjSpaceCenter, length);
+}
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::Get_Obj_Space_Bounding_Box
+//=============================================================================
+/** WW3D method that returns object bounding box used in collision detection*/
+//=============================================================================
+void BaseHeightMapRenderObjClass::Get_Obj_Space_Bounding_Box(AABoxClass & box) const
+{
+	Int x = 0; Int y = 0;
+	if (m_map) {
+		x = m_map->getXExtent();
+		y = m_map->getYExtent();
+	}
+	Vector3	minPt(0,0,m_minHeight);
+	Vector3	maxPt((float)x*MAP_XY_FACTOR,(float)y*MAP_XY_FACTOR,(float)m_maxHeight);
+	MinMaxAABoxClass minMaxBox(minPt, maxPt);
+
+	box.Init(minMaxBox);
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Get the 3D extent of the terrain visible through the camera.  Return value
+	is false if no part of terrain is visible.  This function returns a worse
+	case bounding volume based on lowest/highest points in entire terrain.  It
+	does not optimize the volume to heights actually visible.  Unlike some of
+	the other methods, this function is guaranteed not to miss any visible
+	polygons.  The ignoreMaxHeight flag is used to return a box that uses the
+	camera position as the maximum height instead of the terrain - good for getting
+	a volume enclosing things that can float above terrain.
+ */
+//-------------------------------------------------------------------------------------------------
+/** TerrainLogic::getExtent is the playable map from 0,0; the terrain draws every cell of the
+		heightmap, the border ring around it too, and that is what the freecam can see. */
+void BaseHeightMapRenderObjClass::getDrawnExtent(Region3D *extent)
+{
+	const Int border = m_map->getBorderSizeInline();
+	extent->lo.set( -border * MAP_XY_FACTOR, -border * MAP_XY_FACTOR, m_minHeight );
+	extent->hi.set( (m_map->getXExtent() - 1 - border) * MAP_XY_FACTOR,
+		(m_map->getYExtent() - 1 - border) * MAP_XY_FACTOR, m_maxHeight );
+}
+
+Bool BaseHeightMapRenderObjClass::getMaximumVisibleBox(const FrustumClass &frustum, AABoxClass *box, Bool ignoreMaxHeight)
+{
+	//create a plane from the lowest point on the terrain
+	PlaneClass	groundPlane(Vector3(0,0,1), m_minHeight);
+
+	//clip each side of the view frustum to ground plane
+	float clipFraction;
+	Vector3 ClippedCorners[8];
+	ClippedCorners[0]=frustum.Corners[0];
+	for (Int i=0; i<4; i++)
+	{	ClippedCorners[i]=frustum.Corners[i];
+		if (groundPlane.Compute_Intersection(frustum.Corners[i],frustum.Corners[i+4],&clipFraction))
+		{	//edge intersects the terrain
+			ClippedCorners[i+4]=frustum.Corners[i]+(frustum.Corners[i+4]-frustum.Corners[i])*clipFraction;
+		}
+		else
+			ClippedCorners[i+4]=frustum.Corners[i+4];
+	}
+
+	if (box)
+		box->Init(ClippedCorners,8);
+
+	return TRUE;
+}
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::Class_ID
+//=============================================================================
+/** returns the class id, so the scene can tell what kind of render object it has. */
+//=============================================================================
+Int BaseHeightMapRenderObjClass::Class_ID(void) const
+{
+	return RenderObjClass::CLASSID_TILEMAP;
+}
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::Clone
+//=============================================================================
+/** Not used, but required virtual method. */
+//=============================================================================
+RenderObjClass *	 BaseHeightMapRenderObjClass::Clone(void) const
+{
+	assert(false);
+	return NULL;
+}
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::loadRoadsAndBridges
+//=============================================================================
+/** Loads the roads from the map objects. */
+//=============================================================================
+void BaseHeightMapRenderObjClass::loadRoadsAndBridges(W3DTerrainLogic *pTerrainLogic, Bool saveGame)
+{
+	// Bridges first and whatever the device says: loading them is what hands each bridge to the
+	// terrain logic, and nothing loads them again.  Behind the device test below, a game alt-tabbed
+	// out of fullscreen while the map loaded started with no bridges to cross at all, and in a
+	// network game with a map the other machines did not have.  Their buffers fill when drawn.
+	if (m_bridgeBuffer) {
+		m_bridgeBuffer->loadBridges(pTerrainLogic, saveGame);
+	}
+
+	if (DX8Wrapper::_Get_D3D_Device() && (DX8Wrapper::_Get_D3D_Device()->TestCooperativeLevel()) != D3D_OK)
+		return;	//device not ready to render anything
+
+#ifdef DO_ROADS
+	if (m_roadBuffer) {
+		m_roadBuffer->loadRoads();
+	}
+#endif
+}
+
+// ============================================================================
+// BaseHeightMapRenderObjClass::worldBuilderUpdateBridgeTowers
+// ============================================================================
+/** The worldbuilder has it's own method here to update the visual representation
+	* of the bridge towers */
+// ============================================================================
+void BaseHeightMapRenderObjClass::worldBuilderUpdateBridgeTowers( W3DAssetManager *assetManager,
+																															SimpleSceneClass *scene )
+{
+
+	if( m_bridgeBuffer )
+		m_bridgeBuffer->worldBuilderUpdateBridgeTowers( assetManager, scene );
+
+}
+
+void BaseHeightMapRenderObjClass::setShoreLineDetail(void)
+{
+	if (!m_map)
+		return;
+
+	Int m_mapDX=m_map->getXExtent();
+	Int m_mapDY=m_map->getYExtent();
+
+	//Find all shoreline tiles so they can get extra alpha blend
+	updateShorelineTiles(0,0,m_mapDX-1,m_mapDY-1,m_map);
+}
+
+/** This is an extra pre-process of shoreline data to make it more efficient for runtime culling.  It is not
+used by the world builder since it modifies the terrain too frequently.  The function also assumes that updateShoreLineTiles()
+was previously called and inserted the tiles in the correctly sorted order.
+WARNING!!! Current version assumes we always sort the entire map!  So don't set parameters to partial updates! */
+void BaseHeightMapRenderObjClass::recordShoreLineSortInfos(void)
+{
+	if (TheGlobalData->m_isWorldBuilder || !m_shoreLineTilePositions || !m_map)
+		return;	//we must be in the builder so don't sort.
+
+	//Find how many sortinfos we need.
+	Int shoreLineSortInfosSize = m_map->getXExtent()-1;
+	Bool shoreLineSortInfosXMajor=TRUE;
+
+	if (shoreLineSortInfosSize <= (m_map->getYExtent()-1))
+	{	shoreLineSortInfosSize = m_map->getYExtent()-1;
+		shoreLineSortInfosXMajor=FALSE;
+	}
+
+	m_shoreLineSortInfosXMajor= shoreLineSortInfosXMajor;
+
+	//Check if we need to allocate memory
+	if (!m_shoreLineSortInfos || shoreLineSortInfosSize > m_shoreLineSortInfosSize)
+	{	
+		if (m_shoreLineSortInfos)
+			delete [] m_shoreLineSortInfos;	//old buffer was too small.
+
+		//Find the major map axis (having the most tiles).
+		m_shoreLineSortInfosSize = shoreLineSortInfosSize;
+
+		m_shoreLineSortInfos = NEW shoreLineTileSortInfo[m_shoreLineSortInfosSize];
+	}
+
+	//Clear the sort infos
+	memset(m_shoreLineSortInfos,0,sizeof(shoreLineTileSortInfo)*m_shoreLineSortInfosSize);
+
+	if (m_shoreLineSortInfosXMajor)	//map is wider than taller, so tiles are already sorted by x
+	{
+		//scan all the tiles and record batches of tiles using same x value.
+		m_shoreLineTileSortMaxCoordinate=m_shoreLineTileSortMinCoordinate=(m_shoreLineTilePositions[0].m_xy & 0xffff);
+		for (Int i=0; i<m_numShoreLineTiles; i++)
+		{
+			Int x=(m_shoreLineTilePositions[i].m_xy & 0xffff);
+		
+			shoreLineTileSortInfo *sortInfo=&m_shoreLineSortInfos[x];
+
+			if (x > m_shoreLineTileSortMaxCoordinate)
+				m_shoreLineTileSortMaxCoordinate=x;
+
+			//find number of tiles in a row using same y coordinate.
+			Int j=i+1;
+			Int minY,maxY;
+			minY=maxY=m_shoreLineTilePositions[i].m_xy >> 16;
+
+			while ((m_shoreLineTilePositions[j].m_xy & 0xffff) == x && j < m_numShoreLineTiles)
+			{	//keep track of highest y coordinate.
+				Int y = m_shoreLineTilePositions[j].m_xy >> 16;
+				if (y > maxY)
+					maxY=y;
+				j++;
+			}
+
+			sortInfo->tileStartIndex=i;
+			sortInfo->numTiles=j-i;
+			sortInfo->minTileCoordinate=minY;
+			sortInfo->maxTileCoordinate=maxY;
+			i += sortInfo->numTiles-1;	//skip tiles we just scanned.
+		}
+	}
+	else	//map is taller than wider so tiles are already sorted by y
+	{
+		//scan all the tiles and record batches of tiles using same y value.
+		m_shoreLineTileSortMaxCoordinate=m_shoreLineTileSortMinCoordinate=(m_shoreLineTilePositions[0].m_xy >> 16);
+		for (Int i=0; i<m_numShoreLineTiles; i++)
+		{
+			Int y=(m_shoreLineTilePositions[i].m_xy >> 16);
+		
+			shoreLineTileSortInfo *sortInfo=&m_shoreLineSortInfos[y];
+
+			if (y > m_shoreLineTileSortMaxCoordinate)
+				m_shoreLineTileSortMaxCoordinate=y;
+
+			//find number of tiles in a row using same y coordinate.
+			Int j=i+1;
+			Int minX,maxX;
+			minX=maxX=m_shoreLineTilePositions[i].m_xy & 0xffff;
+
+			while ((m_shoreLineTilePositions[j].m_xy >> 16) == y && j < m_numShoreLineTiles)
+			{	//keep track of highest x coordinate.
+				Int x = m_shoreLineTilePositions[j].m_xy & 0xffff;
+				if (x > maxX)
+					maxX=x;
+				j++;
+			}
+
+			sortInfo->tileStartIndex=i;
+			sortInfo->numTiles=j-i;
+			sortInfo->minTileCoordinate=minX;
+			sortInfo->maxTileCoordinate=maxX;
+			i += sortInfo->numTiles-1;	//skip tiles we just scanned.
+		}
+	}
+}
+
+/* (G401, 2026-12-23) The tiles along a shore, whose ground is seen through the shallow water, lie still, and were written into the card's memory
+	 anew for every picture, all of the map's: four tenths of a millisecond of the main thread at a long shore.  They stay in the card now, in
+	 parts so large, each drawn when it is in view.  While something changes them, and half a second after, they are written as before. */
+enum { SHORE_TILES_A_PART = 4096, SHORE_STILL_FOR_MS = 500 };
+struct KeptShorePart
+{
+	DX8VertexBufferClass *Vertices;
+	DX8IndexBufferClass *Indices;
+	Int Tiles;
+	AABoxClass Box;
+};
+static std::vector<KeptShorePart> s_shore;
+static UnsignedInt s_shoreChanges = 1;			///< counts the changes of the tiles
+static UnsignedInt s_shoreKept = 0;					///< the change the parts hold, 0: they hold none
+static UnsignedInt s_shoreChangedAt = 0;		///< (ms)
+
+static void forgetKeptShore( void )
+{
+	for (size_t part = 0; part < s_shore.size(); ++part)
+	{
+		REF_PTR_RELEASE( s_shore[ part ].Vertices );
+		REF_PTR_RELEASE( s_shore[ part ].Indices );
+	}
+	s_shore.clear();
+	s_shoreKept = 0;
+}
+
+/* (G526) The height of the water over every corner of the ground, asked once a corner and by the helpers: each of the four squares round a corner
+	 asked for it, on one thread, ten million times for a map of 1596 x 1596 at every load. */
+struct ShoreCorners
+{
+	Int MinX, MinY, Wide, Border;
+	Real *Heights;
+};
+static const ShoreCorners *s_shoreCorners = NULL;		///< while updateShorelineTiles goes over its squares
+
+static void shoreCornerRow( Int row, void *context )
+{
+	const ShoreCorners *corners = (const ShoreCorners *)context;
+	const Real y = ( corners->MinY + row - corners->Border ) * MAP_XY_FACTOR;
+	Real *heights = corners->Heights + (size_t)row * corners->Wide;
+	for (Int i = 0; i < corners->Wide; ++i)
+		heights[ i ] = TheWaterRenderObj->getWaterHeight( ( corners->MinX + i - corners->Border ) * MAP_XY_FACTOR, y );
+}
+
+static inline Real shoreWaterHeight( Int i, Int j, Real x, Real y )
+{
+	const ShoreCorners *corners = s_shoreCorners;
+	return corners != NULL ? corners->Heights[ (size_t)( j - corners->MinY ) * corners->Wide + ( i - corners->MinX ) ] : TheWaterRenderObj->getWaterHeight( x, y );
+}
+
+void BaseHeightMapRenderObjClass::updateShorelineTile(Int i, Int j, Int border, WorldHeightMap *pMap)
+{
+	Int waterSide;
+	Real waterZ0,waterZ1,waterZ2,waterZ3;
+	Real terrainZ0, terrainZ1, terrainZ2, terrainZ3;
+
+	//Figure out maximum depth of water before we reach the m_minWaterOpacity value.  Depths greater than this don't need
+	//custom shoreline tiles because they will get their opacity from the default value stored in the frame buffer during
+	//a screen clear operation.
+	Real transparentDepth=TheWaterTransparency->m_transparentWaterDepth*TheWaterTransparency->m_minWaterOpacity;
+	Real depthScaleFactor = 1.0f/transparentDepth;
+
+	Real X0=(i-border)*MAP_XY_FACTOR;
+	Real Y0=(j-border)*MAP_XY_FACTOR;
+	waterSide=(waterZ0=shoreWaterHeight(i,j,X0,Y0)) > ((terrainZ0=MAP_HEIGHT_SCALE*pMap->getHeight(i,j)));
+	Real X1=(i-border+1)*MAP_XY_FACTOR;
+	Real Y1=(j-border+1)*MAP_XY_FACTOR;
+	waterSide |=((waterZ1=shoreWaterHeight(i+1,j,X1,Y0)) > ((terrainZ1=MAP_HEIGHT_SCALE*pMap->getHeight(i+1,j)))) << 1;
+	waterSide |=((waterZ2=shoreWaterHeight(i+1,j+1,X1,Y1)) > ((terrainZ2=MAP_HEIGHT_SCALE*pMap->getHeight(i+1,j+1)))) << 2;
+	waterSide |=((waterZ3=shoreWaterHeight(i,j+1,X0,Y1)) > ((terrainZ3=MAP_HEIGHT_SCALE*pMap->getHeight(i,j+1)))) << 3;
+
+	if (!waterSide || (waterZ0*waterZ1*waterZ2*waterZ3) <= 0)
+		return;	//all verts are on positive (surface) side of water so don't need blending.  Or one of them is outside the water plane bounds (waterHeight <= 0!)
+
+	//Check if mix of under/over water vertices or some vertices within depth fade region.
+	if (waterSide < 0xf || (waterZ0 - terrainZ0) < transparentDepth ||
+		(waterZ1 - terrainZ1) < transparentDepth || (waterZ2 - terrainZ2) < transparentDepth
+		|| (waterZ3 - terrainZ3) < transparentDepth)
+	{	//add tile to set that needs shoreline blending.
+		if (m_numShoreLineTiles >= m_shoreLineTilePositionsSize)
+		{	//no more room to store extra blend tiles so enlarge the buffer.
+			// (loading) twice as many each time: a wide shallow sea has over a million of them, and 512 at a time meant copying the whole
+			// list thousands of times over
+			const Int largerSize = m_shoreLineTilePositionsSize + max(512, m_shoreLineTilePositionsSize);
+			shoreLineTileInfo *tempPositions=NEW shoreLineTileInfo[largerSize];
+			memcpy(tempPositions, m_shoreLineTilePositions, m_shoreLineTilePositionsSize*sizeof(shoreLineTileInfo));
+			delete [] m_shoreLineTilePositions;
+			//enlarge by more tiles to reduce memory trashing
+			m_shoreLineTilePositions = tempPositions;
+			m_shoreLineTilePositionsSize = largerSize;
+		}
+		//Pack x and y position into single integer since maps are limited in size
+		shoreLineTileInfo *shoreInfo=&m_shoreLineTilePositions[m_numShoreLineTiles];
+		shoreInfo->m_xy=i | (j <<16);
+		shoreInfo->verts[0]=X0;	shoreInfo->verts[1]=Y0; shoreInfo->verts[2]=terrainZ0;
+		shoreInfo->t0=(waterZ0 - terrainZ0)*depthScaleFactor;
+		shoreInfo->verts[3]=X1;	shoreInfo->verts[4]=Y0; shoreInfo->verts[5]=terrainZ1;
+		shoreInfo->t1=(waterZ1 - terrainZ1)*depthScaleFactor;
+		shoreInfo->verts[6]=X1;	shoreInfo->verts[7]=Y1; shoreInfo->verts[8]=terrainZ2;
+		shoreInfo->t2=(waterZ2 - terrainZ2)*depthScaleFactor;
+		shoreInfo->verts[9]=X0;	shoreInfo->verts[10]=Y1; shoreInfo->verts[11]=terrainZ3;
+		shoreInfo->t3=(waterZ3 - terrainZ3)*depthScaleFactor;
+
+		m_numShoreLineTiles++;
+	}
+}
+
+/* (G462, 2026-12-23) The clear strip along the water's edge was squares of its own over the ground, with how deep the water is at each corner.
+	 A wide shallow sea has over a million of them: a list of 70 MB and more, gone through for every crater and every building's foundation,
+	 written into the card's memory again after each, and as much ground drawn a second time for every picture: two thirds of the main thread's
+	 work on such a map.  Where the strip goes with the sea ("look softedge 1") the ground's own program makes it now, from the height of the
+	 ground under each pixel and that of the sea (W3DShaderManager::setGroundShore), and no squares are kept. */
+extern Real MMScenery_SoftEdge;		// W3DDisplay.cpp
+extern Bool GameLogic_autoTestCode( Int code, std::vector<UnsignedInt> *values );
+
+/// a test that draws the strip both ways by turns needs its squares too
+static Bool shoreTestAsked( void )
+{
+	static Int s_asked = -1;
+	if (s_asked < 0)
+	{
+		std::vector<UnsignedInt> bits;
+		s_asked = getenv( "ZH_REPLAY_AUTOTEST" ) != NULL && GameLogic_autoTestCode( 900018, &bits ) && !bits.empty() && (bits.back() & DRAWING2_AS_BEFORE_SHORE) != 0 ? 1 : 0;
+	}
+	return s_asked != 0;
+}
+
+Bool BaseHeightMapRenderObjClass::groundLaysShore( Real *seaHeight ) const
+{
+	if (MMScenery_SoftEdge <= 0.0f || TheGlobalData->m_isWorldBuilder || !TheGlobalData->m_showSoftWaterEdge || !Direct3D11_Is_Active()
+		|| TheWaterTransparency->m_transparentWaterDepth * TheWaterTransparency->m_minWaterOpacity <= 0.0f || TheWaterRenderObj == NULL || m_map == NULL)
+		return FALSE;
+	return TheWaterRenderObj->seaForDraw( seaHeight ) && m_map->getGroundPictureTexture() != NULL;
+}
+
+static Bool s_shoreAsked = FALSE;		///< (G526) a picture asks for them: they are made, whatever the guess
+static Bool s_shoreOwed = FALSE;		///< (G526) the squares of the map that was loaded last were left out: renderShoreLines makes them if a picture does ask for them
+
+/** (G526) What groundLaysShore will answer in the first picture of a map that is being loaded.  The sea is looked up among the map's own waters
+	* (WaterRenderObjClass::seaForDraw goes by what was drawn last, which is another map's still).  Dead Man's Tide had 1,120,313 squares made at every
+	* load, 136 MB of them, for the first picture to give back.  A wrong guess costs nothing: the squares are made then. */
+static Bool groundWillLayShore( WorldHeightMap *map )
+{
+	if (MMScenery_SoftEdge <= 0.0f || TheGlobalData->m_isWorldBuilder || !TheGlobalData->m_showSoftWaterEdge || !Direct3D11_Is_Active() || shoreTestAsked()
+		|| TheWaterTransparency->m_transparentWaterDepth * TheWaterTransparency->m_minWaterOpacity <= 0.0f)
+		return FALSE;
+	Int waterCount = 0, filled = 0;
+	Bool sea = FALSE;
+	const PolygonTrigger * const *waters = PolygonTrigger::getWaterAreas( &waterCount );
+	for (Int w = 0; w < waterCount; ++w)
+		if (waters[ w ]->getNumPoints() > 0)
+		{
+			++filled;
+			sea = !waters[ w ]->isRiver() && waters[ w ]->getNumPoints() >= 3;
+		}
+	return filled == 1 && sea && map->getGroundPictureTexture() != NULL;
+}
+
+void BaseHeightMapRenderObjClass::forgetShoreLineTiles( void )
+{
+	s_shoreOwed = FALSE;
+	if (m_shoreLineTilePositions == NULL || shoreTestAsked())
+		return;
+	DEBUG_LOG(("SHORE BY THE GROUND: %d squares given back (%d MB)\n", m_numShoreLineTiles, (Int)((size_t)m_shoreLineTilePositionsSize * sizeof(shoreLineTileInfo) >> 20)));
+	delete [] m_shoreLineTilePositions;
+	m_shoreLineTilePositions = NULL;
+	m_shoreLineTilePositionsSize = m_numShoreLineTiles = m_numVisibleShoreLineTiles = 0;
+	forgetKeptShore();
+	++s_shoreChanges;
+}
+
+/**Scan through our map and record all tiles which cross a water plane and are within visible depth under
+water.*/
+void BaseHeightMapRenderObjClass::updateShorelineTiles(Int minX, Int minY, Int maxX, Int maxY, WorldHeightMap *pMap)
+{
+	// (G462) A part of the map in the middle of a match.  The whole of a map that is being loaded is looked through as ever: what is known of
+	// the sea and of the map's look is still the last one's then, and the first picture gives the squares back.
+	Real seaHeight;
+	if ((minX > 0 || minY > 0 || maxX < pMap->getXExtent() - 1 || maxY < pMap->getYExtent() - 1) && !shoreTestAsked() && groundLaysShore( &seaHeight ))
+	{
+		forgetShoreLineTiles();
+		return;
+	}
+	if (minX <= 0 && minY <= 0 && maxX >= pMap->getXExtent() - 1 && maxY >= pMap->getYExtent() - 1 && !s_shoreAsked)		// (G526)
+	{
+		s_shoreOwed = groundWillLayShore(pMap);
+		if (s_shoreOwed)
+		{
+			if (m_numShoreLineTiles != 0)
+				++s_shoreChanges;
+			delete [] m_shoreLineTilePositions;
+			m_shoreLineTilePositions = NULL;
+			m_shoreLineTilePositionsSize = m_numShoreLineTiles = m_numVisibleShoreLineTiles = 0;
+			forgetKeptShore();
+			DEBUG_LOG(("SHORE BY THE GROUND: no squares made for this map\n"));
+			return;
+		}
+	}
+	Int border = pMap->getBorderSizeInline();
+
+	//Clamp region to valid terrain tiles
+	if (minX<0)
+		minX = 0;
+	if (minY<0)
+		minY = 0;
+	if (maxX > (pMap->getXExtent() - 1))
+		maxX = (pMap->getXExtent() - 1);
+	if (maxY > (pMap->getYExtent() - 1))
+		maxY = (pMap->getYExtent() - 1);
+
+	if (!m_shoreLineTilePositions)
+	{	//Need to allocate memory
+		m_shoreLineTilePositions = NEW shoreLineTileInfo[DEFAULT_MAX_MAP_SHORELINE_TILES];
+		m_shoreLineTilePositionsSize = DEFAULT_MAX_MAP_SHORELINE_TILES;
+	}
+	
+	//First remove any existing extra blend tiles within this partial region.
+	// (G86f) In one pass that keeps the rest in their order, as the shifts did (HeightMapRenderObjClass::doPartialUpdate)
+	{
+		Int kept = 0;
+		for (Int j=0; j<m_numShoreLineTiles; j++)
+		{	Int x = m_shoreLineTilePositions[j].m_xy & 0xffff;
+			Int y = m_shoreLineTilePositions[j].m_xy >> 16;
+			if (x >= minX && x < maxX &&
+				y >= minY && y < maxY)
+				continue;	//this tile is inside region being updated so remove it
+			m_shoreLineTilePositions[kept++] = m_shoreLineTilePositions[j];
+		}
+		if (kept != m_numShoreLineTiles)		// (G401)
+		{
+			++s_shoreChanges;
+			s_shoreChangedAt = Clock_Milliseconds();
+		}
+		m_numShoreLineTiles = kept;
+	}
+	const Int before = m_numShoreLineTiles;
+
+	if (TheWaterTransparency->m_transparentWaterDepth == 0 || !TheGlobalData->m_showSoftWaterEdge)
+		return;
+
+	//we want to add the tiles in a certain order to make culling faster
+	//by default they are inserted in x-order
+	Bool shoreLineSortInfosXMajor=FALSE;
+	if (!TheGlobalData->m_isWorldBuilder)	//we're in the game, not the builder
+	{		
+		if ((m_map->getXExtent()-1) > (m_map->getYExtent()-1))
+			shoreLineSortInfosXMajor=TRUE;
+	}
+
+	// (G526) the water over the corners first
+	ShoreCorners corners;
+	std::vector<Real> cornerHeights;
+	if (maxX > minX && maxY > minY)
+	{
+		const Int rows = maxY - minY + 1;
+		corners.MinX = minX;
+		corners.MinY = minY;
+		corners.Wide = maxX - minX + 1;
+		corners.Border = border;
+		cornerHeights.resize( (size_t)rows * corners.Wide );
+		corners.Heights = &cornerHeights[ 0 ];
+		TheWaterRenderObj->getWaterHeight( 0.0f, 0.0f );		// each water brings its bounds up to date when it is first asked: here, not in a helper
+		if (rows * corners.Wide >= 65536)
+			JobSystem::parallel_for( rows, 8, shoreCornerRow, &corners );
+		else
+			for (Int row = 0; row < rows; ++row)
+				shoreCornerRow( row, &corners );
+		s_shoreCorners = &corners;
+	}
+
+	Int j;	// VC6 leaked the 'j' of an earlier for() out to here
+	if (shoreLineSortInfosXMajor)
+		for (Int i=minX; i<maxX; i++)
+			for (j=minY; j<maxY; j++)
+			{
+				updateShorelineTile(i,j,border,pMap);
+			}
+	else
+		for (j=minY; j<maxY; j++)
+			for (Int i=minX; i<maxX; i++)
+			{
+				updateShorelineTile(i,j,border,pMap);
+			}
+	s_shoreCorners = NULL;
+	if (m_numShoreLineTiles != before)		// (G401)
+	{
+		++s_shoreChanges;
+		s_shoreChangedAt = Clock_Milliseconds();
+	}
+
+	recordShoreLineSortInfos();
+}
+
+/** Generate a lookup table for arbitrary angled impassable area viewing. */
+void BaseHeightMapRenderObjClass::updateViewImpassableAreas(Bool partial, Int minX, Int maxX, Int minY, Int maxY)
+{
+	Int xSize = m_map->getXExtent();
+	Int ySize = m_map->getYExtent();
+	if (m_showAsVisibleCliff.size() != xSize * ySize) {
+		m_showAsVisibleCliff.resize(xSize * ySize);
+	}
+
+	if (!partial) {
+		minX = 0;
+		minY = 0;
+		maxX = xSize;
+		maxY = ySize;
+	}
+
+	// save calculating the tangent over and over again.
+	Real tanImpassableRad = tan(m_curImpassableSlope / 360.f * 2 * PI);
+	for (Int j = minY; j < maxY; ++j) {
+		for (Int i = minX; i < maxX; ++i) {
+			m_showAsVisibleCliff[i + j * xSize] = evaluateAsVisibleCliff(i, j, tanImpassableRad);
+		}
+	}
+}
+
+/** Generate a lookup table which can be used to generate an
+alpha value from a given set of uv coordinates.  Currently used
+for smoothing water/terrain border*/
+void BaseHeightMapRenderObjClass::initDestAlphaLUT(void)
+{
+	if (!m_destAlphaTexture)
+		return;
+
+	SurfaceClass *surf=m_destAlphaTexture->Get_Surface_Level();
+
+	if (surf)
+	{
+		Int pitch;
+		UnsignedInt *pData=(UnsignedInt*)surf->Lock(&pitch);
+
+		Int maxOpacity=(Int)(TheWaterTransparency->m_minWaterOpacity * 255.0f);
+		Int alpha;
+
+		if (pData)
+		{
+			//Fill texture with alpha gradient
+			for (Int x=0; x<256; x++)
+			{	
+				alpha = x;
+				if (alpha > maxOpacity)
+					alpha = maxOpacity;
+				*pData=(alpha<<24)|0x00ffffff;
+				pData++;
+			}
+			surf->Unlock();
+		}
+
+		m_destAlphaTexture->Get_Filter().Set_U_Addr_Mode(TextureFilterClass::TEXTURE_ADDRESS_CLAMP);
+		m_destAlphaTexture->Get_Filter().Set_V_Addr_Mode(TextureFilterClass::TEXTURE_ADDRESS_CLAMP);
+		REF_PTR_RELEASE(surf);
+		m_currentMinWaterOpacity = TheWaterTransparency->m_minWaterOpacity;
+	}
+}
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::initHeightData
+//=============================================================================
+/** Allocate a heightmap of x by y vertices and fill with initial height values.
+Also allocates all rendering resources such as vertex buffers, index buffers, 
+shaders, and materials.*/
+//=============================================================================
+Int BaseHeightMapRenderObjClass::initHeightData(Int x, Int y, WorldHeightMap *pMap, RefRenderObjListIterator *pLightsIteratork, Bool updateExtraPassTiles)
+{	
+
+	REF_PTR_SET(m_map, pMap);	//update our heightmap pointer in case it changed since last call.
+	// a device reset re-inits the same map from inside the overlap window, beside a tick that may be
+	// flattening cells the drawn map takes only after it
+	if (pMap && !LogicThread::isInsideWindow())
+		s_logicHeights.copyFrom(pMap);
+	m_staticDiffuseStale = true;
+	m_terrainContentVersion++;
+
+	if (m_shroud)
+		m_shroud->init(m_map,TheGlobalData->m_partitionCellSize,TheGlobalData->m_partitionCellSize);
+#ifdef DO_ROADS
+	m_roadBuffer->setMap(m_map);
+#endif
+	HeightSampleType *data = NULL;
+	if (pMap) {
+		data = pMap->getDataPtr();
+	}
+
+	if (m_treeBuffer) {
+		Region2D bounds;
+		bounds.lo.x = 0;
+		bounds.lo.y = 0;
+		bounds.hi.x = (pMap->getXExtent() - 2*pMap->getBorderSize()) *MAP_XY_FACTOR;
+		bounds.hi.y = (pMap->getYExtent() - 2*pMap->getBorderSize()) *MAP_XY_FACTOR;
+		m_treeBuffer->setBounds(bounds);
+	}
+
+	if (updateExtraPassTiles)
+	{
+		m_numShoreLineTiles = 0;
+		//Do some preprocessing on map to extract useful data
+		if (pMap)
+		{
+			//Find min/max values for all terrain heights, useful for rendering optimization
+			// (the pass is gameengine's, TerrainHeightSampling: isClearLineOfSight stops at m_maxHeight)
+			TerrainHeightSampling::findMinMaxHeights(pMap, m_minHeight, m_maxHeight);
+			// the pass's first two lines, which the shoreline pass below reads too
+			Int m_mapDX=pMap->getXExtent();
+			Int m_mapDY=pMap->getYExtent();
+
+			//Find all shoreline tiles so they can get extra alpha blend
+			updateShorelineTiles(0,0,m_mapDX-1,m_mapDY-1,pMap);
+			if (TheWaterTransparency->m_minWaterOpacity != m_currentMinWaterOpacity)
+				initDestAlphaLUT();
+		}
+	}
+
+	Set_Force_Visible(TRUE);	//terrain is always visible.
+	m_needFullUpdate = true;
+
+	m_scorchesInBuffer = 0; 
+	m_curNumScorchVertices=0;
+	m_curNumScorchIndices=0;
+	// If the textures aren't allocated (usually because of a hardware reset) need to allocate.
+	Bool needToAllocate = false;
+	if (m_stageTwoTexture == NULL) {
+		needToAllocate = true;
+	}
+	if (data && needToAllocate)
+	{	//requested heightmap different from old one.
+		//allocate a new one.
+		freeMapResources();	//free old data and ib/vb
+		REF_PTR_SET(m_map,pMap);	//update our heightmap pointer in case it changed since last call.
+		m_stageTwoTexture=NEW CloudMapTerrainTextureClass;
+		m_stageThreeTexture=NEW LightMapTerrainTextureClass(m_macroTextureName);
+		m_destAlphaTexture=MSGNEW("TextureClass") TextureClass(256,1,WW3D_FORMAT_A8R8G8B8,MIP_LEVELS_1);
+		initDestAlphaLUT();
+#ifdef DO_SCORCH
+		allocateScorchBuffers();
+#endif
+
+		m_vertexMaterialClass=VertexMaterialClass::Get_Preset(VertexMaterialClass::PRELIT_DIFFUSE);
+
+		m_shaderClass = detailOpaqueShader;	//		ShaderClass::_PresetOpaqueShader;
+	}
+
+	return 0;
+}
+
+#ifdef DO_SCORCH
+//=============================================================================
+// BaseHeightMapRenderObjClass::freeScorchBuffers
+//=============================================================================
+/** Frees the vertex buffers for scorches.*/
+//=============================================================================
+void BaseHeightMapRenderObjClass::freeScorchBuffers(void)
+{
+	REF_PTR_RELEASE(m_vertexScorch);
+	REF_PTR_RELEASE(m_indexScorch);
+	REF_PTR_RELEASE(m_scorchTexture);
+}
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::allocateScorchBuffers
+//=============================================================================
+/** Allocates the vertex buffer and texture for scorches.*/
+//=============================================================================
+void BaseHeightMapRenderObjClass::allocateScorchBuffers(void)
+{
+	m_vertexScorch=NEW_REF(DX8VertexBufferClass,(DX8_FVF_XYZDUV1,MAX_SCORCH_VERTEX,DX8VertexBufferClass::USAGE_DEFAULT));
+	m_indexScorch=NEW_REF(DX8IndexBufferClass,(MAX_SCORCH_INDEX));
+	m_scorchTexture=NEW ScorchTextureClass;
+	applyScorchTextureLOD();	// a fresh texture starts at full size; the player may have asked for less
+	m_scorchesInBuffer = 0; // If we just allocated the buffers, we got no scorches in the buffer.
+	m_curNumScorchVertices=0;
+	m_curNumScorchIndices=0;
+#ifdef _DEBUG
+	Vector3 loc(4*MAP_XY_FACTOR,4*MAP_XY_FACTOR,0);
+	addScorch(loc, 1*MAP_XY_FACTOR, SCORCH_1);
+	loc.Y += 10*MAP_XY_FACTOR;
+	loc.X += 5*MAP_XY_FACTOR;
+	addScorch(loc, 3*MAP_XY_FACTOR, SCORCH_1);
+#endif
+
+}
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::updateScorches
+//=============================================================================
+/** Builds the vertex buffer data for drawing the scorches.*/
+//=============================================================================
+void BaseHeightMapRenderObjClass::updateScorches(void)
+{
+	// Built already.  This read "> 1", so a map with exactly one scorch rebuilt it on every render
+	// pass, through two whole-buffer locks: 900 KB copied twice to draw one crater.
+	if (m_scorchesInBuffer > 0) {
+		return;
+	}
+	if (m_numScorches==0 && m_groundMarks.empty()) {
+		m_curNumScorchVertices = 0;
+		m_curNumScorchIndices = 0;
+		return;
+	}
+	if (!m_indexScorch || !m_vertexScorch) {
+		return;
+	}
+	{
+		/* (G326) In a battle there is a new scorch at every step of the game, and all of them are laid anew for it: 0.2 ms, in the very picture
+			 that has the client's step to take and is the longest of all as it is.  It waits for the next picture, some milliseconds on, under
+			 the blast that burnt it. */
+		extern volatile Int TheClientStepped;		// GameClient.cpp
+		static Int s_waited = 0;
+		if (TheClientStepped != 0 && m_curNumScorchIndices > 0 && s_waited < 2 && (TheDrawingAsBefore2 & DRAWING2_AS_BEFORE_QUIET) == 0) {
+			++s_waited;
+			return;
+		}
+		s_waited = 0;
+	}
+	m_curNumScorchVertices = 0;
+	m_curNumScorchIndices = 0;
+	DX8IndexBufferClass::WriteLockClass lockIdxBuffer(m_indexScorch);
+	UnsignedShort *ib=lockIdxBuffer.Get_Index_Array();
+
+	DX8VertexBufferClass::WriteLockClass lockVtxBuffer(m_vertexScorch);
+	VertexFormatXYZDUV1 *vb = (VertexFormatXYZDUV1*)lockVtxBuffer.Get_Vertex_Array();
+
+	// a failed lock - a device that has gone away - hands back nothing to write into, and the
+	// counts stay at zero so nothing is drawn from a buffer that was never filled
+	if (ib == NULL || vb == NULL) {
+		return;
+	}
+
+	UnsignedShort *curIb = ib;
+	VertexFormatXYZDUV1 *curVb = vb;
+
+	Int curScorch;
+	Real shadeR, shadeG, shadeB;
+	shadeR = TheGlobalData->m_terrainAmbient[0].red;
+	shadeG = TheGlobalData->m_terrainAmbient[0].green;
+	shadeB = TheGlobalData->m_terrainAmbient[0].blue;
+	shadeR += TheGlobalData->m_terrainDiffuse[0].red/2;
+	shadeG += TheGlobalData->m_terrainDiffuse[0].green/2;
+	shadeB += TheGlobalData->m_terrainDiffuse[0].blue/2;
+	shadeR*=255.0f;
+	shadeG*=255.0f;
+	shadeB*=255.0f;
+	//
+	// Ambient plus half the diffuse can be over 1.0 - a map lit brightly is enough - and nothing
+	// held these to a byte.  The red channel is shifted up sixteen bits, so anything past 255 ran
+	// straight into the alpha byte and the scorch came out the wrong colour and the wrong opacity.
+	//
+	if (shadeR > 255.0f) shadeR = 255.0f;	if (shadeR < 0.0f) shadeR = 0.0f;
+	if (shadeG > 255.0f) shadeG = 255.0f;	if (shadeG < 0.0f) shadeG = 0.0f;
+	if (shadeB > 255.0f) shadeB = 255.0f;	if (shadeB < 0.0f) shadeB = 0.0f;
+	Int diffuse=REAL_TO_INT(shadeB) | (REAL_TO_INT(shadeG) << 8) | (REAL_TO_INT(shadeR) << 16) | ((int)255 << 24);
+	m_scorchesInBuffer = 0;
+	// The loop runs over the scorches and, above them, the Battle Marks' slots, which come first, newest
+	// first and in at most half the indices, so a long fight leaves the other half to the scorches.  The
+	// ring is empty with the option off and this is the old loop.
+	const Int markSlots = m_groundMarks.empty() ? 0 : GroundMarks::CAPACITY;
+	const UnsignedInt markFrame = TheGameLogic->getFrame();
+	const Real MARK_ALPHA = 220.0f;
+	for (curScorch=m_numScorches-1+markSlots; curScorch>=0; curScorch--) {
+		Real radius;
+		Vector3 loc;
+		Int type;
+		Int vertexDiffuse = diffuse;
+		if (curScorch >= m_numScorches) {
+			const GroundMarks::Mark &mark = m_groundMarks.newest(m_numScorches + markSlots - 1 - curScorch);
+			if (mark.radius <= 0.0f) {
+				continue;
+			}
+			m_scorchesInBuffer++;
+			const Real strength = GroundMarks::strength(markFrame - mark.born);
+			if (strength <= 0.0f || m_curNumScorchIndices > MAX_SCORCH_INDEX/2) {
+				continue;
+			}
+			radius = mark.radius;
+			loc.Set(mark.x, mark.y, 0.0f);
+			type = mark.type;
+			vertexDiffuse = (diffuse & 0x00FFFFFF) | (REAL_TO_INT(strength * MARK_ALPHA) << 24);
+		} else {
+			m_scorchesInBuffer++;
+			radius = m_scorches[curScorch].radius;
+			loc = m_scorches[curScorch].location;
+			type = m_scorches[curScorch].scorchType;
+		}
+		if (type<0) {
+			type = 0;
+		}
+		if (type >= SCORCH_MARKS_IN_TEXTURE) {
+			type = 0;
+		}
+		Real amtToFloat = 0;
+		amtToFloat = MAP_HEIGHT_SCALE/10;
+
+		Int minX = REAL_TO_INT_FLOOR((loc.X-radius)/MAP_XY_FACTOR);
+		Int minY = REAL_TO_INT_FLOOR((loc.Y-radius)/MAP_XY_FACTOR);
+		if (minX<-m_map->getBorderSizeInline()) minX=-m_map->getBorderSizeInline();
+		if (minY<-m_map->getBorderSizeInline()) minY=-m_map->getBorderSizeInline();
+		Int maxX = REAL_TO_INT_CEIL((loc.X+radius)/MAP_XY_FACTOR);
+		Int maxY = REAL_TO_INT_CEIL((loc.Y+radius)/MAP_XY_FACTOR);
+		maxX++; maxY++;
+		if (maxX > m_map->getXExtent()-m_map->getBorderSizeInline()) {
+			maxX = m_map->getXExtent()-m_map->getBorderSizeInline();
+		}
+		if (maxY > m_map->getYExtent()-m_map->getBorderSizeInline()) {
+			maxY = m_map->getYExtent()-m_map->getBorderSizeInline();
+		}
+		Int vertexCountX = maxX-minX;
+		Int vertexCountY = maxY-minY;
+		if (vertexCountX <= 0 || vertexCountY <= 0) {
+			continue;
+		}
+		// The whole scorch fits or none of it is written.  Checking inside the loops left the last
+		// one half drawn, a strip of triangles cut off wherever the buffer ran out.  Newest first, so
+		// what gets dropped when it is full is the oldest marks.
+		if (m_curNumScorchVertices + vertexCountX*vertexCountY > MAX_SCORCH_VERTEX ||
+				m_curNumScorchIndices + 6*(vertexCountX-1)*(vertexCountY-1) > MAX_SCORCH_INDEX) {
+			return;
+		}
+		Int startVertex = m_curNumScorchVertices;
+		Int i, j;
+		for (j=minY; j<maxY; j++) {
+			for (i=minX; i<maxX; i++) {
+				curVb->diffuse = vertexDiffuse;
+				Real theZ;
+				theZ = amtToFloat+((float)getClipHeight(i+m_map->getBorderSizeInline(),j+m_map->getBorderSizeInline())*MAP_HEIGHT_SCALE);
+				// The scorchmarks are spaced out by 1.5 in the texture.
+				Real uOffset = (type%SCORCH_PER_ROW) * 1.5f;
+				Real vOffset = (type/SCORCH_PER_ROW) * 1.5f;
+				Real X = i*MAP_XY_FACTOR; 
+				Real Y = j*MAP_XY_FACTOR;
+				curVb->u1 = (uOffset + 0.5f + (X - loc.X)/(2*radius)) / (SCORCH_PER_ROW+1);
+				curVb->v1 = (vOffset + 0.5f + (Y - loc.Y)/(2*radius)) / (SCORCH_PER_ROW+1);
+				curVb->x = X;
+				curVb->y = Y;
+				curVb->z = theZ;
+				curVb++;
+				m_curNumScorchVertices++;
+			}
+		}
+		Int yOffset = maxX-minX;
+		for (j=0; j<maxY-minY-1; j++) {
+			for (i=0; i<maxX-minX-1; i++) {
+				Int xNdx = i+minX+m_map->getBorderSizeInline();
+				Int yNdx = j+minY+m_map->getBorderSizeInline();
+				Bool flipForBlend = m_map->getFlipState(xNdx, yNdx);
+#if 0
+				UnsignedByte alpha[4];
+				float UA[4], VA[4];
+				m_map->getAlphaUVData(xNdx, yNdx, UA, VA, alpha, &flipForBlend, false);
+#endif
+				if (flipForBlend) {
+					*curIb++ = startVertex + j*yOffset + i+1;
+ 					*curIb++ = startVertex + j*yOffset + i+yOffset;
+					*curIb++ = startVertex + j*yOffset + i;
+ 					*curIb++ = startVertex + j*yOffset + i+1;
+ 					*curIb++ = startVertex + j*yOffset + i+1+yOffset;
+					*curIb++ = startVertex + j*yOffset + i+yOffset;
+				}	
+				else 
+				{
+					*curIb++ = startVertex + j*yOffset + i;
+					*curIb++ = startVertex + j*yOffset + i+1+yOffset;
+					*curIb++ = startVertex + j*yOffset + i+yOffset;
+					*curIb++ = startVertex + j*yOffset + i;
+					*curIb++ = startVertex + j*yOffset + i+1;
+					*curIb++ = startVertex + j*yOffset + i+1+yOffset;
+				}
+				m_curNumScorchIndices+=6;
+			}
+		}
+	}
+
+}
+
+#endif
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::clearAllScorches
+//=============================================================================
+/** Removes all scorches. */
+//=============================================================================
+void BaseHeightMapRenderObjClass::clearAllScorches(void)
+{
+#ifdef DO_SCORCH
+	m_numScorches=0;
+	m_numStaticScorches=0;
+	m_scorchesInBuffer=0;
+	m_groundMarks.clear();
+	m_groundMarksBuilt=0;
+	m_groundMarksPending=FALSE;
+#endif
+}
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::groundMarksOn
+//=============================================================================
+Bool BaseHeightMapRenderObjClass::groundMarksOn(void)
+{
+	return TheGlobalData->m_groundMarks && !TheGlobalData->m_classicGraphics && Direct3D11_Present_Is_Enabled();
+}
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::addGroundMark
+//=============================================================================
+void BaseHeightMapRenderObjClass::addGroundMark(const Vector3 &location, Real radius, Int type)
+{
+#ifdef DO_SCORCH
+	if (groundMarksOn() && !TheTerrainLogic->isUnderwater(location.X, location.Y)) {
+		m_groundMarks.add(location.X, location.Y, radius, type, TheGameLogic->getFrame());
+		m_groundMarksPending = TRUE;
+	}
+#endif
+}
+
+#ifdef DO_SCORCH
+//=============================================================================
+// BaseHeightMapRenderObjClass::updateGroundMarks
+//=============================================================================
+/** The marks share the scorches' buffers, whose rebuild is two whole-buffer locks, so a new mark does
+	* not rebuild them at once (a barrage would, every frame) and a fade moves in steps.  The option
+	* turned off, or every mark spent, takes one last rebuild with the ring empty. */
+//=============================================================================
+void BaseHeightMapRenderObjClass::updateGroundMarks(void)
+{
+	if (m_groundMarks.empty()) {
+		return;
+	}
+	const UnsignedInt now = TheGameLogic->getFrame();
+	if (!groundMarksOn() || !m_groundMarks.anyLeft(now)) {
+		m_groundMarks.clear();
+		m_groundMarksPending = FALSE;
+		m_scorchesInBuffer = 0;
+		return;
+	}
+	if (now - m_groundMarksBuilt >= (UnsignedInt)(m_groundMarksPending ? GroundMarks::NEW_MARK_FRAMES : GroundMarks::FADE_STEP_FRAMES)) {
+		m_groundMarksPending = FALSE;
+		m_groundMarksBuilt = now;
+		m_scorchesInBuffer = 0;
+	}
+}
+#endif
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::markScorchesStatic
+//=============================================================================
+/** Everything on the list right now came out of the map file. Say so, so that combat never
+	* evicts it. Called once, when the terrain has finished loading the map's own scorch objects. */
+//=============================================================================
+void BaseHeightMapRenderObjClass::markScorchesStatic(void)
+{
+#ifdef DO_SCORCH
+	m_numStaticScorches = m_numScorches;
+#endif
+}
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::addScorch
+//=============================================================================
+/** Adds a scorch mark. */
+//=============================================================================
+void BaseHeightMapRenderObjClass::addScorch(Vector3 location, Real radius, Scorches type)
+{
+#ifdef DO_SCORCH
+	//
+	// Ask whether this is a duplicate first.  Making room came before the check, so a full list
+	// handed the same crater twice threw away its oldest scorch and then returned without adding
+	// anything - a mark on the ground disappeared and nothing took its place.  Two tanks firing at
+	// the same spot is all it takes.
+	//
+	Int i;
+	Real limit = radius/4;
+	for (i=0; i<m_numScorches; i++) {
+		if ( abs(location.X-m_scorches[i].location.X) < limit &&
+				 abs(location.Y-m_scorches[i].location.Y) < limit &&
+				 abs(radius - m_scorches[i].radius) < limit &&
+				 m_scorches[i].scorchType == type) {
+			return; // basically a duplicate.
+		}
+	}
+
+	if (m_numScorches >= MAX_SCORCH_MARKS) {
+		// Make room by dropping the oldest scorch the fighting made, not the oldest scorch there is.
+		// The front of this list is whatever the map file put down, and shifting from index 0 ate
+		// one of those every time the list filled up - so a long match wiped the level designer's
+		// craters off the ground one by one.
+		if (m_numStaticScorches >= MAX_SCORCH_MARKS)
+			return;		// nothing but map scorches: keep them all and drop this one instead
+
+		for (i=m_numStaticScorches; i<MAX_SCORCH_MARKS-1; i++) {
+			m_scorches[i] = m_scorches[i+1];
+		}
+		m_numScorches--;
+	}
+
+	m_scorches[m_numScorches].location = location;
+	m_scorches[m_numScorches].radius = radius;
+	m_scorches[m_numScorches].scorchType = type;
+	m_numScorches++;
+	m_scorchesInBuffer = 0; // force buffer regenerations.
+#endif	
+}
+
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::getStaticDiffuse
+//=============================================================================
+/** Gets the static diffuse color value for a terrain vertex.*/
+//=============================================================================
+Int BaseHeightMapRenderObjClass::getStaticDiffuse(Int x, Int y)
+{	
+
+	if (x<0) x = 0;
+	if (y<0) y = 0;
+	if (x >= m_map->getXExtent())
+		x=m_map->getXExtent()-1;
+	if (y >= m_map->getYExtent())
+		y=m_map->getYExtent()-1;
+
+	if (m_map == NULL) {
+		return(0);
+	}
+
+	Vector3 l2r,n2f,normalAtTexel;
+	Int vn0,un0,vp1,up1;
+	const Int cellOffset = 1;
+
+	vn0 = y-cellOffset;
+	vp1 = y+cellOffset;
+	if (vp1 >= m_map->getYExtent())
+		vp1=m_map->getYExtent()-1;
+	if (vn0<0) vn0 = 0;
+	un0 = x-cellOffset;
+	up1 = x+cellOffset;
+	if (un0 < 0)
+		un0=0;
+	if (up1 >= m_map->getXExtent())
+		up1=m_map->getXExtent()-1;
+
+	const HeightSampleType heights[5] = { m_map->getHeight(x, y), m_map->getHeight(un0, y),
+		m_map->getHeight(up1, y), m_map->getHeight(x, vn0), m_map->getHeight(x, vp1) };
+	if (m_staticDiffuseStale || m_staticDiffuseFrame != WW3D::Get_Frame_Count() ||
+			m_staticDiffuseCells.size() != (size_t)m_map->getXExtent()*m_map->getYExtent())
+		refreshStaticDiffuseInputs();
+	StaticDiffuseCell &cell = m_staticDiffuseCells[y*m_map->getXExtent() + x];
+	if (cell.generation == m_staticDiffuseGeneration && memcmp(cell.heights, heights, sizeof(heights)) == 0)
+		return cell.diffuse;
+
+	Vector3 lightRay[MAX_GLOBAL_LIGHTS];
+	const Coord3D *lightPos;
+
+	for (Int lightIndex=0; lightIndex < TheGlobalData->m_numGlobalLights; lightIndex++)
+	{
+		lightPos=&TheGlobalData->m_terrainLightPos[lightIndex];
+		lightRay[lightIndex].Set(-lightPos->x,-lightPos->y,	-lightPos->z);
+	}
+
+	//top-left sample
+	l2r.Set(2*MAP_XY_FACTOR,0,MAP_HEIGHT_SCALE*(heights[2] - heights[1]));
+	n2f.Set(0,2*MAP_XY_FACTOR,MAP_HEIGHT_SCALE*(heights[4] - heights[3]));
+
+	Vector3::Normalized_Cross_Product(l2r,n2f, &normalAtTexel);
+
+	VERTEX_FORMAT vertex;
+	vertex.x=ADJUST_FROM_INDEX_TO_REAL(x);
+	vertex.y=ADJUST_FROM_INDEX_TO_REAL(y);
+
+	vertex.z=  ((float)heights[0])*MAP_HEIGHT_SCALE;
+	vertex.u1=0;
+	vertex.v1=0;
+	vertex.u2=1;
+	vertex.v2=1;
+
+	RTS3DScene *pMyScene = (RTS3DScene *)Scene;
+	if (pMyScene) {
+		// Stack iterator: this runs per vertex of every extra-blend tile each frame,
+		// and a heap one cost two allocator critical sections per call.
+		RefRenderObjListIterator it(pMyScene->getLightList());
+		doTheLight(&vertex, lightRay, &normalAtTexel, &it, 1.0f);
+	} else {
+		doTheLight(&vertex, lightRay, &normalAtTexel, NULL, 1.0f);
+	}
+	cell.diffuse = vertex.diffuse;
+	cell.generation = m_staticDiffuseGeneration;
+	memcpy(cell.heights, heights, sizeof(heights));
+	return vertex.diffuse;
+}
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::refreshStaticDiffuseInputs
+//=============================================================================
+/** Walks everything getStaticDiffuse reads apart from the heights, as raw 32-bit words, against
+the copy taken when the cached cells were filled.  The first word that differs turns the rest of
+the walk into the new copy and retires every cell.  Bits rather than values, because equal bits
+in are what guarantee an equal answer out.  getStaticDiffuse walks it once a render frame, and the
+3-way pass at its start; the frame count alone is not enough, because a map loading changes the
+lighting while no frame is drawn (the time of day is set after the roads have asked for theirs),
+so staticLightingChanged, initHeightData and Notify_Added mark it stale as well. */
+//=============================================================================
+namespace
+{
+	struct StaticDiffuseInputWalk
+	{
+		std::vector<UnsignedInt> &row;
+		size_t pos;
+		Bool changed;
+
+		StaticDiffuseInputWalk(std::vector<UnsignedInt> &r) : row(r), pos(0), changed(false) {}
+
+		void bits(const void *p, size_t bytes)	// bytes is a multiple of four
+		{
+			for (size_t i = 0; i < bytes; i += sizeof(UnsignedInt)) {
+				UnsignedInt word;
+				memcpy(&word, (const unsigned char *)p + i, sizeof(word));
+				if (!changed && pos < row.size() && row[pos] == word) {
+					++pos;
+					continue;
+				}
+				if (!changed) {
+					row.resize(pos);
+					changed = true;
+				}
+				row.push_back(word);
+				++pos;
+			}
+		}
+	};
+}
+
+void BaseHeightMapRenderObjClass::refreshStaticDiffuseInputs(void)
+{
+	StaticDiffuseInputWalk walk(m_staticDiffuseInputs);
+
+	const Int numLights = TheGlobalData->m_numGlobalLights;
+	const Int useDepthFade = m_useDepthFade;
+	const Int shape[4] = { m_map->getXExtent(), m_map->getYExtent(), m_map->getBorderSizeInline(), numLights };
+	walk.bits(shape, sizeof(shape));
+	walk.bits(TheGlobalData->m_terrainLightPos, numLights*sizeof(Coord3D));
+	walk.bits(TheGlobalData->m_terrainDiffuse, numLights*sizeof(RGBColor));
+	walk.bits(&TheGlobalData->m_terrainAmbient[0], sizeof(RGBColor));
+	walk.bits(&TheGlobalData->m_waterPositionZ, sizeof(Real));
+	walk.bits(&useDepthFade, sizeof(useDepthFade));
+	walk.bits(&m_depthFade, sizeof(m_depthFade));
+	walk.bits(&Scene, sizeof(Scene));
+	if (Scene) {
+		// the same list, in the same order, that doTheLight walks
+		RefRenderObjListIterator it(((RTS3DScene *)Scene)->getLightList());
+		for (it.First(); !it.Is_Done(); it.Next()) {
+			LightClass *pLight = (LightClass*)it.Peek_Obj();
+			const Int type = pLight->Get_Type();
+			double range[2];
+			Vector3 diffuse, ambient;
+			pLight->Get_Far_Attenuation_Range(range[0], range[1]);
+			pLight->Get_Diffuse(&diffuse);
+			pLight->Get_Ambient(&ambient);
+			walk.bits(&type, sizeof(type));
+			walk.bits(&pLight->Get_Transform(), sizeof(Matrix3D));
+			walk.bits(range, sizeof(range));
+			walk.bits(&diffuse, sizeof(diffuse));
+			walk.bits(&ambient, sizeof(ambient));
+		}
+	}
+
+	m_staticDiffuseStale = false;
+	m_staticDiffuseFrame = WW3D::Get_Frame_Count();
+	if (!walk.changed && walk.pos == m_staticDiffuseInputs.size())
+		return;
+
+	m_terrainContentVersion++;
+	m_staticDiffuseInputs.resize(walk.pos);
+	const size_t cells = (size_t)shape[0]*shape[1];
+	if (++m_staticDiffuseGeneration == 0 || m_staticDiffuseCells.size() != cells) {
+		m_staticDiffuseCells.assign(cells, StaticDiffuseCell());
+		m_staticDiffuseGeneration = 1;
+	}
+}
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::On_Frame_Update
+//=============================================================================
+/** Updates the diffuse color values in the vertices as affected by the dynamic lights.*/
+//=============================================================================
+void BaseHeightMapRenderObjClass::On_Frame_Update(void)
+{	
+
+}
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::unitMoved
+//=============================================================================
+/** Tell that a unit moved.*/
+//=============================================================================
+Bool BaseHeightMapRenderObjClass::anyTreeNear( const Object *unit ) const
+{
+	return m_treeBuffer != NULL && m_treeBuffer->anyTreeNear( unit );
+}
+
+void BaseHeightMapRenderObjClass::unitMoved( Object *unit )
+{
+	if (m_treeBuffer) {
+		m_treeBuffer->unitMoved(unit);
+	}
+}
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::removeTreesAndPropsForConstruction
+//=============================================================================
+/** Tell that a unit moved.*/
+//=============================================================================
+void BaseHeightMapRenderObjClass::removeTreesAndPropsForConstruction(const Coord3D* pos, const GeometryInfo& geom, Real angle )
+{
+	if (m_treeBuffer) {
+		m_treeBuffer->removeTreesForConstruction(pos, geom, angle);
+	}
+	if (m_propBuffer) {
+		m_propBuffer->removePropsForConstruction(pos, geom, angle);
+	}
+}
+
+Bool BaseHeightMapRenderObjClass::hasTrees( void ) const
+{
+	return m_treeBuffer != NULL && m_treeBuffer->getTreeCount() > 0;
+}
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::addTree
+//=============================================================================
+/** Adds a tree to the tree buffer.*/
+//=============================================================================
+void BaseHeightMapRenderObjClass::addTree(DrawableID id, Coord3D location, Real scale, Real angle,
+								Real randomScaleAmount,  const W3DTreeDrawModuleData *data)
+{
+	if (m_treeBuffer) {
+		m_treeBuffer->addTree(id, location, scale, angle, randomScaleAmount, data); 
+	}
+};
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::removeTree
+//=============================================================================
+/** Adds a tree to the tree buffer.*/
+//=============================================================================
+void BaseHeightMapRenderObjClass::removeTree(DrawableID id)
+{
+	if (m_treeBuffer) {
+		m_treeBuffer->removeTree(id); 
+	}
+};
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::removeAllTrees
+//=============================================================================
+/** Adds a tree to the tree buffer.*/
+//=============================================================================
+void BaseHeightMapRenderObjClass::removeAllTrees()
+{
+	if (m_treeBuffer) {
+		m_treeBuffer->clearAllTrees(); 
+	}
+};
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::updateTreePosition
+//=============================================================================
+/** Updates a tree's position and angle in the tree buffer.*/
+//=============================================================================
+void BaseHeightMapRenderObjClass::stepTrees(void)
+{
+	m_treeBuffer->stepTrees();
+}
+
+void BaseHeightMapRenderObjClass::takeWaypointsForRender(void)
+{
+	m_waypointBuffer->takeReadsForRender();
+}
+
+void BaseHeightMapRenderObjClass::takePropShroudForRender(void)
+{
+	m_propBuffer->takeShroudForRender();
+}
+
+//=============================================================================
+Bool BaseHeightMapRenderObjClass::updateTreePosition(DrawableID id, Coord3D location, Real angle)
+{
+	if (m_treeBuffer) {
+		return m_treeBuffer->updateTreePosition(id, location, angle);
+	}
+	return false;
+};
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::addProp
+//=============================================================================
+/** Adds a prop to the prop buffer.*/
+//=============================================================================
+void BaseHeightMapRenderObjClass::addProp(Int id, Coord3D location, Real angle, Real scale, 
+																					const AsciiString &modelName)
+{
+	if (m_propBuffer) {
+		m_propBuffer->addProp(id, location, angle, scale, modelName);
+	}
+};
+
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::addModelShadow
+//=============================================================================
+/** Hands a model's shadow to the tree buffer.  Trees the map placed as real objects are drawn by
+their own draw module and never reach that buffer, so this is how their silhouette gets cast with
+the batched ones. */
+//=============================================================================
+Bool BaseHeightMapRenderObjClass::addModelShadow(DrawableID id, RenderObjClass *robj)
+{
+	if (m_treeBuffer) {
+		return m_treeBuffer->addModelShadow(id, robj);
+	}
+	return false;
+}
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::removeModelShadow
+//=============================================================================
+/** Takes one back out again. */
+//=============================================================================
+void BaseHeightMapRenderObjClass::removeModelShadow(DrawableID id)
+{
+	if (m_treeBuffer) {
+		m_treeBuffer->removeModelShadow(id);
+	}
+}
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::removeProp
+//=============================================================================
+/** Adds a prop to the prop buffer.*/
+//=============================================================================
+void BaseHeightMapRenderObjClass::removeProp(Int id)
+{
+	if (m_propBuffer) {
+		m_propBuffer->removeProp(id); 
+	}
+};
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::removeAllProps
+//=============================================================================
+/** Adds a prop to the prop buffer.*/
+//=============================================================================
+void BaseHeightMapRenderObjClass::removeAllProps()
+{
+	if (m_propBuffer) {
+		m_propBuffer->clearAllProps(); 
+	}
+};
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::notifyShroudChanged
+//=============================================================================
+/** Notifies that the local shroud changed.*/
+//=============================================================================
+void BaseHeightMapRenderObjClass::notifyShroudChanged(void)
+{
+	if (m_propBuffer) {
+		m_propBuffer->notifyShroudChanged();
+	}
+};
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::addTerrainBib
+//=============================================================================
+/** Adds a terrainBib to the bib buffer.*/
+//=============================================================================
+void BaseHeightMapRenderObjClass::addTerrainBib(Vector3 corners[4], 
+																						ObjectID id, Bool highlight)
+{
+	m_bibBuffer->addBib(corners, id, highlight); 
+};
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::addTerrainBib
+//=============================================================================
+/** Adds a terrainBib to the bib buffer.*/
+//=============================================================================
+void BaseHeightMapRenderObjClass::addTerrainBibDrawable(Vector3 corners[4], 
+																						DrawableID id, Bool highlight)
+{
+	m_bibBuffer->addBibDrawable(corners, id, highlight); 
+};
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::removeAllTerrainBibs
+//=============================================================================
+/** Removes all terrainBib highlighting from the bib buffer.*/
+//=============================================================================
+void BaseHeightMapRenderObjClass::removeTerrainBibHighlighting()
+{
+	m_bibBuffer->removeHighlighting(  ); 
+};
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::removeAllTerrainBibs
+//=============================================================================
+/** Removes all terrainBibs from the bib buffer.*/
+//=============================================================================
+void BaseHeightMapRenderObjClass::removeAllTerrainBibs()
+{
+	m_bibBuffer->clearAllBibs(  ); 
+};
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::removeTerrainBib
+//=============================================================================
+/** Removes a terrainBib from the bib buffer.*/
+//=============================================================================
+void BaseHeightMapRenderObjClass::removeTerrainBib(ObjectID id)
+{
+	m_bibBuffer->removeBib( id ); 
+};
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::removeTerrainBib
+//=============================================================================
+/** Removes a terrainBib from the bib buffer.*/
+//=============================================================================
+void BaseHeightMapRenderObjClass::removeTerrainBibDrawable(DrawableID id)
+{
+	m_bibBuffer->removeBibDrawable( id ); 
+};
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::staticLightingChanged
+//=============================================================================
+/** Notification that all lighting needs to be recalculated. */
+//=============================================================================
+void BaseHeightMapRenderObjClass::staticLightingChanged( void )
+{
+	// Cause the terrain to get updated with new lighting.
+	m_needFullUpdate = true;
+	m_staticDiffuseStale = true;	// before the roads below ask for theirs
+	m_terrainContentVersion++;
+
+	// Cause the scorches to get updated with new lighting.
+	m_scorchesInBuffer = 0; // If we just allocated the buffers, we got no scorches in the buffer.
+	m_curNumScorchVertices=0;
+	m_curNumScorchIndices=0;
+	m_roadBuffer->updateLighting();
+
+}
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::terrainHeightChanged
+//=============================================================================
+/** One cell of the terrain moved.  Everything the old whole-map path did *except* the whole-map
+part: the scorches and the roads still get their lighting redone, because both sit on the ground
+that just moved, and the ground itself joins a dirty rectangle for a partial rebuild. */
+//=============================================================================
+void BaseHeightMapRenderObjClass::terrainHeightChanged( Int x, Int y )
+{
+	/* One cell either side.  A vertex's lighting and normal are computed from its neighbours, so
+		 rebuilding only the cell that moved leaves a seam of stale shading around it. */
+	const Int PAD = 2;
+	m_terrainContentVersion++;
+	IRegion2D box;
+	box.lo.x = x - PAD;
+	box.lo.y = y - PAD;
+	box.hi.x = x + PAD;
+	box.hi.y = y + PAD;
+
+	/* Clamp to the map, here, before anyone can be handed this.
+		 doPartialUpdate() clamps its own copy of the range for the vertex rebuild, but its extra-blend
+		 and shoreline passes walk the *raw* range and only guard against negatives - there is no
+		 upper bound in them at all.  WorldBuilder never noticed because an editor brush is always
+		 inside the map; a foundation two cells from the far edge is not, and the reward for going
+		 over is an out-of-bounds walk of the tile arrays and a heap that dies later, on another
+		 thread, in ntdll, with nothing to point at.  (G86d) Each cell's own box, before it joins a
+		 rectangle: the rectangles are made of clamped boxes only. */
+	Bool onMap = TRUE;
+	if (m_map)
+	{
+		const Int maxX = m_map->getXExtent() - 1;
+		const Int maxY = m_map->getYExtent() - 1;
+		if (box.lo.x < 0 || box.lo.y < 0 || box.hi.x > maxX || box.hi.y > maxY)
+		{
+			// Logged rather than silently clipped: this line appearing at all is the evidence that
+			// the unguarded walk above was reachable in a real match.
+			static Int clipped = 0;
+			if (clipped < 20)
+				DEBUG_LOG(("TERRAIN DIRTY CLAMP #%d: (%d,%d)-(%d,%d) clipped into 0,0-%d,%d\n",
+									 ++clipped, box.lo.x, box.lo.y, box.hi.x, box.hi.y, maxX, maxY));
+		}
+		if (box.lo.x < 0) box.lo.x = 0;
+		if (box.lo.y < 0) box.lo.y = 0;
+		if (box.hi.x > maxX) box.hi.x = maxX;
+		if (box.hi.y > maxY) box.hi.y = maxY;
+		if (box.hi.x < box.lo.x || box.hi.y < box.lo.y)
+			onMap = FALSE;		// entirely off the map: nothing to redraw
+	}
+
+	if (onMap)
+	{
+		// (G86d) into a rectangle it touches or nearly touches
+		Int into = -1;
+		for (Int i = 0; i < m_numDirtyRegions && into < 0; ++i)
+		{
+			const IRegion2D &r = m_dirtyRegions[ i ];
+			if (box.lo.x <= r.hi.x + DIRTY_REGION_GAP && box.hi.x >= r.lo.x - DIRTY_REGION_GAP &&
+					box.lo.y <= r.hi.y + DIRTY_REGION_GAP && box.hi.y >= r.lo.y - DIRTY_REGION_GAP)
+				into = i;
+		}
+		if (into < 0 && m_numDirtyRegions < MAX_DIRTY_REGIONS)
+		{
+			m_dirtyRegions[ m_numDirtyRegions++ ] = box;
+		}
+		else
+		{
+			if (into < 0)
+			{
+				// every rectangle used: the one it grows least
+				Int64 bestGrowth = 0;
+				for (Int i = 0; i < m_numDirtyRegions; ++i)
+				{
+					const IRegion2D &r = m_dirtyRegions[ i ];
+					const Int64 before = (Int64)( r.hi.x - r.lo.x + 1 ) * ( r.hi.y - r.lo.y + 1 );
+					const Int ux0 = r.lo.x < box.lo.x ? r.lo.x : box.lo.x, ux1 = r.hi.x > box.hi.x ? r.hi.x : box.hi.x;
+					const Int uy0 = r.lo.y < box.lo.y ? r.lo.y : box.lo.y, uy1 = r.hi.y > box.hi.y ? r.hi.y : box.hi.y;
+					const Int64 after = (Int64)( ux1 - ux0 + 1 ) * ( uy1 - uy0 + 1 );
+					if (into < 0 || after - before < bestGrowth)
+					{
+						into = i;
+						bestGrowth = after - before;
+					}
+				}
+			}
+			IRegion2D &r = m_dirtyRegions[ into ];
+			if (box.lo.x < r.lo.x) r.lo.x = box.lo.x;
+			if (box.lo.y < r.lo.y) r.lo.y = box.lo.y;
+			if (box.hi.x > r.hi.x) r.hi.x = box.hi.x;
+			if (box.hi.y > r.hi.y) r.hi.y = box.hi.y;
+		}
+	}
+
+	// Cause the scorches to get updated with new lighting.
+	m_scorchesInBuffer = 0;
+	m_curNumScorchVertices = 0;
+	m_curNumScorchIndices = 0;
+	m_roadBuffer->updateLighting();
+}
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::takeDirtyRegion
+//=============================================================================
+Bool BaseHeightMapRenderObjClass::takeDirtyRegion( IRegion2D &region )
+{
+	if (m_numDirtyRegions <= 0)
+		return false;
+
+	region = m_dirtyRegions[ --m_numDirtyRegions ];		// (G86d) one rectangle at a time
+	return true;
+}
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::setTimeOfDay
+//=============================================================================
+/** When the time of day changes, the lighting changes and we need to update. */
+//=============================================================================
+void BaseHeightMapRenderObjClass::setTimeOfDay( TimeOfDay tod )
+{		 
+	staticLightingChanged();
+}
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::Notify_Added
+//=============================================================================
+/** W3D render object method, we use it to add ourselves to tthe update 
+list, so On_Frame_Update gets called. */
+//=============================================================================
+void BaseHeightMapRenderObjClass::Notify_Added(SceneClass * scene)
+{
+	RenderObjClass::Notify_Added(scene);
+	scene->Register(this,SceneClass::ON_FRAME_UPDATE);
+	m_staticDiffuseStale = true;	// getStaticDiffuse lights through this scene's lights now
+}
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::updateCenter
+//=============================================================================
+/** Updates the positioning of the drawn portion of the height map in the 
+heightmap.  As the view slides around, this determines what is the actually
+rendered portion of the terrain.  Only a 96x96 section is rendered at any time, 
+even though maps can be up to 1024x1024.  This function determines which subset
+is rendered. */
+//=============================================================================
+void BaseHeightMapRenderObjClass::updateCenter(CameraClass *camera , RefRenderObjListIterator *pLightsIterator)
+{
+	if (m_map==NULL) {
+		return;
+	}
+	if (m_updating) {
+		return;
+	}
+
+	if (m_treeBuffer) {
+		m_treeBuffer->doFullUpdate();	// Tell the trees to update for view change.
+	}
+	if (m_propBuffer) {
+		m_propBuffer->doFullUpdate();	// Tell the trees to update for view change.
+	}
+	m_updating = true;
+#ifdef DO_ROADS
+	if (m_roadBuffer) {
+		m_roadBuffer->updateCenter();
+	}
+#endif
+	if (m_needFullUpdate) {
+		m_bridgeBuffer->doFullUpdate();
+		m_bridgeBuffer->updateCenter(camera, pLightsIterator);
+		m_updating = false;
+		return;
+	}
+	m_bridgeBuffer->updateCenter(camera, pLightsIterator);
+	m_updating = false;
+}
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::Render
+//=============================================================================
+/** Renders (draws) the terrain. */
+//=============================================================================
+//DECLARE_PERF_TIMER(Terrain_Render)
+
+void BaseHeightMapRenderObjClass::Render(RenderInfoClass & rinfo)
+{
+
+}
+
+/**Render parts of terrain that are along the coast line and have vertices directly under the
+water plane.  Applying a custom render to these polygons allows for a smoother land->water
+transition*/
+void BaseHeightMapRenderObjClass::renderShoreLines(CameraClass *pCamera)
+{
+	if (!TheGlobalData->m_isWorldBuilder)	//use faster version optimized for game and not world builder?
+	{	renderShoreLinesSorted(pCamera);
+		return;
+	}
+
+	m_numVisibleShoreLineTiles=0;
+
+	if (!TheGlobalData->m_showSoftWaterEdge || TheWaterTransparency->m_transparentWaterDepth==0 || m_numShoreLineTiles == 0)
+		return;
+
+	//Check if video card is capable of using this effect
+	if (DX8Wrapper::getBackBufferFormat() != WW3D_FORMAT_A8R8G8B8)
+		return;	//can't apply effect on cards without destination alpha
+
+	Int vertexCount = 0;
+	Int indexCount = 0;
+	Int drawEdgeY=m_map->getDrawOrgY()+m_map->getDrawHeight()-1;
+	Int drawEdgeX=m_map->getDrawOrgX()+m_map->getDrawWidth()-1;
+	if (drawEdgeX > (m_map->getXExtent()-1))
+		drawEdgeX = m_map->getXExtent()-1;
+	if (drawEdgeY > (m_map->getYExtent()-1))
+		drawEdgeY = m_map->getYExtent()-1;
+	Int drawStartX=m_map->getDrawOrgX();
+	Int drawStartY=m_map->getDrawOrgY();
+	Int j=0;
+
+	ShaderClass unlitShader=ShaderClass::_PresetOpaque2DShader;
+	unlitShader.Set_Depth_Compare(ShaderClass::PASS_LEQUAL);
+	DX8Wrapper::Set_Shader(unlitShader);
+	VertexMaterialClass *vmat=VertexMaterialClass::Get_Preset(VertexMaterialClass::PRELIT_DIFFUSE);
+	DX8Wrapper::Set_Material(vmat);
+	REF_PTR_RELEASE(vmat);
+	DX8Wrapper::Set_Texture(0,m_destAlphaTexture);
+	DX8Wrapper::Set_Transform(D3DTS_WORLD,Matrix3D(1));
+	//Enabled writes to destination alpha only
+	DX8Wrapper::Set_DX8_Render_State(D3DRS_COLORWRITEENABLE,D3DCOLORWRITEENABLE_ALPHA);
+	DX8Wrapper::Set_DX8_Texture_Stage_State(0,  D3DTSS_TEXCOORDINDEX, 0);
+	
+
+	while (j != m_numShoreLineTiles)
+	{
+		DynamicVBAccessClass vb_access(BUFFER_TYPE_DYNAMIC_DX8,dynamic_fvf_type,DEFAULT_MAX_BATCH_SHORELINE_TILES*4);
+		DynamicIBAccessClass ib_access(BUFFER_TYPE_DYNAMIC_DX8,DEFAULT_MAX_BATCH_SHORELINE_TILES*6);
+
+		{	//Need to put this in another code block so vb/ib gets automatically locked/unlocked by destructors
+			DynamicVBAccessClass::WriteLockClass lock(&vb_access);
+			VertexFormatXYZNDUV2 *vb= lock.Get_Formatted_Vertex_Array();
+			DynamicIBAccessClass::WriteLockClass lockib(&ib_access);
+			UnsignedShort *ib=lockib.Get_Index_Array();
+			if (!ib || !vb)
+			{	DX8Wrapper::Set_DX8_Render_State(D3DRS_COLORWRITEENABLE,D3DCOLORWRITEENABLE_BLUE|D3DCOLORWRITEENABLE_GREEN|D3DCOLORWRITEENABLE_RED);
+				return;
+			}
+
+			try {
+			//Loop over visible terrain and extract all the tiles that need shoreline blend
+			for (; j<m_numShoreLineTiles; j++)
+			{
+				if (vertexCount >= (DEFAULT_MAX_BATCH_SHORELINE_TILES*4))
+					break;	//no room in vertex buffer
+
+				shoreLineTileInfo *shoreInfo=&m_shoreLineTilePositions[j];
+
+				Int x = shoreInfo->m_xy & 0xffff;
+				Int y = shoreInfo->m_xy >> 16;
+
+				if (x >= drawStartX && x < drawEdgeX &&	y >= drawStartY && y < drawEdgeY)
+				{	//this tile is inside visible region
+
+					vb->x = shoreInfo->verts[0];
+					vb->y = shoreInfo->verts[1];
+					vb->z = shoreInfo->verts[2];
+					vb->nx=0;	//filling these to keep AGP write buffer happy.
+					vb->ny=0;
+					vb->nz=0;
+					vb->diffuse=0;
+					vb->u1=shoreInfo->t0;
+					vb->v1=0;
+					vb->u2=0;
+					vb->v2=0;
+					vb++;
+
+					vb->x = shoreInfo->verts[3];
+					vb->y = shoreInfo->verts[4];
+					vb->z = shoreInfo->verts[5];
+					vb->nx=0;	//filling these to keep AGP write buffer happy.
+					vb->ny=0;
+					vb->nz=0;
+					vb->diffuse=0;
+					vb->u1=shoreInfo->t1;
+					vb->v1=0;
+					vb->u2=0;
+					vb->v2=0;
+					vb++;
+
+					vb->x = shoreInfo->verts[6];
+					vb->y = shoreInfo->verts[7];
+					vb->z = shoreInfo->verts[8];
+					vb->nx=0;	//filling these to keep AGP write buffer happy.
+					vb->ny=0;
+					vb->nz=0;
+					vb->diffuse=0;
+					vb->u1=shoreInfo->t2;
+					vb->v1=0;
+					vb->u2=0;
+					vb->v2=0;
+					vb++;
+
+					vb->x = shoreInfo->verts[9];
+					vb->y = shoreInfo->verts[10];
+					vb->z = shoreInfo->verts[11];
+					vb->nx=0;	//filling these to keep AGP write buffer happy.
+					vb->ny=0;
+					vb->nz=0;
+					vb->diffuse=0;
+					vb->u1=shoreInfo->t3;
+					vb->v1=0;
+					vb->u2=0;
+					vb->v2=0;
+					vb++;
+					
+					if (m_map->getQuickFlipState(x,y))
+					{
+						ib[0]=1+vertexCount;
+						ib[1]=3+vertexCount;
+						ib[2]=0+vertexCount;
+						ib[3]=1+vertexCount;
+						ib[4]=2+vertexCount;
+						ib[5]=3+vertexCount;
+					}
+					else
+					{
+						ib[0]=0+vertexCount;
+						ib[1]=2+vertexCount;
+						ib[2]=3+vertexCount;
+						ib[3]=0+vertexCount;
+						ib[4]=1+vertexCount;
+						ib[5]=2+vertexCount;
+					}
+					ib += 6;
+					vertexCount +=4;
+					indexCount +=6;
+				}
+			}
+			IndexBufferExceptionFunc();
+			} catch(...) {
+				IndexBufferExceptionFunc();
+			}
+		}//lock and fill ib/vb
+
+		if (indexCount > 0 && vertexCount > 0)
+		{
+			DX8Wrapper::Set_Index_Buffer(ib_access,0);
+			DX8Wrapper::Set_Vertex_Buffer(vb_access);
+			DX8Wrapper::Draw_Triangles(	0,indexCount/3, 0,	vertexCount);	//draw a quad, 2 triangles, 4 verts
+			m_numVisibleShoreLineTiles += indexCount/6;
+		}
+
+		vertexCount=0;
+		indexCount=0;
+	}//for all shore tiles
+
+	//Disable writes to destination alpha
+	DX8Wrapper::Set_DX8_Render_State(D3DRS_COLORWRITEENABLE,D3DCOLORWRITEENABLE_BLUE|D3DCOLORWRITEENABLE_GREEN|D3DCOLORWRITEENABLE_RED);
+	ShaderClass::Invalidate();
+}
+
+// (look) The clear strip along the water's edge is worked out once, for the sea as it stands when the map is loaded; where a script
+// then lowers the sea for good, its new edge lies in the middle of the strip and is hard.  With "look softedge 1" in a map's
+// MMScenery.txt the card takes the depth from the height of the sea now and the height of each corner, so the strip goes with the sea.
+extern Real MMScenery_SoftEdge;		// W3DDisplay.cpp
+struct EdgeGoesWithTheSea
+{
+	Bool m_on;
+	EdgeGoesWithTheSea( Real ground, Real depth ) : m_on( FALSE )		// of the first square in the list: its ground, and how deep it lay (1 = one strip)
+	{
+		if( MMScenery_SoftEdge <= 0.0f )
+			return;
+		PolygonTrigger *sea = PolygonTrigger::getFirstPolygonTrigger();
+		while( sea != NULL && ( !sea->isWaterArea() || sea->isRiver() || sea->getNumPoints() < 3 ) )
+			sea = sea->getNext();
+		if( sea == NULL )
+			return;
+		DX8Wrapper::Apply_Render_State_Changes();		// the view, and what the shader and the material say about stage 0
+		// The list of squares ends where the ground lay one strip under the sea it was made for.  While the tide runs lower than that needs,
+		// the strip gets narrower, so that it still ends where the list ends.
+		const Real opacity = TheWaterTransparency->m_minWaterOpacity, strip = TheWaterTransparency->m_transparentWaterDepth * opacity;
+		const Real height = (Real)sea->getPoint( 0 )->z, end = ground + ( depth - 1.0f ) * strip;
+		const Real perUnit = max( 1.0f / strip, opacity / max( 1.0f, height - end ) );
+		D3DXMATRIX view, toWorld, toDepth;
+		float det;
+		DX8Wrapper::_Get_DX8_Transform( D3DTS_VIEW, *(Matrix4x4 *)&view );
+		D3DXMatrixInverse( &toWorld, &det, &view );
+		memset( &toDepth, 0, sizeof( toDepth ) );
+		toDepth._31 = -perUnit;
+		toDepth._41 = height * perUnit;
+		toDepth._42 = 0.5f;
+		toDepth._44 = 1.0f;
+		D3DXMATRIX viewToDepth = toWorld * toDepth;
+		DX8Wrapper::_Set_DX8_Transform( D3DTS_TEXTURE0, *(Matrix4x4 *)&viewToDepth );
+		DX8Wrapper::Set_DX8_Texture_Stage_State( 0, D3DTSS_TEXCOORDINDEX, D3DTSS_TCI_CAMERASPACEPOSITION );
+		DX8Wrapper::Set_DX8_Texture_Stage_State( 0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_COUNT2 );
+		m_on = TRUE;
+	}
+	~EdgeGoesWithTheSea( void )
+	{
+		if( !m_on )
+			return;
+		DX8Wrapper::Set_DX8_Texture_Stage_State( 0, D3DTSS_TEXCOORDINDEX, D3DTSS_TCI_PASSTHRU | 0 );
+		DX8Wrapper::Set_DX8_Texture_Stage_State( 0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE );
+	}
+};
+
+/**Render parts of terrain that are along the coast line and have vertices directly under the
+water plane.  Applying a custom render to these polygons allows for a smoother land->water
+transition.  This version is exactly like the one above but optimized for the case where tiles
+are assumed to be sorted.  Not used by World Builder. */
+void BaseHeightMapRenderObjClass::renderShoreLinesSorted(CameraClass *pCamera)
+{
+	m_numVisibleShoreLineTiles=0;
+
+	if (s_shoreOwed && m_map != NULL)		// (G526) left out as the map was loaded, and wanted after all
+	{
+		s_shoreOwed = FALSE;
+		s_shoreAsked = TRUE;
+		updateShorelineTiles(0, 0, m_map->getXExtent()-1, m_map->getYExtent()-1, m_map);
+		s_shoreAsked = FALSE;
+		DEBUG_LOG(("SHORE BY THE GROUND: a picture asks for the squares after all: %d made\n", m_numShoreLineTiles));
+	}
+
+	if (!TheGlobalData->m_showSoftWaterEdge || TheWaterTransparency->m_transparentWaterDepth==0 || m_numShoreLineTiles == 0)
+		return;
+
+	//Check if video card is capable of using this effect
+	if (DX8Wrapper::getBackBufferFormat() != WW3D_FORMAT_A8R8G8B8)
+		return;	//can't apply effect on cards without destination alpha
+
+	Int vertexCount = 0;
+	Int indexCount = 0;
+	Int drawEdgeY=m_map->getDrawOrgY()+m_map->getDrawHeight()-1;
+	Int drawEdgeX=m_map->getDrawOrgX()+m_map->getDrawWidth()-1;
+	if (drawEdgeX > (m_map->getXExtent()-1))
+		drawEdgeX = m_map->getXExtent()-1;
+	if (drawEdgeY > (m_map->getYExtent()-1))
+		drawEdgeY = m_map->getYExtent()-1;
+	Int drawStartX=m_map->getDrawOrgX();
+	Int drawStartY=m_map->getDrawOrgY();
+	const Bool wholeMap = drawStartX <= 0 && drawStartY <= 0 && drawEdgeX >= m_map->getXExtent()-1 && drawEdgeY >= m_map->getYExtent()-1;		// (G401)
+
+	if (m_shoreLineSortInfosXMajor)	//map is wider than taller.
+	{
+		//Clamp the major map axis to available shoreline tiles.
+		if (m_shoreLineTileSortMinCoordinate > drawStartX)
+			drawStartX=m_shoreLineTileSortMinCoordinate;
+		if ((m_shoreLineTileSortMaxCoordinate+1) < drawEdgeX)
+			drawEdgeX=(m_shoreLineTileSortMaxCoordinate+1);
+		if ((drawEdgeX-drawStartX) <= 0)
+			return;	//nothing to draw
+	}
+	else
+	{
+		//Clamp the major map axis to available shoreline tiles.
+		if (m_shoreLineTileSortMinCoordinate > drawStartY)
+			drawStartY=m_shoreLineTileSortMinCoordinate;
+		if ((m_shoreLineTileSortMaxCoordinate+1) < drawEdgeY)
+			drawEdgeY=(m_shoreLineTileSortMaxCoordinate+1);
+	
+		if ((drawEdgeY-drawStartY) <= 0)
+			return;	//nothing to draw
+	}
+
+	ShaderClass unlitShader=ShaderClass::_PresetOpaque2DShader;
+	unlitShader.Set_Depth_Compare(ShaderClass::PASS_LEQUAL);
+	DX8Wrapper::Set_Shader(unlitShader);
+	VertexMaterialClass *vmat=VertexMaterialClass::Get_Preset(VertexMaterialClass::PRELIT_DIFFUSE);
+	DX8Wrapper::Set_Material(vmat);
+	REF_PTR_RELEASE(vmat);
+	DX8Wrapper::Set_Texture(0,m_destAlphaTexture);
+	DX8Wrapper::Set_Transform(D3DTS_WORLD,Matrix3D(1));
+	//Enabled writes to destination alpha only
+	DX8Wrapper::Set_DX8_Render_State(D3DRS_COLORWRITEENABLE,D3DCOLORWRITEENABLE_ALPHA);
+	DX8Wrapper::Set_DX8_Texture_Stage_State(0,  D3DTSS_TEXCOORDINDEX, 0);
+	EdgeGoesWithTheSea edgeGoesWithTheSea( m_shoreLineTilePositions[0].verts[2], m_shoreLineTilePositions[0].t0 );		// (look)
+
+	Bool isDone=FALSE;
+	Int lastRenderedTile=0;
+
+	// (G401) kept, where they have lain still and all of the map's are asked for
+	if (wholeMap && s_shoreKept != s_shoreChanges && Clock_Milliseconds() - s_shoreChangedAt >= SHORE_STILL_FOR_MS)
+	{
+		forgetKeptShore();
+		for (Int first = 0; first < m_numShoreLineTiles; first += SHORE_TILES_A_PART)
+		{
+			KeptShorePart part;
+			part.Tiles = min( (Int)SHORE_TILES_A_PART, m_numShoreLineTiles - first );
+			part.Vertices = NEW_REF( DX8VertexBufferClass, (dynamic_fvf_type, (unsigned short)(part.Tiles * 4), DX8VertexBufferClass::USAGE_DEFAULT) );
+			part.Indices = NEW_REF( DX8IndexBufferClass, ((unsigned short)(part.Tiles * 6)) );
+			VertexBufferClass::WriteLockClass lockVertices( part.Vertices );
+			IndexBufferClass::WriteLockClass lockIndices( part.Indices );
+			VertexFormatXYZNDUV2 *vertex = (VertexFormatXYZNDUV2 *)lockVertices.Get_Vertex_Array();
+			UnsignedShort *index = lockIndices.Get_Index_Array();
+			Vector3 lo( 1e9f, 1e9f, 1e9f ), hi( -1e9f, -1e9f, -1e9f );
+			for (Int tile = 0; vertex != NULL && index != NULL && tile < part.Tiles; ++tile, vertex += 4, index += 6)
+			{
+				const shoreLineTileInfo &info = m_shoreLineTilePositions[ first + tile ];
+				const Real depths[ 4 ] = { info.t0, info.t1, info.t2, info.t3 };
+				for (Int corner = 0; corner < 4; ++corner)
+				{
+					VertexFormatXYZNDUV2 made;
+					memset( &made, 0, sizeof( made ) );
+					made.x = info.verts[ corner * 3 ];
+					made.y = info.verts[ corner * 3 + 1 ];
+					made.z = info.verts[ corner * 3 + 2 ];
+					made.u1 = depths[ corner ];
+					vertex[ corner ] = made;
+					lo.Update_Min( Vector3( made.x, made.y, made.z ) );
+					hi.Update_Max( Vector3( made.x, made.y, made.z ) );
+				}
+				static const UnsignedShort flipped[ 6 ] = { 1, 3, 0, 1, 2, 3 }, plain[ 6 ] = { 0, 2, 3, 0, 1, 2 };
+				const UnsignedShort *order = m_map->getQuickFlipState( info.m_xy & 0xffff, info.m_xy >> 16 ) ? flipped : plain;
+				for (Int k = 0; k < 6; ++k)
+					index[ k ] = (UnsignedShort)(tile * 4 + order[ k ]);
+			}
+			part.Box.Init( (lo + hi) * 0.5f, (hi - lo) * 0.5f + Vector3( 1.0f, 1.0f, 1.0f ) );
+			s_shore.push_back( part );
+		}
+		s_shoreKept = s_shoreChanges;
+	}
+	if (wholeMap && s_shoreKept == s_shoreChanges)
+	{
+		for (size_t p = 0; p < s_shore.size(); ++p)
+		{
+			const KeptShorePart &part = s_shore[ p ];
+			if (pCamera != NULL && CollisionMath::Overlap_Test( pCamera->Get_Frustum(), part.Box ) == CollisionMath::OUTSIDE)
+				continue;
+			DX8Wrapper::Set_Index_Buffer( part.Indices, 0 );
+			DX8Wrapper::Set_Vertex_Buffer( part.Vertices );
+			DX8Wrapper::Draw_Triangles( 0, part.Tiles * 2, 0, part.Tiles * 4 );
+			m_numVisibleShoreLineTiles += part.Tiles;
+		}
+		isDone = TRUE;
+	}
+
+	while (!isDone)
+	{
+		DynamicVBAccessClass vb_access(BUFFER_TYPE_DYNAMIC_DX8,dynamic_fvf_type,DEFAULT_MAX_BATCH_SHORELINE_TILES*4);
+		DynamicIBAccessClass ib_access(BUFFER_TYPE_DYNAMIC_DX8,DEFAULT_MAX_BATCH_SHORELINE_TILES*6);
+
+		{	//Need to put this in another code block so vb/ib gets automatically locked/unlocked by destructors
+			DynamicVBAccessClass::WriteLockClass lock(&vb_access);
+			VertexFormatXYZNDUV2 *vb= lock.Get_Formatted_Vertex_Array();
+			DynamicIBAccessClass::WriteLockClass lockib(&ib_access);
+			UnsignedShort *ib=lockib.Get_Index_Array();
+			if (!ib || !vb)
+			{	DX8Wrapper::Set_DX8_Render_State(D3DRS_COLORWRITEENABLE,D3DCOLORWRITEENABLE_BLUE|D3DCOLORWRITEENABLE_GREEN|D3DCOLORWRITEENABLE_RED);
+				return;
+			}
+
+			try {
+			//Loop over visible terrain and extract all the tiles that need shoreline blend
+			// VC6 let these outlive their for(), and the flushVertexBuffer labels
+			// below read them to record how far the batch got.
+			Int x, y;
+			if (m_shoreLineSortInfosXMajor)	//map is wider than taller.
+			{
+				for (x=drawStartX; x<drawEdgeX; x++)
+				{	//figure out how many tiles are available in this column
+					shoreLineTileSortInfo *sortInfo=&m_shoreLineSortInfos[x];
+
+					if (!sortInfo->numTiles)
+						continue;	//no tiles in this column.
+
+					//Clamp visible area to actual tiles in this column
+					Int startY=drawStartY;
+					if (sortInfo->minTileCoordinate > startY)
+						startY = sortInfo->minTileCoordinate;
+					Int edgeY=drawEdgeY;
+					if ((sortInfo->maxTileCoordinate+1) < edgeY)
+						edgeY = sortInfo->maxTileCoordinate+1;
+
+					if ((edgeY-startY) <= 0)
+						continue;	//no tiles visible in this column.
+
+					//Pointer to first tile in this column
+					shoreLineTileInfo *shoreInfo=m_shoreLineTilePositions+sortInfo->tileStartIndex+lastRenderedTile;
+					//Loop over tiles in this column and render visible ones
+					for (Int k=lastRenderedTile; k<sortInfo->numTiles; k++)
+					{
+						Int tileY = shoreInfo->m_xy >> 16;
+						if (tileY < startY)
+						{	shoreInfo++;	//advance to next tile.
+							continue;	//this tile is not visible
+						}
+
+						if (tileY >= edgeY)
+							break;	//since tiles are x-sorted, there will not be any visible ones after this one.
+
+						if (vertexCount >= (DEFAULT_MAX_BATCH_SHORELINE_TILES*4))
+						{	lastRenderedTile=k;
+							goto flushVertexBuffer0;
+						}
+
+						vb->x = shoreInfo->verts[0];
+						vb->y = shoreInfo->verts[1];
+						vb->z = shoreInfo->verts[2];
+						vb->nx=0;	//filling these to keep AGP write buffer happy.
+						vb->ny=0;
+						vb->nz=0;
+						vb->diffuse=0;
+						vb->u1=shoreInfo->t0;
+						vb->v1=0;
+						vb->u2=0;
+						vb->v2=0;
+						vb++;
+
+						vb->x = shoreInfo->verts[3];
+						vb->y = shoreInfo->verts[4];
+						vb->z = shoreInfo->verts[5];
+						vb->nx=0;	//filling these to keep AGP write buffer happy.
+						vb->ny=0;
+						vb->nz=0;
+						vb->diffuse=0;
+						vb->u1=shoreInfo->t1;
+						vb->v1=0;
+						vb->u2=0;
+						vb->v2=0;
+						vb++;
+
+						vb->x = shoreInfo->verts[6];
+						vb->y = shoreInfo->verts[7];
+						vb->z = shoreInfo->verts[8];
+						vb->nx=0;	//filling these to keep AGP write buffer happy.
+						vb->ny=0;
+						vb->nz=0;
+						vb->diffuse=0;
+						vb->u1=shoreInfo->t2;
+						vb->v1=0;
+						vb->u2=0;
+						vb->v2=0;
+						vb++;
+
+						vb->x = shoreInfo->verts[9];
+						vb->y = shoreInfo->verts[10];
+						vb->z = shoreInfo->verts[11];
+						vb->nx=0;	//filling these to keep AGP write buffer happy.
+						vb->ny=0;
+						vb->nz=0;
+						vb->diffuse=0;
+						vb->u1=shoreInfo->t3;
+						vb->v1=0;
+						vb->u2=0;
+						vb->v2=0;
+						vb++;
+					
+						if (m_map->getQuickFlipState(x,tileY))
+						{
+							ib[0]=1+vertexCount;
+							ib[1]=3+vertexCount;
+							ib[2]=0+vertexCount;
+							ib[3]=1+vertexCount;
+							ib[4]=2+vertexCount;
+							ib[5]=3+vertexCount;
+						}
+						else
+						{
+							ib[0]=0+vertexCount;
+							ib[1]=2+vertexCount;
+							ib[2]=3+vertexCount;
+							ib[3]=0+vertexCount;
+							ib[4]=1+vertexCount;
+							ib[5]=2+vertexCount;
+						}
+						ib += 6;
+						vertexCount +=4;
+						indexCount +=6;
+						shoreInfo++;	//advance to next tile.
+					}//looping over tiles in column
+					lastRenderedTile=0;
+				}//looping over all visible columns.
+flushVertexBuffer0:
+				drawStartX = x;	//record how far we've moved so far
+				isDone = x >= drawEdgeX;
+			}
+			else
+			{
+				for (y=drawStartY; y<drawEdgeY; y++)
+				{	//figure out how many tiles are available in this row
+					shoreLineTileSortInfo *sortInfo=&m_shoreLineSortInfos[y];
+
+					if (!sortInfo->numTiles)
+						continue;	//no tiles in this row.
+
+					//Clamp visible area to actual tiles in this row
+					Int startX=drawStartX;
+					if (sortInfo->minTileCoordinate > startX)
+						startX = sortInfo->minTileCoordinate;
+					Int edgeX=drawEdgeX;
+					if ((sortInfo->maxTileCoordinate+1) < edgeX)
+						edgeX = sortInfo->maxTileCoordinate+1;
+
+					if ((edgeX-startX) <= 0)
+						continue;	//no tiles visible in this row.
+
+					//Pointer to first tile in this row
+					shoreLineTileInfo *shoreInfo=m_shoreLineTilePositions+sortInfo->tileStartIndex+lastRenderedTile;
+					//Loop over tiles in this row and render visible ones
+					for (Int k=lastRenderedTile; k<sortInfo->numTiles; k++)
+					{
+						Int tileX = shoreInfo->m_xy & 0xffff;
+						if (tileX < startX)
+						{	shoreInfo++;	//advance to next tile.
+							continue;	//this tile is not visible
+						}
+
+						if (tileX >= edgeX)
+							break;	//since tiles are x-sorted, there will not be any visible ones after this one.
+
+						if (vertexCount >= (DEFAULT_MAX_BATCH_SHORELINE_TILES*4))
+						{	lastRenderedTile=k;
+							goto flushVertexBuffer1;
+						}
+
+						vb->x = shoreInfo->verts[0];
+						vb->y = shoreInfo->verts[1];
+						vb->z = shoreInfo->verts[2];
+						vb->nx=0;	//filling these to keep AGP write buffer happy.
+						vb->ny=0;
+						vb->nz=0;
+						vb->diffuse=0;
+						vb->u1=shoreInfo->t0;
+						vb->v1=0;
+						vb->u2=0;
+						vb->v2=0;
+						vb++;
+
+						vb->x = shoreInfo->verts[3];
+						vb->y = shoreInfo->verts[4];
+						vb->z = shoreInfo->verts[5];
+						vb->nx=0;	//filling these to keep AGP write buffer happy.
+						vb->ny=0;
+						vb->nz=0;
+						vb->diffuse=0;
+						vb->u1=shoreInfo->t1;
+						vb->v1=0;
+						vb->u2=0;
+						vb->v2=0;
+						vb++;
+
+						vb->x = shoreInfo->verts[6];
+						vb->y = shoreInfo->verts[7];
+						vb->z = shoreInfo->verts[8];
+						vb->nx=0;	//filling these to keep AGP write buffer happy.
+						vb->ny=0;
+						vb->nz=0;
+						vb->diffuse=0;
+						vb->u1=shoreInfo->t2;
+						vb->v1=0;
+						vb->u2=0;
+						vb->v2=0;
+						vb++;
+
+						vb->x = shoreInfo->verts[9];
+						vb->y = shoreInfo->verts[10];
+						vb->z = shoreInfo->verts[11];
+						vb->nx=0;	//filling these to keep AGP write buffer happy.
+						vb->ny=0;
+						vb->nz=0;
+						vb->diffuse=0;
+						vb->u1=shoreInfo->t3;
+						vb->v1=0;
+						vb->u2=0;
+						vb->v2=0;
+						vb++;
+					
+						if (m_map->getQuickFlipState(tileX,y))
+						{
+							ib[0]=1+vertexCount;
+							ib[1]=3+vertexCount;
+							ib[2]=0+vertexCount;
+							ib[3]=1+vertexCount;
+							ib[4]=2+vertexCount;
+							ib[5]=3+vertexCount;
+						}
+						else
+						{
+							ib[0]=0+vertexCount;
+							ib[1]=2+vertexCount;
+							ib[2]=3+vertexCount;
+							ib[3]=0+vertexCount;
+							ib[4]=1+vertexCount;
+							ib[5]=2+vertexCount;
+						}
+						ib += 6;
+						vertexCount +=4;
+						indexCount +=6;
+						shoreInfo++;	//advance to next tile.
+					}//looping over tiles in row
+					lastRenderedTile=0;
+				}//looping over all visible rows.
+flushVertexBuffer1:
+				drawStartY = y;	//record how far we've moved so far
+				isDone = y >= drawEdgeY;
+				IndexBufferExceptionFunc();
+			}
+			} catch(...) {
+				IndexBufferExceptionFunc();
+			}
+		}//lock and fill ib/vb
+
+		if (indexCount > 0 && vertexCount > 0)
+		{
+			DX8Wrapper::Set_Index_Buffer(ib_access,0);
+			DX8Wrapper::Set_Vertex_Buffer(vb_access);
+			DX8Wrapper::Draw_Triangles(	0,indexCount/3, 0,	vertexCount);	//draw a quad, 2 triangles, 4 verts
+			m_numVisibleShoreLineTiles += indexCount/6;
+		}
+
+		vertexCount=0;
+		indexCount=0;
+	}//for all shore tiles
+
+	//Disable writes to destination alpha
+	DX8Wrapper::Set_DX8_Render_State(D3DRS_COLORWRITEENABLE,D3DCOLORWRITEENABLE_BLUE|D3DCOLORWRITEENABLE_GREEN|D3DCOLORWRITEENABLE_RED);
+	ShaderClass::Invalidate();
+}
+
+//=============================================================================
+// BaseHeightMapRenderObjClass::renderTrees
+//=============================================================================
+/** Renders (draws) the trees. Since the trees are transparent, this has to be
+called after flush. */
+//=============================================================================
+Int BaseHeightMapRenderObjClass::renderTreeShadowCasters(RenderInfoClass &sunInfo, CameraClass *sceneCamera, const SunShadowCasterCull &cull)
+{
+	if (!m_map || !Scene || !m_treeBuffer) return 0;
+	DX8Wrapper::Set_Transform(D3DTS_WORLD, Transform);
+	DX8Wrapper::Set_Material(m_vertexMaterialClass);
+	RTS3DScene *scene = (RTS3DScene *)Scene;
+	RefRenderObjListIterator lights(scene->getDynamicLights());
+	m_treeBuffer->drawTrees(sceneCamera, &lights, &sunInfo.Camera);
+	return m_treeBuffer->getSunCasterTrees() + m_treeBuffer->drawModelShadowCasters(sunInfo,cull);
+}
+
+void BaseHeightMapRenderObjClass::renderTrees(CameraClass * camera)
+{
+#ifdef EXTENDED_STATS
+	if (DX8Wrapper::stats.m_disableObjects) {
+		return;
+	}
+#endif
+	if (m_map==NULL) return;
+	if (Scene==NULL) return;
+	if (m_treeBuffer) {
+		Matrix3D tm(Transform);
+		DX8Wrapper::Set_Transform(D3DTS_WORLD,tm);
+		DX8Wrapper::Set_Material(m_vertexMaterialClass);
+		RTS3DScene *pMyScene = (RTS3DScene *)Scene;
+		RefRenderObjListIterator pDynamicLightsIterator(pMyScene->getDynamicLights());
+		m_treeBuffer->drawTrees(camera, &pDynamicLightsIterator);
+	}
+}
+
+// ------------------------------------------------------------------------------------------------
+/** CRC */
+// ------------------------------------------------------------------------------------------------
+void BaseHeightMapRenderObjClass::crc( Xfer *xfer )
+{
+	// empty. jba [8/11/2003]	
+}  // end CRC
+
+// ------------------------------------------------------------------------------------------------
+/** Xfer
+	* Version Info:
+	* 1: Initial version */
+// ------------------------------------------------------------------------------------------------
+void BaseHeightMapRenderObjClass::xfer( Xfer *xfer )
+{
+
+	// version
+	XferVersion currentVersion = 1;
+	XferVersion version = currentVersion;
+	xfer->xferVersion( &version, currentVersion );
+
+	xfer->xferSnapshot( m_treeBuffer );
+	xfer->xferSnapshot( m_propBuffer );
+
+
+}  // end xfer
+
+// ------------------------------------------------------------------------------------------------
+/** Load post process */
+// ------------------------------------------------------------------------------------------------
+void BaseHeightMapRenderObjClass::loadPostProcess( void )
+{
+	// empty. jba [8/11/2003]	
+}  // end loadPostProcess
+

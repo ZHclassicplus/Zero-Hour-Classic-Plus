@@ -1,0 +1,2497 @@
+﻿/*
+**	Command & Conquer Generals Zero Hour(tm)
+**	Copyright 2025 Electronic Arts Inc.
+**
+**	This program is free software: you can redistribute it and/or modify
+**	it under the terms of the GNU General Public License as published by
+**	the Free Software Foundation, either version 3 of the License, or
+**	(at your option) any later version.
+**
+**	This program is distributed in the hope that it will be useful,
+**	but WITHOUT ANY WARRANTY; without even the implied warranty of
+**	MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+**	GNU General Public License for more details.
+**
+**	You should have received a copy of the GNU General Public License
+**	along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+// Modified 2025-2026 by Olcay Seygan for Zero Hour Reforged; see the git history.
+// Modified 2026 by İlyas Akın for the macOS/Linux port; see NOTICE.md and the git history.
+// Modified for Zero Hour Classic +, December 2026, by Criteria with Claude (AI by Anthropic)
+
+////////////////////////////////////////////////////////////////////////////////
+//																																						//
+//  (c) 2001-2003 Electronic Arts Inc.																				//
+//																																						//
+////////////////////////////////////////////////////////////////////////////////
+
+// FILE: GameInfo.cpp //////////////////////////////////////////////////////
+// game setup state info
+// Author: Matthew D. Campbell, December 2001
+
+#include "PreRTS.h"	// This must go first in EVERY cpp file int the GameEngine
+#include "Lib/Clock.h"
+
+#include "Lib/WideCharFns.h"
+
+#include "Common/ArchiveFileSystem.h"
+#include "Common/CRCDebug.h"
+#include "Common/file.h"
+#include "Common/FileSystem.h"
+#include "Common/GameState.h"
+#include "Common/LocalFileSystem.h"
+#include "Common/RandomMapGenerator.h"
+#include "GameClient/ChallengeGenerals.h"
+#include "GameClient/GameText.h"
+#include "GameClient/MapUtil.h"
+#include "GameLogic/AI.h"
+#include "Common/MultiplayerSettings.h"
+#include "Common/PlayerTemplate.h"
+#include "Common/Xfer.h"
+#include "GameNetwork/FileTransfer.h"
+#include "GameNetwork/GameInfo.h"
+#include "GameNetwork/SeatRuns.h"
+#include "GameNetwork/GameSpy/ThreadUtils.h"
+#include "GameNetwork/GameSpy/StagingRoomGameInfo.h"
+#include "GameNetwork/LANAPI.h"						// for testing packet size
+#include "GameNetwork/LANAPICallbacks.h"	// for testing packet size
+#include "strtok_r.h"
+#include "Platform/StrdupAsWindows.h"
+
+#ifdef _INTERNAL
+// for occasional debugging...
+//#pragma optimize("", off)
+//#pragma MESSAGE("************************************** WARNING, optimization disabled for debugging purposes")
+#endif
+
+
+GameInfo *TheGameInfo = NULL;
+
+// Random pools ------------------------------------
+
+static const UnsignedInt RANDOM_POOL_MASK = ( 1u << RANDOM_POOL_BITS ) - 1;
+
+Bool IsValidPlayerTemplatePick( Int pick )
+{
+	if( pick < PLAYERTEMPLATE_RANDOM_POOL )
+		return pick >= PLAYERTEMPLATE_RANDOM_POOL - (Int)RANDOM_POOL_MASK;
+	return pick >= PLAYERTEMPLATE_MIN && pick < ThePlayerTemplateStore->getPlayerTemplateCount();
+}
+
+Int EncodeRandomPool( UnsignedInt mask )
+{
+	mask &= RANDOM_POOL_MASK;
+	if( mask == 0 || mask == GetDefaultRandomPool() )
+		return PLAYERTEMPLATE_RANDOM;
+	return PLAYERTEMPLATE_RANDOM_POOL - (Int)mask;
+}
+
+UnsignedInt DecodeRandomPool( Int pick )
+{
+	if( pick < PLAYERTEMPLATE_RANDOM_POOL )
+		return (UnsignedInt)( PLAYERTEMPLATE_RANDOM_POOL - pick );
+	return GetDefaultRandomPool();
+}
+
+void GetRandomPoolCandidates( std::vector<Int> &candidates )
+{
+	candidates.clear();
+	for( Int i = 0; i < ThePlayerTemplateStore->getPlayerTemplateCount(); ++i )
+	{
+		const PlayerTemplate *pt = ThePlayerTemplateStore->getNthPlayerTemplate( i );
+		if( pt->getStartingBuilding().isEmpty() )
+			continue;
+		// the generals the shell keeps locked; PopulatePlayerTemplateComboBox leaves them out too
+		const GeneralPersona *general = TheChallengeGenerals->getGeneralByTemplateName( pt->getName() );
+		if( general && !general->isStartingEnabled() )
+			continue;
+		candidates.push_back( i );
+	}
+}
+
+UnsignedInt GetDefaultRandomPool( void )
+{
+	std::vector<Int> candidates;
+	GetRandomPoolCandidates( candidates );
+	UnsignedInt mask = 0;
+	for( size_t n = 0; n < candidates.size() && n < RANDOM_POOL_BITS; ++n )
+	{
+		if( !ThePlayerTemplateStore->getNthPlayerTemplate( candidates[ n ] )->isRandomExcluded() )
+			mask |= 1u << n;
+	}
+	return mask;
+}
+
+void GetRandomDraw( Int pick, Bool oldFactionsOnly, std::vector<Int> &draw )
+{
+	std::vector<Int> candidates;
+	GetRandomPoolCandidates( candidates );
+	const UnsignedInt mask = pick < PLAYERTEMPLATE_RANDOM_POOL ? DecodeRandomPool( pick ) : 0;
+	draw.clear();
+	for( Int pass = mask ? 0 : 1; pass < 2 && draw.empty(); ++pass )
+	{
+		for( size_t n = 0; n < candidates.size(); ++n )
+		{
+			const PlayerTemplate *pt = ThePlayerTemplateStore->getNthPlayerTemplate( candidates[ n ] );
+			if( oldFactionsOnly && !pt->isOldFaction() )
+				continue;
+			// pass 0 is the player's pool, pass 1 plain Random: every candidate the data does not exclude
+			const Bool inPool = pass == 0 ? ( n < RANDOM_POOL_BITS && ( mask & ( 1u << n ) ) != 0 ) : !pt->isRandomExcluded();
+			if( inPool )
+				draw.push_back( candidates[ n ] );
+		}
+	}
+}
+
+static const char *const POOL_PREFERENCE_PREFIX = "Random:";
+static const char POOL_SLOT_FIELD_PREFIX = 'P';
+
+AsciiString PlayerTemplatePreference( Int pick )
+{
+	AsciiString text;
+	if( pick >= PLAYERTEMPLATE_RANDOM_POOL )
+	{
+		text.format( "%d", pick );
+		return text;
+	}
+	std::vector<Int> candidates;
+	GetRandomPoolCandidates( candidates );
+	const UnsignedInt mask = DecodeRandomPool( pick );
+	text = POOL_PREFERENCE_PREFIX;
+	for( size_t n = 0; n < candidates.size() && n < RANDOM_POOL_BITS; ++n )
+	{
+		if( ( mask & ( 1u << n ) ) == 0 )
+			continue;
+		if( text.getLength() > (Int)strlen( POOL_PREFERENCE_PREFIX ) )
+			text.concat( ',' );
+		text.concat( ThePlayerTemplateStore->getNthPlayerTemplate( candidates[ n ] )->getName() );
+	}
+	return text;
+}
+
+Int PlayerTemplateFromPreference( const AsciiString &text )
+{
+	if( !text.startsWith( POOL_PREFERENCE_PREFIX ) )
+	{
+		// a pool written by number came from a build before the names, and its bits may be other armies now
+		const Int pick = atoi( text.str() );
+		return pick < PLAYERTEMPLATE_RANDOM_POOL ? (Int)PLAYERTEMPLATE_RANDOM : pick;
+	}
+	std::vector<Int> candidates;
+	GetRandomPoolCandidates( candidates );
+	AsciiString names( text.str() + strlen( POOL_PREFERENCE_PREFIX ) );
+	AsciiString name;
+	UnsignedInt mask = 0;
+	while( names.nextToken( &name, "," ) )
+	{
+		for( size_t n = 0; n < candidates.size() && n < RANDOM_POOL_BITS; ++n )
+		{
+			if( ThePlayerTemplateStore->getNthPlayerTemplate( candidates[ n ] )->getName() == name )
+				mask |= 1u << n;
+		}
+	}
+	return EncodeRandomPool( mask );
+}
+
+AsciiString PlayerTemplateSlotField( Int pick )
+{
+	AsciiString field;
+	if( pick < PLAYERTEMPLATE_RANDOM_POOL )
+		field.format( "%c%X", POOL_SLOT_FIELD_PREFIX, DecodeRandomPool( pick ) );
+	else
+		field.format( "%d", pick );
+	return field;
+}
+
+Int PlayerTemplateFromSlotField( const AsciiString &field )
+{
+	if( field.getCharAt( 0 ) != POOL_SLOT_FIELD_PREFIX )
+		return atoi( field.str() );
+	const UnsignedInt mask = (UnsignedInt)strtoul( field.str() + 1, NULL, 16 );
+	// a mask too wide to be a pool reads as a pick IsValidPlayerTemplatePick refuses
+	return mask <= RANDOM_POOL_MASK ? PLAYERTEMPLATE_RANDOM_POOL - (Int)mask : PLAYERTEMPLATE_MIN - 1;
+}
+
+// GameSlot ----------------------------------------
+
+GameSlot::GameSlot()
+{
+	reset();
+}
+
+void GameSlot::reset()
+{
+	m_state = SLOT_CLOSED; // decent default
+	m_isAccepted = false;
+	m_hasMap = true;
+	m_color = -1;
+	m_startPos = -1;
+	m_playerTemplate = -1;
+	m_teamNumber = -1;
+	m_aiPersonality = AIPERSONA_NORMAL;
+	m_handicap = HANDICAP_FULL;
+	m_NATBehavior = FirewallHelperClass::FIREWALL_TYPE_SIMPLE;
+	m_lastFrameInGame = 0;
+	m_disconnected = FALSE;
+	m_IP = 0;
+	m_port = 0;
+	m_isMuted = FALSE;
+	m_hasSavedOriginalSetup = FALSE;
+	m_origPlayerTemplate = -1;
+	m_origStartPos = -1;
+	m_origColor = -1;
+}
+
+void GameSlot::saveOriginalSetup( void )
+{
+	DEBUG_LOG(("GameSlot::saveOriginalSetup() - orig was color=%d, pos=%d, house=%d\n",
+		m_origColor, m_origStartPos, m_origPlayerTemplate));
+	m_origPlayerTemplate = m_playerTemplate;
+	m_origStartPos = m_startPos;
+	m_origColor = m_color;
+	DEBUG_LOG(("GameSlot::saveOriginalSetup() - color=%d, pos=%d, house=%d\n",
+		m_color, m_startPos, m_playerTemplate));
+
+	m_hasSavedOriginalSetup = TRUE;
+}
+
+static Int getSlotIndex(const GameSlot *slot)
+{
+	for (Int i=0; i<TheGameInfo->getSlotCount(); ++i)
+	{
+		if (TheGameInfo->getConstSlot(i) == slot)
+			return i;
+	}
+	return -1;
+}
+
+static Bool isSlotLocalAlly(const GameSlot *slot)
+{
+	Int slotIndex = getSlotIndex(slot);
+	Int localIndex = TheGameInfo->getLocalSlotNum();
+	const GameSlot *localSlot = TheGameInfo->getConstSlot(localIndex);
+
+	// if either doesn't exist, not an ally
+	if (slotIndex < 0 || localIndex < 0)
+		return FALSE;
+
+	// if slot is us, ally
+	if (slotIndex == localIndex)
+		return TRUE;
+
+	// if slot is same team as us, ally
+	if (slot->getTeamNumber() == localSlot->getTeamNumber() && slot->getTeamNumber() >= 0)
+		return TRUE;
+
+	// if we're an observer, we see all
+	if (localSlot->getOriginalPlayerTemplate() == PLAYERTEMPLATE_OBSERVER)
+		return TRUE;
+
+	// nope
+	return FALSE;
+}
+
+UnicodeString GameSlot::getApparentPlayerTemplateDisplayName( void ) const
+{
+	if (TheMultiplayerSettings && TheMultiplayerSettings->showRandomPlayerTemplate() &&
+		IsRandomPlayerTemplate(m_origPlayerTemplate) && !isSlotLocalAlly(this))
+	{
+		return TheGameText->fetch("GUI:Random");
+	}
+	else if (m_origPlayerTemplate == PLAYERTEMPLATE_OBSERVER)
+	{
+		return TheGameText->fetch("GUI:Observer");
+	}
+	DEBUG_LOG(("Fetching player template display name for player template %d (orig is %d)\n",
+		m_playerTemplate, m_origPlayerTemplate));
+	if (m_playerTemplate < 0)
+	{
+		return TheGameText->fetch("GUI:Random");
+	}
+	return ThePlayerTemplateStore->getNthPlayerTemplate(m_playerTemplate)->getDisplayName();
+}
+
+Int GameSlot::getApparentPlayerTemplate( void ) const
+{
+	if (TheMultiplayerSettings && TheMultiplayerSettings->showRandomPlayerTemplate() &&
+		!isSlotLocalAlly(this))
+	{
+		return m_origPlayerTemplate;
+	}
+	return m_playerTemplate;
+}
+
+Int GameSlot::getApparentColor( void ) const
+{
+	if (TheMultiplayerSettings && m_origPlayerTemplate == PLAYERTEMPLATE_OBSERVER)
+		return TheMultiplayerSettings->getColor(PLAYERTEMPLATE_OBSERVER)->getColor();
+
+	if (TheMultiplayerSettings && TheMultiplayerSettings->showRandomColor() &&
+		!isSlotLocalAlly(this))
+	{
+		return m_origColor;
+	}
+	return m_color;
+}
+
+Int GameSlot::getApparentStartPos( void ) const
+{
+	if (TheMultiplayerSettings && TheMultiplayerSettings->showRandomStartPos() &&
+		!isSlotLocalAlly(this))
+	{
+		return m_origStartPos;
+	}
+	return m_startPos;
+}
+
+
+void GameSlot::unAccept( void )
+{
+	if (isHuman())
+	{
+		m_isAccepted = false;
+	}
+}
+
+void GameSlot::setMapAvailability( Bool hasMap )
+{
+	if (isHuman())
+	{
+		m_hasMap = hasMap;
+	}
+}
+
+/** Which slot states are an opponent seat.
+	*
+	* This used to be written out as a list in three places and no two of them agreed, which cost a
+	* seat its name (it came back "Closed") and its start position (wiped on every menu refresh,
+	* because the guard below did not recognise it as still being the same kind of seat).  One
+	* function, three callers.
+	*
+	* SLOT_TAKEOVER counts here on purpose: to the lobby it is an ordinary opponent seat that the
+	* host owns and that no network peer is expected to check in from.  It differs in one place only
+	* - the player it creates is human (GameLogic::startNewGame), so no AI is ever attached. */
+Bool IsAISlotState( SlotState state )
+{
+	switch( state )
+	{
+		case SLOT_EASY_AI:
+		case SLOT_MED_AI:
+		case SLOT_BRUTAL_AI:
+		case SLOT_TAKEOVER:
+			return TRUE;
+		default:
+			return FALSE;
+	}
+}
+
+/** The one letter an AI seat is written as in the options string the host sends round.
+	*
+	* 'E', 'M' and 'H' are EA's own and keep their meaning - 'H' is Brutal, from when the menu called
+	* that rung Hard.  The takeover seat took a free letter.  This is the whole table: a seat the
+	* host cannot write a letter for used to go out as 'H', which handed everybody at the table a
+	* Brutal opponent regardless of what the host had picked. */
+static const struct { SlotState state; char code; } theAISlotCodes[] =
+{
+	{ SLOT_EASY_AI,      'E' },
+	{ SLOT_MED_AI,       'M' },
+	{ SLOT_BRUTAL_AI,    'H' },
+	{ SLOT_TAKEOVER,     'P' },
+};
+
+char SlotStateToOptionsChar( SlotState state )
+{
+	for (Int i = 0; i < (Int)(sizeof(theAISlotCodes)/sizeof(theAISlotCodes[0])); ++i)
+	{
+		if (theAISlotCodes[i].state == state)
+			return theAISlotCodes[i].code;
+	}
+	DEBUG_ASSERTCRASH(FALSE, ("No options string code for slot state %d", state));
+	return 'H';
+}
+
+Bool OptionsCharToSlotState( char c, SlotState *state )
+{
+	for (Int i = 0; i < (Int)(sizeof(theAISlotCodes)/sizeof(theAISlotCodes[0])); ++i)
+	{
+		if (theAISlotCodes[i].code == c)
+		{
+			if (state)
+				*state = theAISlotCodes[i].state;
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
+/** What a seat is called wherever one is listed: the lobby's drop-down, the seat itself, the game
+	* info panel, the online browser's tooltip.  Four switch statements used to answer this and no
+	* two of them agreed, so the same rung read "Easy Army" in one list and "Easy AI" in the next,
+	* and "GUI:HardAI" sat on the Brutal rung in one file and somewhere else in another.
+	*
+	* So the three rungs are named here, in one style, and none of them goes through the shipped
+	* strings any more.  Open, Closed and the takeover seat are not rungs and keep their localised
+	* strings. */
+UnicodeString SlotStateName( SlotState state )
+{
+	switch( state )
+	{
+		case SLOT_OPEN:					return TheGameText->fetch("GUI:Open");
+		case SLOT_TAKEOVER:			return TheGameText->fetch("GUI:HumanSlot");
+		case SLOT_EASY_AI:			return UnicodeString( u"Easy AI" );
+		case SLOT_MED_AI:				return UnicodeString( u"Medium AI" );
+		case SLOT_BRUTAL_AI:		return UnicodeString( u"Hard AI" );
+		case SLOT_CLOSED:
+		default:								return TheGameText->fetch("GUI:Closed");
+	}
+}
+
+void GameSlot::setState( SlotState state, UnicodeString name, UnsignedInt IP )
+{
+	// An opponent seat keeps its colour, faction, team and start spot while it stays an opponent
+	// seat - SLOT_TAKEOVER included, or the menu's own refresh (which re-sends the state to the
+	// slot) would wipe the faction and team the moment you picked them.
+	if (!(isAI() && IsAISlotState( state )))
+	{
+		m_color = -1;
+		m_startPos = -1;
+		m_playerTemplate = -1;
+		m_teamNumber = -1;
+		m_aiPersonality = AIPERSONA_NORMAL;
+		m_handicap = HANDICAP_FULL;
+
+		if (state == SLOT_OPEN && TheGameSpyGame && TheGameSpyGame->getConstSlot(0) == this)
+		{
+			DEBUG_CRASH(("Game Is Hosed!\n"));
+		}
+	}
+	if (state == SLOT_PLAYER)
+	{
+		reset();
+		m_state = state;
+		m_name = name;
+	}// state == SLOT_PLAYER
+	else
+	{
+		m_state = state;
+		m_isAccepted = true;
+		m_hasMap = true;
+		m_name = SlotStateName( state );
+	}
+
+	m_IP = IP;
+}
+
+// Various tests
+Bool GameSlot::isHuman( void ) const
+{
+	return m_state == SLOT_PLAYER;
+}
+
+Bool GameSlot::isOccupied( void ) const
+{
+	return m_state == SLOT_PLAYER || isAI();
+}
+
+Bool GameSlot::isAI( void ) const
+{
+	return IsAISlotState( m_state );
+}
+
+Bool GameSlot::isPlayer( AsciiString userName ) const
+{
+	UnicodeString uName;
+	uName.translate(userName);
+	return (m_state == SLOT_PLAYER && !m_name.compareNoCase(uName));
+}
+
+Bool GameSlot::isPlayer( UnicodeString userName ) const
+{
+	return (m_state == SLOT_PLAYER && !m_name.compareNoCase(userName));
+}
+
+Bool GameSlot::isPlayer( UnsignedInt ip ) const
+{
+	return (m_state == SLOT_PLAYER && m_IP == ip);
+}
+
+Bool GameSlot::isOpen( void ) const
+{
+	return m_state == SLOT_OPEN;
+}
+
+// GameInfo ----------------------------------------
+
+GameInfo::GameInfo()
+{
+	m_numSlots = MAX_SLOTS;		// the network's games; skirmish and replays say MAX_GAME_SLOTS
+	for (int i=0; i<MAX_GAME_SLOTS; ++i)
+	{
+		m_slot[i] = NULL;
+	}
+	reset();
+}
+
+void GameInfo::init( void )
+{
+	reset();
+}
+
+void GameInfo::reset( void )
+{
+	setCRCInterval(NET_CRC_INTERVAL);
+	m_inGame = false;
+	m_inProgress = false;
+	m_gameID = 0;
+	m_mapName = AsciiString("NOMAP");
+	m_mapMask = 0;
+	m_seed = Clock_Milliseconds_Coarse(); //GameClientRandomValue(0, INT_MAX - 1);
+	m_useStats = TRUE;
+	m_surrendered = FALSE;
+  m_oldFactionsOnly = FALSE;
+	// Added By Sadullah Nader
+	// Initializations missing and needed
+//	m_localIP = 0; // BGC - actually we don't want this to be reset since the m_localIP is 
+										// set properly in the constructor of LANGameInfo which uses this as a base class.
+	m_mapCRC = 0;
+	m_mapSize = 0;
+  m_superweaponRestriction = 0;
+  m_startingCash = TheGlobalData->m_defaultStartingCash;
+  m_peaceTime = 0;
+  m_unitLimit = FALSE;
+  m_proRules = TRUE;
+  m_incomeSharing = INCOME_SHARING_OFF;
+  m_techRespawn = 0;
+  m_supplyPileLimit = 0;
+  m_turbo = FALSE;
+  m_parallelEngine = 0;
+  m_rulesGeneration = 0;
+  m_fillWithComputers = FILL_OFF;
+
+	//
+
+	for (Int i=0; i<m_numSlots; ++i)
+	{
+		if (m_slot[i])
+			m_slot[i]->reset();
+	}
+
+	m_preorderMask = 0;
+}
+
+enum { PREORDER_BITS = 32 };		// the mask has a bit a seat of the online rooms, which have eight; a match may have a hundred
+
+Bool GameInfo::isPlayerPreorder(Int index)
+{
+	if (index >= 0 && index < m_numSlots && index < PREORDER_BITS)
+		return ((m_preorderMask & (1 << index)) != 0);
+	return FALSE;
+}
+
+void GameInfo::markPlayerAsPreorder(Int index)
+{
+	if (index >= 0 && index < m_numSlots && index < PREORDER_BITS)
+		m_preorderMask |= 1 << index;
+}
+
+
+void GameInfo::clearSlotList( void )
+{
+	for (int i=0; i<m_numSlots; ++i)
+	{
+		if (m_slot[i])
+			m_slot[i]->setState(SLOT_CLOSED);
+	}
+}
+
+Int GameInfo::getNumPlayers( void ) const
+{
+	Int numPlayers = 0;
+	for (int i=0; i<m_numSlots; ++i)
+	{
+		if (m_slot[i] && m_slot[i]->isOccupied())
+			numPlayers++;
+	}
+	return numPlayers;
+}
+
+Int GameInfo::getNumNonObserverPlayers( void ) const
+{
+	Int numPlayers = 0;
+	for (int i=0; i<m_numSlots; ++i)
+	{
+		if (m_slot[i] && m_slot[i]->isOccupied() && m_slot[i]->getPlayerTemplate() != PLAYERTEMPLATE_OBSERVER)
+			numPlayers++;
+	}
+	return numPlayers;
+}
+
+Int GameInfo::getMaxPlayers( void ) const
+{
+	if (!TheMapCache)
+		return -1;
+
+	AsciiString lowerMap = m_mapName;
+	lowerMap.toLower();
+	MapCache::iterator it = TheMapCache->find(lowerMap);
+	if (it == TheMapCache->end())
+		return -1;
+	MapMetaData data = it->second;
+	// a generated map is made again for however many sit down, so the room is never full of it
+	return isGeneratedMapPath(m_mapName) ? MAX_SLOTS : data.m_numPlayers;
+}
+
+void GameInfo::enterGame( void )
+{
+	DEBUG_ASSERTCRASH(!m_inGame && !m_inProgress, ("Entering game at a bad time!"));
+	reset();
+	m_inGame = true;
+	m_inProgress = false;
+}
+
+void GameInfo::leaveGame( void )
+{
+	DEBUG_ASSERTCRASH(m_inGame && !m_inProgress, ("Leaving game at a bad time!"));
+	reset();
+}
+
+void GameInfo::startGame( Int gameID )
+{
+	DEBUG_ASSERTCRASH(m_inGame && !m_inProgress, ("Starting game at a bad time!"));
+	m_gameID = gameID;
+	closeOpenSlots();
+	m_inProgress = true;
+}
+
+void GameInfo::endGame( void )
+{
+	DEBUG_ASSERTCRASH(m_inGame && m_inProgress, ("Ending game without playing one!"));
+	m_inGame = false;
+	m_inProgress = false;
+}
+
+void GameInfo::setSlot( Int slotNum, GameSlot slotInfo )
+{
+	DEBUG_ASSERTCRASH( slotNum >= 0 && slotNum < m_numSlots, ("GameInfo::setSlot - Invalid slot number"));
+	if (slotNum < 0 || slotNum >= m_numSlots)
+		return;
+
+	DEBUG_ASSERTCRASH( m_slot[slotNum], ("NULL slot pointer"));
+	if (!m_slot[slotNum])
+		return;
+
+//	Bool isHuman = slotInfo.isHuman();
+//	Bool wasHuman = m_slot[slotNum]->isHuman();
+
+	if (slotNum == 0)
+	{
+		slotInfo.setAccept();
+		slotInfo.setMapAvailability(true);
+	}
+	*m_slot[slotNum] = slotInfo;
+
+#ifdef DEBUG_LOGGING
+	UnsignedInt ip = slotInfo.getIP();
+#endif
+
+	DEBUG_LOG(("GameInfo::setSlot - setting slot %d to be player %s with IP %d.%d.%d.%d\n", slotNum, WideCharAsUtf8( slotInfo.getName().str() ).str(),
+							ip >> 24, (ip >> 16) & 0xff, (ip >> 8) & 0xff, ip & 0xff));
+}
+
+GameSlot* GameInfo::getSlot( Int slotNum )
+{
+	DEBUG_ASSERTCRASH( slotNum >= 0 && slotNum < m_numSlots, ("GameInfo::getSlot - Invalid slot number"));
+	if (slotNum < 0 || slotNum >= m_numSlots)
+		return NULL;
+
+	return m_slot[slotNum];
+}
+
+const GameSlot* GameInfo::getConstSlot( Int slotNum ) const
+{
+	DEBUG_ASSERTCRASH( slotNum >= 0 && slotNum < m_numSlots, ("GameInfo::getSlot - Invalid slot number"));
+	if (slotNum < 0 || slotNum >= m_numSlots)
+		return NULL;
+
+	return m_slot[slotNum];
+}
+
+Int GameInfo::getLocalSlotNum( void ) const
+{
+	DEBUG_ASSERTCRASH(m_inGame, ("Looking for local game slot while not in game"));
+	if (!m_inGame)
+		return -1;
+
+	for (Int i=0; i<m_numSlots; ++i)
+	{
+		const GameSlot *slot = getConstSlot(i);
+		if (slot == NULL) {
+			continue;
+		}
+		if (slot->isPlayer(m_localIP))
+			return i;
+	}
+	return -1;
+}
+
+Int GameInfo::getSlotNum( AsciiString userName ) const
+{
+	DEBUG_ASSERTCRASH(m_inGame, ("Looking for game slot while not in game"));
+	if (!m_inGame)
+		return -1;
+
+	UnicodeString uName;
+	uName.translate(userName);
+	for (Int i=0; i<m_numSlots; ++i)
+	{
+		const GameSlot *slot = getConstSlot(i);
+		if (slot->isPlayer( uName ))
+			return i;
+	}
+	return -1;
+}
+
+Bool GameInfo::amIHost( void ) const
+{
+	DEBUG_ASSERTCRASH(m_inGame, ("Looking for game slot while not in game"));
+	if (!m_inGame)
+		return false;
+
+	return getConstSlot(0)->isPlayer(m_localIP);
+}
+
+void GameInfo::setMap( AsciiString mapName )
+{
+	m_mapName = mapName;
+	if (m_inGame && amIHost())
+	{
+		const MapMetaData *mapData = TheMapCache->findMap( mapName );
+		if (mapData)
+		{
+			DEBUG_LOG(("GameInfo::setMap() - '%s' from '%s'\n", mapName.str(), TheArchiveFileSystem->getArchiveFilenameForFile(mapName).str()));
+			m_mapMask = 1;
+			AsciiString path = mapName;
+			path.removeLastChar();
+			path.removeLastChar();
+			path.removeLastChar();
+			path.concat("tga");
+			DEBUG_LOG(("GameInfo::setMap() - Looking for '%s'\n", path.str()));
+			File *fp = TheFileSystem->openFile(path.str());
+			if (fp)
+			{
+				m_mapMask |= 2;
+				fp->close();
+				fp = NULL;
+			}
+
+			AsciiString newMapName;
+			if (mapName.getLength() > 0)
+			{
+				AsciiString token;
+				mapName.nextToken(&token, "\\/");
+				// add all the tokens except the last one.
+				// that way we don't add the filename, just the
+				// directory name, we can do this since the filename
+				// is just the directory name with the file extention
+				// added onto it.
+				while (mapName.find('\\') != NULL)
+				{
+					if (newMapName.getLength() > 0)
+					{
+						newMapName.concat('/');
+					}
+					newMapName.concat(token);
+					mapName.nextToken(&token, "\\/");
+				}
+			}
+			newMapName.concat("/map.ini");
+			DEBUG_LOG(("GameInfo::setMap() - Looking for '%s'\n", newMapName.str()));
+			fp = TheFileSystem->openFile(newMapName.str());
+			if (fp)
+			{
+				m_mapMask |= 4;
+				fp->close();
+				fp = NULL;
+			}
+
+			path = GetStrFileFromMap(m_mapName);
+			DEBUG_LOG(("GameInfo::setMap() - Looking for '%s'\n", path.str()));
+			fp = TheFileSystem->openFile(path.str());
+			if (fp)
+			{
+				m_mapMask |= 8;
+				fp->close();
+				fp = NULL;
+			}
+
+			path = GetSoloINIFromMap(m_mapName);
+			DEBUG_LOG(("GameInfo::setMap() - Looking for '%s'\n", path.str()));
+			fp = TheFileSystem->openFile(path.str());
+			if (fp)
+			{
+				m_mapMask |= 16;
+				fp->close();
+				fp = NULL;
+			}
+
+			path = GetAssetUsageFromMap(m_mapName);
+			DEBUG_LOG(("GameInfo::setMap() - Looking for '%s'\n", path.str()));
+			fp = TheFileSystem->openFile(path.str());
+			if (fp)
+			{
+				m_mapMask |= 32;
+				fp->close();
+				fp = NULL;
+			}
+
+			path = GetReadmeFromMap(m_mapName);
+			DEBUG_LOG(("GameInfo::setMap() - Looking for '%s'\n", path.str()));
+			fp = TheFileSystem->openFile(path.str());
+			if (fp)
+			{
+				m_mapMask |= 64;
+				fp->close();
+				fp = NULL;
+			}
+
+			// (G225) who made the map (LoadScreen.cpp).  Asked of the local file system: a file it does not find makes no name key
+			if (TheLocalFileSystem->doesFileExist(GetCreditsFromMap(m_mapName).str()))
+				m_mapMask |= 128;
+		}
+		else
+		{
+			m_mapMask = 0;
+		}
+	}
+}
+
+void GameInfo::setMapContentsMask( Int mask )
+{
+	m_mapMask = mask;
+}
+
+void GameInfo::setMapCRC( UnsignedInt mapCRC )
+{
+	m_mapCRC = mapCRC;
+	if (!TheMapCache)
+		return;
+
+	// check the map cache
+	if (m_inGame && getLocalSlotNum() >= 0)
+	{
+		//TheMapCache->updateCache();
+		AsciiString lowerMap = m_mapName;
+		lowerMap.toLower();
+		//DEBUG_LOG(("GameInfo::setMapCRC - looking for map file \"%s\" in the map cache\n", lowerMap.str()));
+		// a generated map the host picked is in no cache here until findMap builds it from its name
+		TheMapCache->findMap(lowerMap);
+		std::map<AsciiString, MapMetaData>::iterator it = TheMapCache->find(lowerMap);
+		if (it == TheMapCache->end())
+		{
+			/*
+			DEBUG_LOG(("GameInfo::setMapCRC - could not find map file.\n"));
+			it = TheMapCache->begin();
+			while (it != TheMapCache->end())
+			{
+				DEBUG_LOG(("\t\"%s\"\n", it->first.str()));
+				++it;
+			}
+			*/
+			getSlot(getLocalSlotNum())->setMapAvailability(false);
+		}
+		else if (m_mapCRC != it->second.m_CRC)
+		{
+			DEBUG_LOG(("GameInfo::setMapCRC - map CRC's do not match (%X/%X).\n", m_mapCRC, it->second.m_CRC));
+			getSlot(getLocalSlotNum())->setMapAvailability(false);
+		}
+		else
+		{
+			//DEBUG_LOG(("GameInfo::setMapCRC - map CRC's match.\n"));
+			getSlot(getLocalSlotNum())->setMapAvailability(true);
+		}
+	}
+}
+
+void GameInfo::setMapSize( UnsignedInt mapSize )
+{
+	m_mapSize = mapSize;
+	if (!TheMapCache)
+		return;
+
+	// check the map cache
+	if (m_inGame && getLocalSlotNum() >= 0)
+	{
+		//TheMapCache->updateCache();
+		AsciiString lowerMap = m_mapName;
+		lowerMap.toLower();
+		TheMapCache->findMap(lowerMap);	// builds a generated map from its name, as setMapCRC does
+		std::map<AsciiString, MapMetaData>::iterator it = TheMapCache->find(lowerMap);
+		if (it == TheMapCache->end())
+		{
+			DEBUG_LOG(("GameInfo::setMapSize - could not find map file.\n"));
+			getSlot(getLocalSlotNum())->setMapAvailability(false);
+		}
+		else if (m_mapCRC != it->second.m_CRC)
+		{
+			DEBUG_LOG(("GameInfo::setMapSize - map CRC's do not match.\n"));
+			getSlot(getLocalSlotNum())->setMapAvailability(false);
+		}
+		else
+		{
+			//DEBUG_LOG(("GameInfo::setMapSize - map CRC's match.\n"));
+			getSlot(getLocalSlotNum())->setMapAvailability(true);
+		}
+	}
+}
+
+void GameInfo::setSeed( Int seed )
+{
+	m_seed = seed;
+}
+
+void GameInfo::setSlotPointer( Int index, GameSlot *slot )
+{
+	if (index < 0 || index >= MAX_GAME_SLOTS)
+		return;
+
+	m_slot[index] = slot;
+}
+
+void GameInfo::setSuperweaponRestriction( UnsignedShort restriction )
+{
+  m_superweaponRestriction = restriction;
+}
+
+void GameInfo::setStartingCash( const Money & startingCash )
+{
+  m_startingCash = startingCash;
+}
+
+Bool GameInfo::hasAIPlayers( void ) const
+{
+  for (Int i = 0; i < m_numSlots; ++i)
+  {
+    const GameSlot *slot = getConstSlot(i);
+    if (slot && slot->isAI())
+      return TRUE;
+  }
+  return FALSE;
+}
+
+void GameInfo::setPeaceTime( Int minutes )
+{
+  // the options string carries this across the wire, so a client sending nonsense must not be able
+  // to freeze the match: an hour is more than any lobby offers and still finite
+  if (minutes < 0)
+    minutes = 0;
+  if (minutes > 60)
+    minutes = 60;
+  m_peaceTime = minutes;
+}
+
+void GameInfo::setUnitLimit( Bool unitLimit )
+{
+  m_unitLimit = unitLimit;
+}
+
+void GameInfo::setProRules( Bool proRules )
+{
+  m_proRules = proRules;
+}
+
+// a value from a newer build or a hand-made options string reads as off
+void GameInfo::setIncomeSharing( Int incomeSharing )
+{
+  m_incomeSharing = ( incomeSharing > INCOME_SHARING_OFF && incomeSharing < INCOME_SHARING_COUNT )
+                    ? incomeSharing : INCOME_SHARING_OFF;
+}
+
+// clamped like peace time: the value arrives over the wire
+void GameInfo::setTechRespawn( Int minutes )
+{
+  if (minutes < 0)
+    minutes = 0;
+  if (minutes > 60)
+    minutes = 60;
+  m_techRespawn = minutes;
+}
+
+// clamped the same way; a match has MAX_GAME_SLOTS players, so nothing above that says anything more
+void GameInfo::setSupplyPileLimit( Int players )
+{
+  if (players < 0)
+    players = 0;
+  if (players > MAX_GAME_SLOTS)
+    players = MAX_GAME_SLOTS;
+  m_supplyPileLimit = players;
+}
+
+Bool GameInfo::isColorTaken(Int colorIdx, Int slotToIgnore ) const
+{
+	for (Int i=0; i<m_numSlots; ++i)
+	{
+		const GameSlot *slot = getConstSlot(i);
+		if (slot && slot->getColor() == colorIdx && i != slotToIgnore)
+			return true;
+	}
+	return false;
+}
+
+Bool GameInfo::isStartPositionTaken(Int positionIdx, Int slotToIgnore ) const
+{
+	for (Int i=0; i<m_numSlots; ++i)
+	{
+		const GameSlot *slot = getConstSlot(i);
+		if (slot && slot->getStartPos() == positionIdx && i != slotToIgnore)
+			return true;
+	}
+	return false;
+}
+
+void GameInfo::resetAccepted( void )
+{
+	GameSlot *slot = getSlot(0);
+	if (slot)
+		slot->setAccept();
+	for(int i = 1; i< m_numSlots; i++)
+	{
+		slot = getSlot(i);
+		if (slot)
+			slot->unAccept();
+	}
+}
+
+void GameInfo::resetStartSpots()
+{
+	GameSlot *slot = NULL;
+	for (Int i = 0; i < m_numSlots; ++i)
+	{
+		slot = getSlot(i);
+		if (slot != NULL)
+		{
+			slot->setStartPos(-1);
+		}
+	}
+}
+
+// adjust the slots in the game to open or closed
+// depending on the players in there now and the number of
+// players the map can hold.
+void GameInfo::adjustSlotsForMap()
+{
+	const MapMetaData *md = TheMapCache->findMap(m_mapName);
+	if (md != NULL)
+	{
+		// get the number of players allowed from the map; a generated one follows the room
+		Int numPlayers = isGeneratedMapPath(m_mapName) ? MAX_SLOTS : md->m_numPlayers;
+		Int numPlayerSlots = 0;
+
+		// first get the number of occupied slots.
+		// i is used after the loop; VC6 for-scope let it escape.
+		Int i;
+		for (i = 0; i < m_numSlots; ++i)
+		{
+			GameSlot *tempSlot = getSlot(i);
+			if (tempSlot->isOccupied())
+			{
+				++numPlayerSlots;
+			}
+		}
+
+		// now go through and close the appropriate number of slots.
+		// note that no players are kicked in this process, we leave
+		// that up to the user.
+		for (i = 0; i < m_numSlots; ++i)
+		{
+			// we have room for more players, if this slot is unoccupied, set it to open.
+			GameSlot *slot = getSlot(i);
+			if (numPlayers > numPlayerSlots)
+			{
+				if (!(slot->isOccupied()))
+				{
+					GameSlot newSlot;
+					newSlot.setState(SLOT_OPEN);
+					setSlot(i, newSlot);
+					++numPlayerSlots;
+				}
+			}
+			else
+			{
+				if (!(slot->isOccupied()))
+				{
+					// we don't have any more room, set this slot to closed.
+					GameSlot newSlot;
+					newSlot.setState(SLOT_CLOSED);
+					setSlot(i, newSlot);
+				}
+			}
+		}
+	}
+}
+
+void GameInfo::closeOpenSlots()
+{
+	for (Int i = 0; i < m_numSlots; ++i)
+	{
+		GameSlot *slot = getSlot(i);
+		if (!(slot->isOccupied()))
+		{
+			GameSlot newSlot;
+			newSlot.setState(SLOT_CLOSED);
+			setSlot(i, newSlot);
+		}
+	}
+}
+
+static Bool isSlotLocalAlly(GameInfo *game, const GameSlot *slot)
+{
+	const GameSlot *localSlot = game->getConstSlot(game->getLocalSlotNum());
+	if (!localSlot)
+		return TRUE;
+
+	if (slot == localSlot)
+		return TRUE;
+
+	if (slot->getTeamNumber() < 0)
+		return FALSE;
+
+	return slot->getTeamNumber() == localSlot->getTeamNumber();
+}
+
+Bool GameInfo::isSkirmish(void)
+{
+	Bool sawAI = FALSE;
+
+	for (Int i=0; i<m_numSlots; ++i)
+	{
+		if (i == getLocalSlotNum())
+			continue;
+
+		if (getConstSlot(i)->isHuman())
+			return FALSE;
+
+		if (getConstSlot(i)->isAI())
+		{
+			if (isSlotLocalAlly(getConstSlot(i)))
+				return FALSE;
+			sawAI = TRUE;
+		}
+	}
+	return sawAI;
+}
+
+Bool GameInfo::isMultiPlayer(void)
+{
+	for (Int i=0; i<m_numSlots; ++i)
+	{
+		if (i == getLocalSlotNum())
+			continue;
+
+		if (getConstSlot(i)->isHuman())
+			return TRUE;
+	}
+
+	return FALSE;
+}
+
+Bool GameInfo::isSandbox(void)
+{
+	Int localSlotNum = getLocalSlotNum();
+	// -observer with -takeover watches the match from no seat at all: nobody here plays, so there is
+	// no team to be against and no result to record.  The score screen asked this on Alt-F4 out of
+	// such a match and read slot -1.
+	if (localSlotNum < 0)
+		return TRUE;
+	Int localTeam = getConstSlot(localSlotNum)->getTeamNumber();
+	for (Int i=0; i<m_numSlots; ++i)
+	{
+		if (i == localSlotNum)
+			continue;
+
+		const GameSlot *slot = getConstSlot(i);
+		if (slot->isOccupied() && (slot->getTeamNumber() < 0 || slot->getTeamNumber() != localTeam))
+			return FALSE;
+	}
+	return TRUE;
+}
+
+
+// Convenience Functions ----------------------------------------
+
+static const char slotListID		= 'S';
+
+// The longest prefix of a UTF-8 name, at most maxBytes long, that does not cut a character in half:
+// a continuation byte (10xxxxxx) at the cut belongs to the character before it.
+static Int utf8PrefixLength( const AsciiString& name, Int maxBytes )
+{
+	const Int len = name.getLength();
+	if (len <= maxBytes)
+		return len;
+
+	Int cut = maxBytes;
+	while (cut > 0 && (((unsigned char)name.str()[cut]) & 0xC0) == 0x80)
+		--cut;
+	return cut;
+}
+
+static void truncatePlayerName( AsciiString& name, Int maxBytes )
+{
+	const Int cut = utf8PrefixLength(name, maxBytes);
+	while (name.getLength() > cut)
+		name.removeLastChar();
+}
+
+// Bytes of the first whole character of the name, 0 when there is none.
+static Int getMinPlayerNameLength( const AsciiString& name )
+{
+	for (Int maxBytes = 1; maxBytes <= name.getLength(); ++maxBytes)
+	{
+		const Int cut = utf8PrefixLength(name, maxBytes);
+		if (cut > 0)
+			return cut;
+	}
+	return 0;
+}
+
+// Share maxPlayerNamesLength bytes between the human players' names, every one keeping at least its
+// first character, and a name shorter than its share handing what it does not use to the ones after.
+static Bool truncatePlayerNames( const GameInfo *game, AsciiString playerNames[MAX_GAME_SLOTS], Int maxPlayerNamesLength )
+{
+	Int minLengths[MAX_GAME_SLOTS] = { 0 };
+	Int minTotalLength = 0;
+	Int playerCount = 0;
+	Int i;
+
+	for (i = 0; i < game->getSlotCount(); ++i)
+	{
+		const GameSlot *slot = game->getConstSlot(i);
+		if (slot && slot->isHuman())
+		{
+			minLengths[i] = getMinPlayerNameLength(playerNames[i]);
+			if (minLengths[i] == 0)
+				return FALSE;
+			minTotalLength += minLengths[i];
+			++playerCount;
+		}
+	}
+
+	if (playerCount == 0 || maxPlayerNamesLength < minTotalLength)
+		return FALSE;
+
+	Int remainingLength = maxPlayerNamesLength;
+	for (i = 0; i < game->getSlotCount(); ++i)
+	{
+		const GameSlot *slot = game->getConstSlot(i);
+		if (slot && slot->isHuman())
+		{
+			const Int extraLength = (remainingLength - minTotalLength) / playerCount;
+			truncatePlayerName(playerNames[i], minLengths[i] + extraLength);
+			remainingLength -= playerNames[i].getLength();
+			minTotalLength -= minLengths[i];
+			--playerCount;
+		}
+	}
+
+	return TRUE;
+}
+
+static AsciiString buildGameInfoAsciiString( const GameInfo *game, const AsciiString& mapField, const AsciiString playerNames[MAX_GAME_SLOTS], Bool extraSeatsApart );
+
+// What a user map's folder is prefixed with in the portable path, as the map field writes it.
+static const char *const USER_MAPS_FIELD_PREFIX = "userdata/maps/";
+
+AsciiString GameInfoMapField( const AsciiString& portableMapPath )
+{
+	AsciiString mapName = portableMapPath;
+	AsciiString newMapName;
+	if (mapName.getLength() > 0)
+	{
+		AsciiString token;
+		mapName.nextToken(&token, "\\/");
+		// add all the tokens except the last one.
+		// that way we don't add the filename, just the
+		// directory name, we can do this since the filename
+		// is just the directory name with the file extention
+		// added onto it.
+		while (mapName.find('\\') != NULL)
+		{
+			if (newMapName.getLength() > 0)
+			{
+				newMapName.concat('/');
+			}
+			newMapName.concat(token);
+			mapName.nextToken(&token, "\\/");
+		}
+	}
+
+	return newMapName;
+}
+
+AsciiString GameInfoLobbyMapField( const AsciiString& portableMapPath )
+{
+	const AsciiString field = GameInfoMapField(portableMapPath);
+	if (!field.startsWithNoCase(USER_MAPS_FIELD_PREFIX))
+		return field;
+	const AsciiString folder(field.str() + strlen(USER_MAPS_FIELD_PREFIX));
+	AsciiString wire;
+	return generatedMapWireName(folder, wire) ? wire : folder;
+}
+
+AsciiString GameInfoMapPathFromField( const AsciiString& field )
+{
+	AsciiString mapName;
+	AsciiString tempstr = field;
+	if (strpbrk(field.str(), "\\/") == NULL)
+	{
+		mapName = "userdata\\maps\\";
+		generatedMapFromWireName(field, tempstr);
+	}
+	AsciiString token;
+	tempstr.nextToken(&token, "\\/");
+	while (tempstr.getLength() > 0)
+	{
+		mapName.concat(token);
+		mapName.concat('\\');
+		tempstr.nextToken(&token, "\\/");
+	}
+	mapName.concat(token);
+	mapName.concat('\\');
+	mapName.concat(token);
+	mapName.concat(".map");
+	return mapName;
+}
+
+AsciiString GameInfoToAsciiString( const GameInfo *game )
+{
+	if (!game)
+		return AsciiString::TheEmptyString;
+
+	/* (G531) Whether a change fits is asked with this string, before it is sent; and as he sends it the host works out the engine from the
+		 number of players (GenerateGameOptionsString).  A change that takes a brim-full room past the parallel engine's players would fit here and
+		 be five letters too long there, so they are kept free as long as the mark is not in. */
+	const Int markToCome = game->getParallelEngine() != 0 ? 0 : (Int)strlen("PE=1;");
+	return GameInfoOptionsString(game, TheGameState->realMapPathToPortableMapPath(game->getMap()),
+		TheLAN == NULL ? 0 : m_lanMaxOptionsLength - markToCome);
+}
+
+AsciiString GameInfoToReplayString( const GameInfo *game )
+{
+	return GameInfoOptionsString(game, TheGameState->realMapPathToPortableMapPath(game->getMap()), 0);
+}
+
+Int GameInfo_chooseRulesGeneration( void )
+{
+	if (TheGlobalData && TheGlobalData->m_rulesGenerationMode >= 0)
+		return TheGlobalData->m_rulesGenerationMode;
+	return CURRENT_RULES_GENERATION;
+}
+
+Int GameInfo_chooseParallelEngine( const GameInfo *game )
+{
+	if (TheGlobalData && TheGlobalData->m_parallelEngineMode >= 0)
+		return TheGlobalData->m_parallelEngineMode != 0 ? 1 : 0;
+	if (game == NULL)
+		return 0;
+	// the people and computer players who play; an observer has no army to move
+	return (game->getNumNonObserverPlayers() > PARALLEL_ENGINE_ABOVE_PLAYERS) ? 1 : 0;
+}
+
+//
+// The LAN packet has room for m_lanMaxOptionsLength bytes of this.  EA shortened each name while it
+// appended the slots, sharing what was left between the slots still to come; once the fixed fields
+// had used it all the share went negative, the name emptied, and removeLastChar on an empty string
+// looped forever - the host of a room with long names hung.  The string is built with whole names
+// first and only rebuilt with shortened ones when it does not fit.
+//
+AsciiString GameInfoOptionsString( const GameInfo *game, const AsciiString& portableMapPath, Int maxLength )
+{
+	// the lobby's short field only where the string has a length to fit; a replay, a log or an
+	// online room names the map in full, which is what the launcher reads back
+	const AsciiString mapField = maxLength == 0 ? GameInfoMapField(portableMapPath) : GameInfoLobbyMapField(portableMapPath);
+	AsciiString playerNames[MAX_GAME_SLOTS];
+	Int playerNamesLength = 0;
+	for (Int i = 0; i < game->getSlotCount(); ++i)
+	{
+		const GameSlot *slot = game->getConstSlot(i);
+		if (slot && slot->isHuman())
+		{
+			playerNames[i] = WideCharStringToMultiByte(slot->getName().str()).c_str();
+			playerNamesLength += playerNames[i].getLength();
+		}
+	}
+
+	const Bool extraSeatsApart = maxLength != 0;		// (G531) a hundred seats in a packet; a file has room for each one's entry
+	AsciiString optionsString = buildGameInfoAsciiString(game, mapField, playerNames, extraSeatsApart);
+	Bool optionsFit = maxLength == 0 || optionsString.getLength() <= maxLength;
+	if (!optionsFit)
+	{
+		const Int fixedLength = optionsString.getLength() - playerNamesLength;
+		if (truncatePlayerNames(game, playerNames, maxLength - fixedLength))
+		{
+			optionsString = buildGameInfoAsciiString(game, mapField, playerNames, extraSeatsApart);
+			optionsFit = optionsString.getLength() <= maxLength;
+		}
+	}
+
+	if (!optionsFit)
+	{
+		DEBUG_CRASH(("WARNING: options string cannot fit within the expected length!  Length is %d, but max is %d!\n",
+			optionsString.getLength(), maxLength));
+		return AsciiString::TheEmptyString;
+	}
+
+	return optionsString;
+}
+
+// "PT=30;" when the value is not 0; the parser reads an absent field as 0, so an option left off
+// costs the eight player names nothing.
+static void concatOptionUnlessZero( AsciiString& optionsString, const char *key, Int value )
+{
+	if (value == 0)
+		return;
+	AsciiString field;
+	field.format("%s=%d;", key, value);
+	optionsString.concat(field);
+}
+
+/* (G531, 2026-12-24) The seats beyond the network's eight, for the field "XS": SeatRuns.h has the form.  Nobody but computers sits there. */
+static AsciiString extraSeatsField( const GameInfo *game )
+{
+	std::vector< SeatRuns::Seat > seats;
+	for (Int i = MAX_SLOTS; i < game->getSlotCount(); ++i)
+	{
+		SeatRuns::Seat seat;		// closed
+		const GameSlot *slot = game->getConstSlot(i);
+		DEBUG_ASSERTCRASH(slot == NULL || !slot->isHuman(), ("Somebody sits in seat %d, beyond the network's", i));
+		if (slot && slot->isAI())
+		{
+			seat.state = SlotStateToOptionsChar(slot->getState());
+			seat.value[ SeatRuns::TEAM ] = slot->getTeamNumber();
+			seat.value[ SeatRuns::SPOT ] = slot->getStartPos();
+			seat.value[ SeatRuns::ARMY ] = slot->getPlayerTemplate();
+			seat.value[ SeatRuns::COLOR ] = slot->getColor();
+			if (slot->getHandicap() != HANDICAP_FULL)
+				seat.value[ SeatRuns::HANDICAP ] = slot->getHandicap() / HANDICAP_STEP;
+			if (slot->getAIPersonality() != AIPERSONA_NORMAL)
+				seat.value[ SeatRuns::PERSONA ] = slot->getAIPersonality();
+		}
+		else if (slot && slot->isOpen())
+			seat.state = 'O';
+		seats.push_back(seat);
+	}
+	return AsciiString(SeatRuns::write(seats).c_str());
+}
+
+/** The field read back into the seats from the ninth on.  It comes over the network: FALSE, and the whole string is refused, for anything
+	* that is not a seat this build can have, as with the eight's own entries. */
+static Bool readExtraSeats( const AsciiString& field, GameSlot newSlot[MAX_GAME_SLOTS] )
+{
+	std::vector< SeatRuns::Seat > seats;
+	if (!SeatRuns::read(field.str(), MAX_GAME_SLOTS - MAX_SLOTS, seats))
+		return FALSE;
+	for (size_t i = 0; i < seats.size(); ++i)
+	{
+		GameSlot &slot = newSlot[ MAX_SLOTS + i ];
+		const SeatRuns::Seat &seat = seats[ i ];
+		if (seat.state == 'X' || seat.state == 'O')
+		{
+			slot.setState( seat.state == 'O' ? SLOT_OPEN : SLOT_CLOSED );
+			continue;
+		}
+		SlotState computer;
+		if (!OptionsCharToSlotState(seat.state, &computer))
+			return FALSE;
+		const Int color = seat.value[ SeatRuns::COLOR ], army = seat.value[ SeatRuns::ARMY ], spot = seat.value[ SeatRuns::SPOT ];
+		const Int team = seat.value[ SeatRuns::TEAM ], persona = seat.value[ SeatRuns::PERSONA ];
+		const Int handicap = seat.value[ SeatRuns::HANDICAP ] == SeatRuns::USUAL ? (Int)HANDICAP_FULL : seat.value[ SeatRuns::HANDICAP ] * HANDICAP_STEP;
+		if (color < -1 || color >= TheMultiplayerSettings->getNumColors() || !IsValidPlayerTemplatePick(army)
+			|| spot < -1 || spot >= MAX_GAME_SLOTS || team < -1 || team >= MAX_GAME_SLOTS/2 || !IsValidHandicap(handicap)
+			|| persona < -1 || persona >= AIPERSONA_COUNT)
+			return FALSE;
+		slot.setState(computer);
+		slot.setColor(color);
+		slot.setPlayerTemplate(army);
+		slot.setStartPos(spot);
+		slot.setTeamNumber(team);
+		slot.setAIPersonality(persona == SeatRuns::USUAL ? (Int)AIPERSONA_NORMAL : persona);
+		slot.setHandicap(handicap);
+	}
+	return TRUE;
+}
+
+static AsciiString buildGameInfoAsciiString( const GameInfo *game, const AsciiString& mapField, const AsciiString playerNames[MAX_GAME_SLOTS], Bool extraSeatsApart )
+{
+	AsciiString optionsString;
+	optionsString.format("US=%d;M=%2.2x%s;MC=%X;MS=%d;SD=%d;C=%d;SR=%u;SC=%u;O=%c;", game->getUseStats(), game->getMapContentsMask(), mapField.str(),
+		game->getMapCRC(), game->getMapSize(), game->getSeed(), game->getCRCInterval(), game->getSuperweaponRestriction(),
+		game->getStartingCash().countMoney(), game->oldFactionsOnly() ? 'Y' : 'N' );
+	concatOptionUnlessZero(optionsString, "PT", game->getPeaceTime());
+	concatOptionUnlessZero(optionsString, "UL", game->getUnitLimit() ? 1 : 0);
+	concatOptionUnlessZero(optionsString, "PR", game->getProRules() ? 1 : 0);
+	concatOptionUnlessZero(optionsString, "IS", game->getIncomeSharing());
+	concatOptionUnlessZero(optionsString, "TR", game->getTechRespawn());
+	concatOptionUnlessZero(optionsString, "PL", game->getSupplyPileLimit());
+	concatOptionUnlessZero(optionsString, "TB", game->getTurbo() ? 1 : 0);
+	concatOptionUnlessZero(optionsString, "PE", game->getParallelEngine());
+	concatOptionUnlessZero(optionsString, "RG", game->getRulesGeneration());
+	concatOptionUnlessZero(optionsString, "FC", game->getFillWithComputers());
+
+	//add player info for each slot
+	optionsString.concat(slotListID);
+	optionsString.concat('=');
+	// 2026-12-03: eight entries, as every options string has had, and past the eighth only as far as
+	// the last seat that is not closed - so a game of eight or fewer reads exactly as before, for an older
+	// build, a LAN peer and every replay
+	Int entries = min( (Int)MAX_SLOTS, game->getSlotCount() );
+	for (Int k = entries; !extraSeatsApart && k < game->getSlotCount(); ++k)
+	{
+		const GameSlot *later = game->getConstSlot(k);
+		if (later && later->getState() != SLOT_CLOSED)
+			entries = k + 1;
+	}
+	for (Int i=0; i<entries; ++i)
+	{
+		const GameSlot *slot = game->getConstSlot(i);
+
+		AsciiString str;
+		if (slot && slot->isHuman())
+		{
+			AsciiString tmp;  //all this data goes after name
+			tmp.format( ",%X,%d,%c%c,%d,%s,%d,%d,%d%s:",
+				slot->getIP(), slot->getPort(),
+				(slot->isAccepted()?'T':'F'),
+				(slot->hasMap()?'T':'F'),
+				slot->getColor(), PlayerTemplateSlotField(slot->getPlayerTemplate()).str(),
+				slot->getStartPos(), slot->getTeamNumber(),
+				slot->getNATBehavior(),
+				HandicapSlotField(slot->getHandicap()).str() );
+
+			str.format( "H%s%s", playerNames[i].str(), tmp.str() );
+		}
+		else if (slot && slot->isAI())
+		{
+			// an older parser stops at the team and never sees the personality after it
+			const Int handicap = slot->getHandicap();
+			const Bool personaHolds = handicap != HANDICAP_FULL && slot->getAIPersonality() == AIPERSONA_NORMAL;
+			str.format("C%c,%d,%s,%d,%d%s%s:", SlotStateToOptionsChar(slot->getState()),
+				slot->getColor(), PlayerTemplateSlotField(slot->getPlayerTemplate()).str(),
+				slot->getStartPos(), slot->getTeamNumber(),
+				personaHolds ? ",0" : AIPersonaSlotField(slot->getAIPersonality()).str(),
+				HandicapSlotField(handicap).str());
+		}
+		else if (slot && slot->getState() == SLOT_OPEN)
+		{
+			str = "O:";
+		}
+		else if (slot && slot->getState() == SLOT_CLOSED)
+		{
+			str = "X:";
+		}
+		else
+		{
+			DEBUG_ASSERTCRASH(false, ("Bad slot type"));
+			str = "X:";
+		}
+		optionsString.concat(str);
+	}
+	optionsString.concat(';');
+
+	// (G531) behind it all, and only in a room that has them: the string of a room of eight is what it always was
+	if (extraSeatsApart && game->getSlotCount() > MAX_SLOTS)
+	{
+		optionsString.concat("XS=");
+		optionsString.concat(extraSeatsField(game));
+		optionsString.concat(';');
+	}
+
+	return optionsString;
+}
+
+AsciiString AIPersonaSlotField( Int persona )
+{
+	AsciiString field;
+	if (persona != AIPERSONA_NORMAL)
+		field.format(",%d", persona);
+	return field;
+}
+
+Int AIPersonaFromSlotField( const char *field )
+{
+	if (field == NULL || *field == 0)
+		return AIPERSONA_NORMAL;
+	const Int persona = atoi(field);
+	return (persona > AIPERSONA_NORMAL && persona < AIPERSONA_COUNT) ? persona : AIPERSONA_NORMAL;
+}
+
+Bool IsValidHandicap( Int handicap )
+{
+	return handicap >= HANDICAP_STEP && handicap <= HANDICAP_FULL && handicap % HANDICAP_STEP == 0;
+}
+
+AsciiString HandicapSlotField( Int handicap )
+{
+	AsciiString field;
+	if (handicap != HANDICAP_FULL)
+		field.format(",%d", handicap);
+	return field;
+}
+
+Int HandicapFromSlotField( const char *field )
+{
+	if (field == NULL)
+		return HANDICAP_FULL;
+	const Int handicap = atoi(field);
+	return IsValidHandicap(handicap) ? handicap : HANDICAP_FULL;
+}
+
+Bool ApplyHandicapRequest( GameInfo *game, GameSlot *slot, Int handicap )
+{
+	if (!IsValidHandicap(handicap) || handicap == slot->getHandicap() || slot->getPlayerTemplate() == PLAYERTEMPLATE_OBSERVER)
+	{
+		DEBUG_LOG(("Rejecting invalid handicap %d\n", handicap));
+		return FALSE;
+	}
+	const Int was = slot->getHandicap();
+	slot->setHandicap(handicap);
+	// a pick that pushes the options string past the packet would empty it for everyone
+	if (GameInfoToAsciiString(game).isEmpty())
+		slot->setHandicap(was);
+	return TRUE;
+}
+
+static Int grabHexInt(const char *s)
+{
+	char tmp[5] = "0xff";
+	tmp[2] = s[0];
+	tmp[3] = s[1];
+	Int b = strtol(tmp, NULL, 16);
+	return b;
+}
+Bool ParseAsciiStringToGameInfo(GameInfo *game, AsciiString options)
+{
+	// Parse game options
+	char *buf = strdupAsWindows(options.str());
+	char *bufPtr = buf;
+	char *strPos, *keyValPair;
+	GameSlot newSlot[MAX_GAME_SLOTS];		// a seat the string does not name stays closed (GameSlot's own default)
+	Bool optionsOk = true;
+	AsciiString mapName;
+	Int mapContentsMask;
+	UnsignedInt mapCRC, mapSize;
+	Int seed = 0;
+	Int crc = 100;
+	Bool sawCRC = FALSE;
+  Bool oldFactionsOnly = FALSE;
+	Int useStats = TRUE;
+  Money startingCash = TheGlobalData->m_defaultStartingCash;
+  UnsignedShort restriction = 0; // Always the default
+  Int peaceTime = 0; // absent from the string = off, so an older host is still joinable
+  Bool unitLimit = FALSE; // the same
+  Bool proRules = FALSE; // the same
+  Int incomeSharing = INCOME_SHARING_OFF; // the same
+  Int techRespawn = 0; // the same
+  Int supplyPileLimit = 0; // the same
+  Bool turbo = FALSE; // the same
+  Int parallelEngine = 0; // the same: a replay or a room from before the field plays the classic engine
+  Int rulesGeneration = 0; // the same: a replay or a room from before G85 plays the rules from before it
+  Int fillWithComputers = GameInfo::FILL_OFF; // the same
+	Bool sawExtraSeats = FALSE;		// (G531) "XS": the room has seats beyond the network's eight, be they all closed
+
+	Bool sawMap, sawMapCRC, sawMapSize, sawSeed, sawSlotlist, sawUseStats, sawSuperweaponRestriction, sawStartingCash, sawOldFactions;
+	sawMap = sawMapCRC = sawMapSize = sawSeed = sawSlotlist = sawUseStats = sawSuperweaponRestriction = sawStartingCash = sawOldFactions = FALSE;
+
+	//DEBUG_LOG(("Saw options of %s\n", options.str()));
+	DEBUG_LOG(("ParseAsciiStringToGameInfo - parsing [%s]\n", options.str()));
+
+
+	while ( (keyValPair = strtok_r(bufPtr, ";", &strPos)) != NULL )
+	{
+		bufPtr = NULL; // strtok within the same string
+
+		AsciiString key, val;
+		char *pos = NULL;
+		char *keyPtr, *valPtr;
+		keyPtr = (strtok_r(keyValPair, "=", &pos));
+		valPtr = (strtok_r(NULL, "\n", &pos));
+		if (keyPtr)
+			key = keyPtr;
+		if (valPtr)
+			val = valPtr;
+
+		if (val.isEmpty())
+		{
+			optionsOk = false;
+			DEBUG_LOG(("ParseAsciiStringToGameInfo - saw empty value, quitting\n"));
+			break;
+		}
+
+		if (key.compare("US") == 0)
+		{
+			useStats = atoi(val.str());
+			sawUseStats = true;
+		}
+		else
+		if (key.compare("M") == 0)
+		{
+			if (val.getLength() < 3)
+			{
+				optionsOk = FALSE;
+				DEBUG_LOG(("ParseAsciiStringToGameInfo - saw bogus map; quitting\n"));
+				break;
+			}
+			mapContentsMask = grabHexInt(val.str());
+			mapName = TheGameState->portableMapPathToRealMapPath(GameInfoMapPathFromField(AsciiString(val.str() + 2)));
+			sawMap = true;
+			DEBUG_LOG(("ParseAsciiStringToGameInfo - map name is %s\n", mapName.str()));
+		}
+		else if (key.compare("MC") == 0)
+		{
+			mapCRC = 0;
+			sscanf(val.str(), "%X", &mapCRC);
+			sawMapCRC = true;
+		}
+		else if (key.compare("MS") == 0)
+		{
+			mapSize = atoi(val.str());
+			sawMapSize = true;
+		}
+		else if (key.compare("SD") == 0)
+		{
+			seed = atoi(val.str());
+			sawSeed = true;
+//			DEBUG_LOG(("ParseAsciiStringToGameInfo - random seed is %d\n", seed));
+		}
+		else if (key.compare("C") == 0)
+		{
+			crc = atoi(val.str());
+			sawCRC = TRUE;
+		}
+    else if (key.compare("SR") == 0 )
+    {
+      restriction = (UnsignedShort)atoi(val.str());
+      sawSuperweaponRestriction = TRUE;
+    }
+    else if (key.compare("SC") == 0 )
+    {
+      UnsignedInt startingCashAmount = strtoulAsWindows( val.str() );
+      startingCash.init();
+      startingCash.deposit( startingCashAmount, FALSE );
+      sawStartingCash = TRUE;
+    }
+    else if (key.compare("O") == 0 )
+    {
+      oldFactionsOnly = ( val.compareNoCase( "Y" ) == 0 );
+      sawOldFactions = TRUE;
+    }
+    else if (key.compare("PT") == 0 )
+    {
+      peaceTime = atoi(val.str());
+    }
+    else if (key.compare("UL") == 0 )
+    {
+      unitLimit = atoi(val.str()) != 0;
+    }
+    else if (key.compare("PR") == 0 )
+    {
+      proRules = atoi(val.str()) != 0;
+    }
+    else if (key.compare("IS") == 0 )
+    {
+      incomeSharing = atoi(val.str());
+    }
+    else if (key.compare("TR") == 0 )
+    {
+      techRespawn = atoi(val.str());
+    }
+    else if (key.compare("PL") == 0 )
+    {
+      supplyPileLimit = atoi(val.str());
+    }
+    else if (key.compare("TB") == 0 )
+    {
+      turbo = atoi(val.str()) != 0;
+    }
+    else if (key.compare("PE") == 0 )
+    {
+      parallelEngine = atoi(val.str()) != 0 ? 1 : 0;
+    }
+    else if (key.compare("RG") == 0 )
+    {
+      rulesGeneration = atoi(val.str());
+      if (rulesGeneration < 0)
+        rulesGeneration = 0;
+    }
+    else if (key.compare("FC") == 0 )
+    {
+      fillWithComputers = atoi(val.str());
+    }
+		else if (key.compare("XS") == 0 )
+		{
+			if (!readExtraSeats(val, newSlot))
+			{
+				optionsOk = FALSE;
+				DEBUG_LOG(("ParseAsciiStringToGameInfo - the seats beyond the network's are bad, quitting: %s\n", val.str()));
+				break;
+			}
+			sawExtraSeats = TRUE;
+		}
+		else if (key.getLength() == 1 && *key.str() == slotListID)
+		{
+			sawSlotlist = true;
+			/// @TODO: Need to read in all the slot info... big mess right now.
+			char *rawSlotBuf = strdupAsWindows(val.str());
+			char *freeMe = NULL;
+			AsciiString rawSlot;
+//			Bool slotsOk = true;	//flag that lets us know whether or not the slot list is good.
+
+//			DEBUG_LOG(("ParseAsciiStringToGameInfo - Parsing slot list\n"));
+			for (int i=0; i<MAX_GAME_SLOTS; ++i)
+				{
+					rawSlot = strtok_r(rawSlotBuf,":",&pos);
+					if( rawSlotBuf )
+						freeMe = rawSlotBuf;
+					rawSlotBuf = NULL;
+					// 2026-12-03: the list is as long as the match's seats - eight in every string before
+					// the 24-seat match, more after; the end of the list ends it, the seats past it stay closed
+					if (rawSlot.isEmpty() && i >= MAX_SLOTS)
+						break;
+					switch (*rawSlot.str())
+					{
+						case 'H':
+						{
+//							DEBUG_LOG(("ParseAsciiStringToGameInfo - Human player\n"));
+							char *slotPos = NULL;
+							//Parse out the Name																
+							AsciiString slotValue(strtok_r((char *)rawSlot.str(),",",&slotPos));
+							if(slotValue.isEmpty())
+							{
+								optionsOk = false;
+								DEBUG_LOG(("ParseAsciiStringToGameInfo - slotValue name is empty, quitting\n"));
+								break;
+							}
+							UnicodeString name;
+              				name.set(MultiByteToWideCharSingleLine(slotValue.str() +1).c_str());
+
+							//DEBUG_LOG(("ParseAsciiStringToGameInfo - name is %s\n", slotValue.str()+1));
+							
+							//Parse out the IP
+							slotValue = strtok_r(NULL,",",&slotPos);
+							if(slotValue.isEmpty())
+							{
+								optionsOk = false;
+								DEBUG_LOG(("ParseAsciiStringToGameInfo - slotValue IP address is empty, quitting\n"));
+								break;
+							}
+							UnsignedInt playerIP = 0;
+							sscanf(slotValue.str(),"%x", &playerIP);
+							//DEBUG_LOG(("ParseAsciiStringToGameInfo - IP address is %x\n", playerIP));
+							
+							//set the state of the slot
+							newSlot[i].setState(SLOT_PLAYER, name, playerIP);
+
+							// parse out the port
+							slotValue = strtok_r(NULL, ",", &slotPos);
+							if (slotValue.isEmpty())
+							{
+								optionsOk = false;
+								DEBUG_LOG(("ParseAsciiStringToGameInfo - slotValue port is empty, quitting\n"));
+								break;
+							}
+							UnsignedInt playerPort = 0;
+							sscanf(slotValue.str(), "%d", &playerPort);
+							newSlot[i].setPort(playerPort);
+							DEBUG_LOG(("ParseAsciiStringToGameInfo - port is %d\n", playerPort));
+
+							//Read if it's accepted or not
+							slotValue = strtok_r(NULL,",",&slotPos);
+							if(slotValue.getLength() != 2)
+							{
+								optionsOk = false;
+								DEBUG_LOG(("ParseAsciiStringToGameInfo - slotValue accepted is mis-sized, quitting\n"));
+								break;
+							}
+							const char *svs = slotValue.str();
+							if(*svs == 'T') {
+								newSlot[i].setAccept();
+								//DEBUG_LOG(("ParseAsciiStringToGameInfo - player has accepted\n"));
+							} else if (*svs == 'F') {
+								newSlot[i].unAccept();
+								//DEBUG_LOG(("ParseAsciiStringToGameInfo - player has not accepted\n"));
+							}
+							++svs;
+							if(*svs == 'T') {
+								newSlot[i].setMapAvailability(TRUE);
+								//DEBUG_LOG(("ParseAsciiStringToGameInfo - player has map\n"));
+							} else {
+								newSlot[i].setMapAvailability(FALSE);
+								//DEBUG_LOG(("ParseAsciiStringToGameInfo - player does not have map\n"));
+							}
+
+							//Read color index
+							slotValue = strtok_r(NULL,",",&slotPos);
+							if(slotValue.isEmpty())
+							{
+								optionsOk = false;
+								DEBUG_LOG(("ParseAsciiStringToGameInfo - slotValue color is empty, quitting\n"));
+								break;
+							}
+							Int color = atoi(slotValue.str());
+							if (color < -1 || color >= TheMultiplayerSettings->getNumColors())
+							{
+								optionsOk = false;
+								DEBUG_LOG(("ParseAsciiStringToGameInfo - player color was invalid, quitting\n"));
+								break;
+							}
+							newSlot[i].setColor(color);
+							//DEBUG_LOG(("ParseAsciiStringToGameInfo - player color set to %d\n", color));
+
+							//Read playerTemplate index
+							slotValue = strtok_r(NULL,",",&slotPos);
+							if(slotValue.isEmpty())
+							{
+								optionsOk = false;
+								DEBUG_LOG(("ParseAsciiStringToGameInfo - slotValue player template is empty, quitting\n"));
+								break;
+							}
+							Int playerTemplate = PlayerTemplateFromSlotField(slotValue);
+							if (!IsValidPlayerTemplatePick(playerTemplate))
+							{
+								optionsOk = false;
+								DEBUG_LOG(("ParseAsciiStringToGameInfo - player template value is invalid, quitting\n"));
+								break;
+							}
+							newSlot[i].setPlayerTemplate(playerTemplate);
+							//DEBUG_LOG(("ParseAsciiStringToGameInfo - player template is %d\n", playerTemplate));
+
+							//Read start position index
+							slotValue = strtok_r(NULL,",",&slotPos);
+							if(slotValue.isEmpty())
+							{
+								optionsOk = false;
+								DEBUG_LOG(("ParseAsciiStringToGameInfo - slotValue start position is empty, quitting\n"));
+								break;
+							}
+							Int startPos = atoi(slotValue.str());
+							if (startPos < -1 || startPos >= MAX_GAME_SLOTS)
+							{
+								optionsOk = false;
+								DEBUG_LOG(("ParseAsciiStringToGameInfo - player start position is invalid, quitting\n"));
+								break;
+							}
+							newSlot[i].setStartPos(startPos);
+							//DEBUG_LOG(("ParseAsciiStringToGameInfo - player start position is %d\n", startPos));
+
+							//Read team index
+							slotValue = strtok_r(NULL,",",&slotPos);
+							if(slotValue.isEmpty())
+							{
+								optionsOk = false;
+								DEBUG_LOG(("ParseAsciiStringToGameInfo - slotValue team number is empty, quitting\n"));
+								break;
+							}
+							Int team = atoi(slotValue.str());
+							if (team < -1 || team >= MAX_GAME_SLOTS/2)
+							{
+								optionsOk = false;
+								DEBUG_LOG(("ParseAsciiStringToGameInfo - team number is invalid, quitting\n"));
+								break;
+							}
+							newSlot[i].setTeamNumber(team);
+							//DEBUG_LOG(("ParseAsciiStringToGameInfo - team number is %d\n", team));
+
+							// Read the NAT behavior
+							slotValue = strtok_r(NULL, ",",&slotPos);
+							if (slotValue.isEmpty())
+							{
+								optionsOk = false;
+								DEBUG_LOG(("ParseAsciiStringToGameInfo - NAT behavior is empty, quitting\n"));
+								break;
+							}
+							FirewallHelperClass::FirewallBehaviorType NATType = (FirewallHelperClass::FirewallBehaviorType)atoi(slotValue.str());
+							if ((NATType < FirewallHelperClass::FIREWALL_MIN) ||
+									(NATType > FirewallHelperClass::FIREWALL_MAX)) {
+								optionsOk = false;
+								DEBUG_LOG(("ParseAsciiStringToGameInfo - NAT behavior is invalid, quitting\n"));
+								break;
+							}
+							newSlot[i].setNATBehavior(NATType);
+							DEBUG_LOG(("ParseAsciiStringToGameInfo - NAT behavior is %X\n", NATType));
+
+							//Read the optional handicap
+							newSlot[i].setHandicap(HandicapFromSlotField(strtok_r(NULL,",",&slotPos)));
+						}// case 'H':
+						break;
+						case 'C':
+						{
+            	DEBUG_LOG(("ParseAsciiStringToGameInfo - AI player\n"));
+							char *slotPos = NULL;
+							//Parse out the Name																
+							AsciiString slotValue(strtok_r((char *)rawSlot.str(),",",&slotPos));
+							if(slotValue.isEmpty())
+							{
+								optionsOk = false;
+								DEBUG_LOG(("ParseAsciiStringToGameInfo - slotValue AI Type is empty, quitting\n"));
+								break;
+							}
+              
+							SlotState aiState;
+							if (OptionsCharToSlotState(*(slotValue.str() + 1), &aiState))
+							{
+								newSlot[i].setState(aiState);
+							}
+							else
+							{
+								optionsOk = false;
+								DEBUG_LOG(("ParseAsciiStringToGameInfo - Unknown AI, quitting\n"));
+							}
+              
+							//Read color index
+							slotValue = strtok_r(NULL,",",&slotPos);
+							if(slotValue.isEmpty())
+							{
+								optionsOk = false;
+								DEBUG_LOG(("ParseAsciiStringToGameInfo - slotValue color is empty, quitting\n"));
+								break;
+							}
+							Int color = atoi(slotValue.str());
+							if (color < -1 || color >= TheMultiplayerSettings->getNumColors())
+							{
+								optionsOk = false;
+								DEBUG_LOG(("ParseAsciiStringToGameInfo - player color was invalid, quitting\n"));
+								break;
+							}
+							newSlot[i].setColor(color);
+							//DEBUG_LOG(("ParseAsciiStringToGameInfo - player color set to %d\n", color));
+
+							//Read playerTemplate index
+							slotValue = strtok_r(NULL,",",&slotPos);
+							if(slotValue.isEmpty())
+							{
+								optionsOk = false;
+								DEBUG_LOG(("ParseAsciiStringToGameInfo - slotValue player template is empty, quitting\n"));
+								break;
+							}
+							Int playerTemplate = PlayerTemplateFromSlotField(slotValue);
+							if (!IsValidPlayerTemplatePick(playerTemplate))
+							{
+								optionsOk = false;
+								DEBUG_LOG(("ParseAsciiStringToGameInfo - player template value is invalid, quitting\n"));
+								break;
+							}
+							newSlot[i].setPlayerTemplate(playerTemplate);
+							//DEBUG_LOG(("ParseAsciiStringToGameInfo - player template is %d\n", playerTemplate));
+
+							//Read start pos
+							slotValue = strtok_r(NULL,",",&slotPos);
+							if(slotValue.isEmpty())
+							{
+								optionsOk = false;
+								DEBUG_LOG(("ParseAsciiStringToGameInfo - slotValue start pos is empty, quitting\n"));
+								break;
+							}
+							Int startPos = atoi(slotValue.str());
+							Bool isStartPosBad = FALSE;
+							if (startPos < -1 || startPos >= MAX_GAME_SLOTS)
+							{
+								isStartPosBad = TRUE;
+							}
+							for (Int j=0; j<i; ++j)
+							{
+								if (startPos >= 0 && startPos == newSlot[i].getStartPos())
+								{
+									isStartPosBad = TRUE; // can't have multiple people using the same start pos
+								}
+							}
+							if (isStartPosBad)
+							{
+								optionsOk = false;
+								DEBUG_LOG(("ParseAsciiStringToGameInfo - start pos is invalid, quitting\n"));
+								break;
+							}
+							newSlot[i].setStartPos(startPos);
+							//DEBUG_LOG(("ParseAsciiStringToGameInfo - start spot is %d\n", startPos));
+
+							//Read team index
+							slotValue = strtok_r(NULL,",",&slotPos);
+							if(slotValue.isEmpty())
+							{
+								optionsOk = false;
+								DEBUG_LOG(("ParseAsciiStringToGameInfo - slotValue team number is empty, quitting\n"));
+								break;
+							}
+							Int team = atoi(slotValue.str());
+							if (team < -1 || team >= MAX_GAME_SLOTS/2)
+							{
+								optionsOk = false;
+								DEBUG_LOG(("ParseAsciiStringToGameInfo - team number is invalid, quitting\n"));
+								break;
+							}
+							newSlot[i].setTeamNumber(team);
+							//DEBUG_LOG(("ParseAsciiStringToGameInfo - team number is %d\n", team));
+
+							//Read the optional personality
+							newSlot[i].setAIPersonality(AIPersonaFromSlotField(strtok_r(NULL,",",&slotPos)));
+
+							//Read the optional handicap
+							newSlot[i].setHandicap(HandicapFromSlotField(strtok_r(NULL,",",&slotPos)));
+
+						}//case 'C':
+						break;
+						case 'O':
+						{
+							newSlot[i].setState( SLOT_OPEN );
+							//DEBUG_LOG(("ParseAsciiStringToGameInfo - Slot is open\n"));
+						}// case 'O':
+						break;
+						case 'X':
+						{
+							newSlot[i].setState( SLOT_CLOSED );
+							//DEBUG_LOG(("ParseAsciiStringToGameInfo - Slot is closed\n"));
+						}// case 'X':
+						break;
+						default:
+						{								
+							optionsOk = false;
+							DEBUG_LOG(("ParseAsciiStringToGameInfo - unrecognized slot entry, quitting\n"));
+						}
+						break;
+					}
+				}
+		if(freeMe)
+			free(freeMe);
+		}
+		else
+		{
+			optionsOk = false;
+			break;
+		}
+	}
+	if( buf )
+		free(buf);
+
+	//DEBUG_LOG(("Options were ok == %d\n", optionsOk));
+	if (optionsOk && sawMap && sawMapCRC && sawMapSize && sawSeed && sawSlotlist && sawCRC && sawUseStats && sawSuperweaponRestriction && sawStartingCash && sawOldFactions )
+	{
+		// We were setting the Global Data directly here, but Instead, I'm now 
+		// first setting the data in game.  We'll set the global data when
+		// we start a game.
+		if (!game)
+			return true;
+
+		//DEBUG_LOG(("ParseAsciiStringToGameInfo - game options all good, setting info\n"));
+
+		// (G531) a network room has the seats its host's options name
+		Bool beyondTheNetworks = sawExtraSeats;
+		for (Int i = MAX_SLOTS; i < MAX_GAME_SLOTS; ++i)
+			if (newSlot[i].getState() != SLOT_CLOSED)
+				beyondTheNetworks = TRUE;
+		game->makeSeatsFor(beyondTheNetworks);
+
+		// a seat this game does not have may only be closed (an online room seats eight)
+		for (Int i = game->getSlotCount(); i < MAX_GAME_SLOTS; ++i)
+		{
+			if (newSlot[i].getState() != SLOT_CLOSED)
+			{
+				DEBUG_LOG(("ParseAsciiStringToGameInfo - seat %d is filled, the game has %d, quitting\n", i, game->getSlotCount()));
+				return false;
+			}
+		}
+		for(Int i = 0; i<game->getSlotCount(); i++)
+			game->setSlot(i,newSlot[i]);
+
+		game->setMap(mapName);
+		game->setMapCRC(mapCRC);
+		game->setMapSize(mapSize);
+		game->setMapContentsMask(mapContentsMask);
+		game->setSeed(seed);
+		game->setCRCInterval(crc);
+		game->setUseStats(useStats);
+    game->setSuperweaponRestriction(restriction);
+    game->setStartingCash( startingCash );
+    game->setOldFactionsOnly( oldFactionsOnly );
+    game->setPeaceTime( peaceTime );
+    game->setUnitLimit( unitLimit );
+    game->setProRules( proRules );
+    game->setIncomeSharing( incomeSharing );
+    game->setTechRespawn( techRespawn );
+    game->setSupplyPileLimit( supplyPileLimit );
+    game->setTurbo( turbo );
+    game->setParallelEngine( parallelEngine );
+    game->setRulesGeneration( rulesGeneration );
+    game->setFillWithComputers( fillWithComputers );
+
+		return true;
+	}
+
+	DEBUG_LOG(("ParseAsciiStringToGameInfo - game options messed up\n"));
+	return false;
+}
+
+
+//----------------------------------------------------------------------------------------------------------
+//----------------------------------------------------------------------------------------------------------
+
+//------------------------- SkirmishGameInfo ---------------------------------------------------------------
+
+// ------------------------------------------------------------------------------------------------
+/** CRC */
+// ------------------------------------------------------------------------------------------------
+void SkirmishGameInfo::crc( Xfer *xfer )
+{
+}  // end crc
+
+// ------------------------------------------------------------------------------------------------
+/** Xfer Method */
+// ------------------------------------------------------------------------------------------------
+void SkirmishGameInfo::xfer( Xfer *xfer )
+{
+	const XferVersion currentVersion = 14;	// 5 adds m_peaceTime, 6 m_unitLimit, 7 m_proRules, 8 m_incomeSharing, 9 m_techRespawn, 10 m_supplyPileLimit, 11 each slot's AI personality, 12 each slot's handicap, 13 m_parallelEngine, 14 m_rulesGeneration
+	// A classic-engine match is saved as version 12, byte for byte the save it always was; only a match
+	// on the parallel engine writes 13 and the field (Classic +, 2026-12-18), and only a match on a later
+	// rules generation 14 and that (G85): a match from before either is saved as it always was.
+	XferVersion version = currentVersion;
+	if (xfer->getXferMode() != XFER_LOAD)
+		version = (m_rulesGeneration != 0) ? 14 : (m_parallelEngine != 0) ? 13 : 12;
+	xfer->xferVersion( &version, currentVersion );
+
+
+	xfer->xferInt(&m_preorderMask);
+	xfer->xferInt(&m_crcInterval);
+	xfer->xferBool(&m_inGame);
+	xfer->xferBool(&m_inProgress);
+	xfer->xferBool(&m_surrendered);
+	xfer->xferInt(&m_gameID);
+
+	// 2026-12-03: the save names how many seats follow - eight, as every save before the 24-seat match,
+	// unless a seat past the eighth is in use; a save of eight or fewer is byte for byte what it was
+	Int slotCount = MAX_SLOTS;
+	if (xfer->getXferMode() == XFER_SAVE || xfer->getXferMode() == XFER_CRC)
+	{
+		for (Int k = MAX_SLOTS; k < m_numSlots; ++k)
+		{
+			if (m_slot[k] && m_slot[k]->getState() != SLOT_CLOSED)
+				slotCount = k + 1;
+		}
+	}
+	xfer->xferInt(&slotCount);
+	if (slotCount < 0 || slotCount > m_numSlots)
+	{
+		DEBUG_CRASH(("SkirmishGameInfo::xfer - %d seats, this game has %d", slotCount, m_numSlots));
+		throw XFER_INVALID_VERSION;
+	}
+	if (xfer->getXferMode() == XFER_LOAD)
+	{
+		for (Int k = slotCount; k < m_numSlots; ++k)
+		{
+			GameSlot closed;
+			setSlot(k, closed);		// GameSlot's default is a closed seat
+		}
+	}
+
+	Int slot;
+	for (slot = 0; slot < slotCount; slot++) 
+	{
+		Int state = m_slot[slot]->getState();
+		xfer->xferInt(&state);
+
+		UnicodeString name=m_slot[slot]->getName();	
+		if (version >= 2)
+		{
+			xfer->xferUnicodeString(&name);
+		}
+
+		Bool isAccepted=m_slot[slot]->isAccepted();
+		xfer->xferBool(&isAccepted);
+
+		Bool isMuted=m_slot[slot]->isMuted();
+		xfer->xferBool(&isMuted);
+		m_slot[slot]->mute(isMuted);
+
+		Int color=m_slot[slot]->getColor();
+		xfer->xferInt(&color);
+
+		Int startPos=m_slot[slot]->getStartPos();
+		xfer->xferInt(&startPos);
+
+		Int playerTemplate=m_slot[slot]->getPlayerTemplate();
+		xfer->xferInt(&playerTemplate);
+
+		Int teamNumber=m_slot[slot]->getTeamNumber();
+		xfer->xferInt(&teamNumber);
+
+		Int origColor=m_slot[slot]->getOriginalColor();
+		xfer->xferInt(&origColor);
+
+		Int origStartPos=m_slot[slot]->getOriginalStartPos();
+		xfer->xferInt(&origStartPos);
+
+ 		Int origPlayerTemplate=m_slot[slot]->getOriginalPlayerTemplate();
+		xfer->xferInt(&origPlayerTemplate);
+
+		Int persona = m_slot[slot]->getAIPersonality();
+		if (version >= 11)
+			xfer->xferInt(&persona);
+		else
+			persona = AIPERSONA_NORMAL;
+
+		Int handicap = m_slot[slot]->getHandicap();
+		if (version >= 12)
+			xfer->xferInt(&handicap);
+		else
+			handicap = HANDICAP_FULL;
+
+		if( xfer->getXferMode() == XFER_LOAD ) {
+			m_slot[slot]->setState((SlotState)state, name);
+			if (isAccepted) m_slot[slot]->setAccept();
+
+			m_slot[slot]->setPlayerTemplate(origPlayerTemplate);
+			m_slot[slot]->setStartPos(origStartPos);
+			m_slot[slot]->setColor(origColor);
+			m_slot[slot]->saveOriginalSetup();
+
+			m_slot[slot]->setTeamNumber(teamNumber);
+			m_slot[slot]->setColor(color);
+			m_slot[slot]->setStartPos(startPos);
+			m_slot[slot]->setPlayerTemplate(playerTemplate);
+			m_slot[slot]->setAIPersonality(persona);
+			m_slot[slot]->setHandicap(handicap);
+			// 2026-12-02: as saved.  setState above accepts every seat that is not a player's (and a
+			// player's resets its mute), and the accepted flag was only ever set here, never cleared: a closed
+			// seat saved unaccepted came back accepted, and the next save of it differed from the one loaded.
+			m_slot[slot]->restoreAcceptedAndMuted( isAccepted, isMuted );
+		}
+	}
+
+	xfer->xferUnsignedInt(&m_localIP);
+
+	xfer->xferMapName(&m_mapName);
+	xfer->xferUnsignedInt(&m_mapCRC);
+	xfer->xferUnsignedInt(&m_mapSize);
+	xfer->xferInt(&m_mapMask);
+	xfer->xferInt(&m_seed);
+
+  if ( version >= 3 )
+  {
+    xfer->xferUnsignedShort( &m_superweaponRestriction );
+    
+    if ( version == 3 )
+    {
+      // Version 3 had a bool which is now gone
+      Bool obsoleteBool;
+      xfer->xferBool( &obsoleteBool );
+    }
+
+    xfer->xferSnapshot( &m_startingCash );
+  }
+  else if ( xfer->getXferMode() == XFER_LOAD )
+  {
+    m_superweaponRestriction = 0;
+    m_startingCash = TheGlobalData->m_defaultStartingCash;
+  }
+
+  if ( version >= 5 )
+  {
+    xfer->xferInt( &m_peaceTime );
+  }
+  else if ( xfer->getXferMode() == XFER_LOAD )
+  {
+    m_peaceTime = 0;
+  }
+
+  if ( version >= 6 )
+  {
+    xfer->xferBool( &m_unitLimit );
+  }
+  else if ( xfer->getXferMode() == XFER_LOAD )
+  {
+    m_unitLimit = FALSE;
+  }
+
+  if ( version >= 7 )
+  {
+    xfer->xferBool( &m_proRules );
+  }
+  else if ( xfer->getXferMode() == XFER_LOAD )
+  {
+    m_proRules = FALSE;
+  }
+
+  if ( version >= 8 )
+  {
+    xfer->xferInt( &m_incomeSharing );
+  }
+  else if ( xfer->getXferMode() == XFER_LOAD )
+  {
+    m_incomeSharing = INCOME_SHARING_OFF;
+  }
+
+  if ( version >= 9 )
+  {
+    xfer->xferInt( &m_techRespawn );
+  }
+  else if ( xfer->getXferMode() == XFER_LOAD )
+  {
+    m_techRespawn = 0;
+  }
+
+  if ( version >= 10 )
+  {
+    xfer->xferInt( &m_supplyPileLimit );
+  }
+  else if ( xfer->getXferMode() == XFER_LOAD )
+  {
+    m_supplyPileLimit = 0;
+  }
+
+  if ( version >= 13 )
+  {
+    xfer->xferInt( &m_parallelEngine );
+  }
+  else if ( xfer->getXferMode() == XFER_LOAD )
+  {
+    m_parallelEngine = 0;
+  }
+
+  if ( version >= 14 )
+  {
+    xfer->xferInt( &m_rulesGeneration );
+  }
+  else if ( xfer->getXferMode() == XFER_LOAD )
+  {
+    m_rulesGeneration = 0;
+  }
+
+}  // end xfer
+
+// ------------------------------------------------------------------------------------------------
+/** Load post process */
+// ------------------------------------------------------------------------------------------------
+void SkirmishGameInfo::loadPostProcess( void )
+{
+}  // end loadPostProcess
+
+//
+// Random color, position and faction are drawn off the logical seed.  A restarted game puts the
+// pre-draw values back so the same draws happen again.  The recorder writes the slot list before
+// GameLogic::tryStartNewGame runs, so both call this: done only in tryStartNewGame, the replay of a
+// restarted skirmish recorded the first game's drawn values and every playback of it mismatched.
+//
+void GameInfo::handleOriginalSetups( void )
+{
+	for (Int i = 0; i < m_numSlots; ++i)
+	{
+		GameSlot *slot = getSlot(i);
+		if (slot->hasSavedOriginalSetup())
+		{
+			slot->setColor(slot->getOriginalColor());
+			slot->setStartPos(slot->getOriginalStartPos());
+			slot->setPlayerTemplate(slot->getOriginalPlayerTemplate());
+		}
+		else
+		{
+			slot->saveOriginalSetup();
+		}
+	}
+}
+
+

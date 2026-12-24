@@ -1,0 +1,179 @@
+/*
+**	Command & Conquer Generals Zero Hour(tm)
+**	Copyright 2025 Electronic Arts Inc.
+**
+**	This program is free software: you can redistribute it and/or modify
+**	it under the terms of the GNU General Public License as published by
+**	the Free Software Foundation, either version 3 of the License, or
+**	(at your option) any later version.
+**
+**	This program is distributed in the hope that it will be useful,
+**	but WITHOUT ANY WARRANTY; without even the implied warranty of
+**	MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+**	GNU General Public License for more details.
+**
+**	You should have received a copy of the GNU General Public License
+**	along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+// Modified 2025-2026 by Olcay Seygan for Zero Hour Reforged; see the git history.
+// Modified for Zero Hour Classic +, December 2026, by Criteria with Claude (AI by Anthropic)
+
+////////////////////////////////////////////////////////////////////////////////
+//																																						//
+//  (c) 2001-2003 Electronic Arts Inc.																				//
+//																																						//
+////////////////////////////////////////////////////////////////////////////////
+
+//----------------------------------------------------------------------------=
+//                                                                          
+//                       Westwood Studios Pacific.                          
+//                                                                          
+//                       Confidential Information					                  
+//                Copyright(C) 2001 - All Rights Reserved                  
+//                                                                          
+//----------------------------------------------------------------------------
+//
+// Project:    GameEngine
+//
+// Module:     IO
+//
+// File name:  FileSystem.h
+//
+// Created:    
+//
+//----------------------------------------------------------------------------
+
+#pragma once
+
+#ifndef __FILESYSTEM_H
+#define __FILESYSTEM_H
+
+//----------------------------------------------------------------------------
+//           Includes                                                      
+//----------------------------------------------------------------------------
+
+//#include "Common/File.h"
+#include "Common/STLTypedefs.h"
+#include "Common/SubsystemInterface.h"
+
+#include <mutex>
+
+//----------------------------------------------------------------------------
+//           Forward References
+//----------------------------------------------------------------------------
+class File;
+
+//----------------------------------------------------------------------------
+//           Type Defines
+//----------------------------------------------------------------------------
+
+typedef std::set<AsciiString, rts::less_than_nocase<AsciiString> > FilenameList;
+typedef FilenameList::iterator FilenameListIter;
+
+//----------------------------------------------------------------------------
+//           Type Defines
+//----------------------------------------------------------------------------
+//#define W3D_DIR_PATH "../FinalArt/W3D/"					///< .w3d files live here
+//#define TGA_DIR_PATH "../FinalArt/Textures/"		///< .tga texture files live here
+//#define TERRAIN_TGA_DIR_PATH "../FinalArt/Terrain/"		///< terrain .tga texture files live here
+#define W3D_DIR_PATH "Art/W3D/"					///< .w3d files live here
+#define TGA_DIR_PATH "Art/Textures/"		///< .tga texture files live here
+#define TERRAIN_TGA_DIR_PATH "Art/Terrain/"		///< terrain .tga texture files live here
+#define TERRAIN_HD_TGA_DIR_PATH "Art/TerrainHD/"	///< the same files at twice the size, loose, if there are any
+#define MAP_PREVIEW_DIR_PATH "%sMapPreviews/"	///< We need a common place we can copy the map previews to at runtime.
+#define USER_W3D_DIR_PATH "%sW3D/"					///< .w3d files live here
+#define USER_TGA_DIR_PATH "%sTextures/"		///< User .tga texture files live here
+
+/** (G226, 2026-12-22) The folder of the map being played, with the separator at its end; nothing in it before the first map.
+	* A map may bring its own models and pictures: they lie beside it in its folder and nothing of a map's has to go into the
+	* game's own folders.  Written once per match, where the map's rules file is read (GameLogic::loadMapINI), and asked last
+	* of all places (W3DFileSystem.cpp), so a map never takes the place of anything of the game's. */
+extern char TheMapOwnFolder[ _MAX_PATH ];
+
+// the following defines are only to be used while maintaining legacy compatability
+// with old files until they are completely gone and in the regular art set
+#ifdef MAINTAIN_LEGACY_FILES
+#define LEGACY_W3D_DIR_PATH "../LegacyArt/W3D/"				///< .w3d files live here
+#define LEGACY_TGA_DIR_PATH "../LegacyArt/Textures/"	///< .tga texture files live here
+#endif  // MAINTAIN_LEGACY_FILES
+
+// LOAD_TEST_ASSETS automatically loads w3d assets from the TEST_W3D_DIR_PATH
+// without having to add an INI entry.
+///@todo this allows us to use the test art directory, it should be removed for FINAL release
+#define LOAD_TEST_ASSETS 1
+#ifdef LOAD_TEST_ASSETS
+	#define ROAD_DIRECTORY		"../TestArt/TestRoad/"
+	#define TEST_STRING				"***TESTING"
+// the following directories will be used to look for test art
+#define LOOK_FOR_TEST_ART
+#define TEST_W3D_DIR_PATH "../TestArt/"					///< .w3d files live here
+#define TEST_TGA_DIR_PATH "../TestArt/"		///< .tga texture files live here
+#endif
+
+struct FileInfo {
+	Int sizeHigh;
+	Int sizeLow;
+	Int timestampHigh;
+	Int timestampLow;
+};
+
+//===============================
+// FileSystem
+//===============================
+/**
+  * FileSystem is an interface class for creating specific FileSystem objects.
+  * 
+	* A FileSystem object's implemenation decides what derivative of File object needs to be 
+	* created when FileSystem::Open() gets called.
+	*/
+//===============================
+#include <map>
+
+class FileSystem : public SubsystemInterface
+{
+  FileSystem(const FileSystem&);
+  FileSystem& operator=(const FileSystem&);
+  
+public:
+	FileSystem();
+	virtual	~FileSystem();
+
+	void init();
+	void reset();
+	void update();
+
+	File* openFile( const Char *filename, Int access = 0 );		///< opens a File interface to the specified file
+	Bool doesFileExist(const Char *filename) const;								///< returns TRUE if the file exists.  filename should have no directory.
+	void getFileListInDirectory(const AsciiString& directory, const AsciiString& searchName, FilenameList &filenameList, Bool searchSubdirectories) const; ///< search the given directory for files matching the searchName (egs. *.ini, *.rep).  Possibly search subdirectories.
+	Bool getFileInfo(const AsciiString& filename, FileInfo *fileInfo) const; ///< fills in the FileInfo struct for the file given. returns TRUE if successful.
+
+	Bool createDirectory(AsciiString directory); ///< create a directory of the given name.
+
+	/// language when Data\<language>\Language.ini is loose or in an archive, otherwise the first
+	/// retail language that has one (english first), otherwise empty.
+	/// Only meaningful once the archives are mounted.
+	AsciiString installedLanguage(const AsciiString &language) const;
+	/// the retail language whose <language>ZH.big sits loose in the install folder, otherwise empty.
+	AsciiString zeroHourLanguage() const;
+
+	Bool areMusicFilesOnCD();
+	void loadMusicFilesFromCD();
+	void unloadMusicFilesFromCD();
+protected:
+  mutable std::map<unsigned,bool> m_fileExist;
+	/// m_fileExist is asked from the main thread and from the logic thread's model loads in an overlapped
+	/// tick (and the texture loader's, if it ever runs): two inserts at once corrupt the tree and the heap
+	mutable std::mutex m_fileExistLock;
+};
+
+extern FileSystem*	TheFileSystem;
+
+
+
+//----------------------------------------------------------------------------
+//           Inlining                                                       
+//----------------------------------------------------------------------------
+
+
+
+#endif // __WSYS_FILESYSTEM_H

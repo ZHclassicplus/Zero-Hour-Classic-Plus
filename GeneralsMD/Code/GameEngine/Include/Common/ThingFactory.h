@@ -1,0 +1,164 @@
+/*
+**	Command & Conquer Generals Zero Hour(tm)
+**	Copyright 2025 Electronic Arts Inc.
+**
+**	This program is free software: you can redistribute it and/or modify
+**	it under the terms of the GNU General Public License as published by
+**	the Free Software Foundation, either version 3 of the License, or
+**	(at your option) any later version.
+**
+**	This program is distributed in the hope that it will be useful,
+**	but WITHOUT ANY WARRANTY; without even the implied warranty of
+**	MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+**	GNU General Public License for more details.
+**
+**	You should have received a copy of the GNU General Public License
+**	along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+// Modified for Zero Hour Classic +, December 2026, by Criteria with Claude (AI by Anthropic)
+
+////////////////////////////////////////////////////////////////////////////////
+//																																						//
+//  (c) 2001-2003 Electronic Arts Inc.																				//
+//																																						//
+////////////////////////////////////////////////////////////////////////////////
+
+// FILE: ThingFactory.h ///////////////////////////////////////////////////////////////////////////
+// Created: Colin Day, April 2001
+// Desc:		This is how we go and make our things, we make our things, we make our things!	
+///////////////////////////////////////////////////////////////////////////////////////////////////
+
+#pragma once
+
+#ifndef __THINGFACTORY_H_
+#define __THINGFACTORY_H_
+
+// INCLUDES ///////////////////////////////////////////////////////////////////////////////////////
+#include "Lib/BaseType.h"
+
+#include "Common/STLTypedefs.h"
+#include "Common/SubsystemInterface.h"
+#include "Common/GameMemory.h"
+#include "Common/AsciiString.h"
+#include "GameClient/Drawable.h"
+#include "GameLogic/Object.h"
+
+class ThingTemplate;
+class Object;
+class Drawable;
+class INI;
+
+typedef std::hash_map<AsciiString, ThingTemplate*, rts::hash<AsciiString>, rts::equal_to<AsciiString> > ThingTemplateHashMap;
+typedef ThingTemplateHashMap::iterator ThingTemplateHashMapIt;
+//-------------------------------------------------------------------------------------------------
+/** Implementation of the thing manager interface singleton */
+//-------------------------------------------------------------------------------------------------
+class ThingFactory : public SubsystemInterface
+{
+public:
+
+	ThingFactory( void );
+	virtual ~ThingFactory( void );
+
+	// From the subsystem interface =================================================================
+	virtual void init( void );
+	virtual void postProcessLoad( void );
+	virtual void reset( void );
+	virtual void update( void );
+	//===============================================================================================
+
+	/// create a new template with name 'name' and add to template list
+	ThingTemplate *newTemplate( const AsciiString& name );
+
+	// get the first template in our list 
+	const ThingTemplate *firstTemplate( void ) { return m_firstTemplate; }
+	/** (G225) No object made from here on gets an id below this one: the ids of objects that left the data stay nobody's.  A build
+		* order in a replay names its object by this id, and a map's own objects take theirs after the game's, so theirs stay the
+		* ones they were recorded with. */
+	void skipTemplateIDsTo( UnsignedShort id );
+	UnsignedShort peekNextTemplateID( void ) const { return m_nextTemplateID; }
+
+	/** 
+		get a template given template database name. return null if not found.
+		note, this is now substantially faster (does a hash-table lookup)
+	*/
+	const ThingTemplate *findTemplate( const AsciiString& name, Bool check = TRUE ) { return findTemplateInternal( name, check ); }
+
+	/** 
+		get a template given ID. return null if not found.
+		note, this is not particularly fast (does a linear search).
+	*/
+	const ThingTemplate *findByTemplateID( UnsignedShort id );
+
+	/** request a new object using the given template. 
+		this will throw an exception on failure; it will never return null.
+		producer is the factory, builder or hole making it, when there is one: the object comes out as the
+		producer's side builds it, not as the owner's side would, so a captured China Airfield's MiG or a
+		captured GLA Command Center's Worker stays China's or GLA's for a Turkiye player.
+	*/
+	Object *newObject( const ThingTemplate *tmplate, Team *team, ObjectStatusMaskType statusMask = OBJECT_STATUS_MASK_NONE, const Object *producer = NULL );
+
+	/** The reskin of tmplate that belongs to side, when tmplate belongs to another: TurkiyeInfantryPilot
+		for an AmericaInfantryPilot made for a Turkiye player.  NULL when there is none.  newObject makes
+		that one in its place, so a pilot, a drone or a paradrop the American data spawns comes out Turkish. */
+	const ThingTemplate *findSideReskin( const ThingTemplate *tmplate, const AsciiString &side );
+
+	/** Is side built out of another side's reskins (Turkiye out of America's)?  Its AI runs that side's
+		scripts, so a unit the scripts name that has no reskin for side is one it can never field. */
+	Bool sideBorrowsTemplates( const AsciiString &side );
+
+	/** request a new drawable using the given template. 
+		this will throw an exception on failure; it will never return null.
+	*/
+	Drawable *newDrawable(const ThingTemplate *tmplate, DrawableStatus statusBits = DRAWABLE_STATUS_NONE );
+
+	static void parseObjectDefinition( INI* ini, const AsciiString& name, const AsciiString& reskinFrom );
+
+private:
+
+	/// free all template databse data
+	void freeDatabase( void );
+
+	void addTemplate( ThingTemplate *thing );		///< add the template to the DB
+
+	/** 
+		create a new template with name 'name', do *NOT* add to template, but instead
+		add as m_override of template 'template' 
+
+		Note, this is private, and should always remain so. It should never, ever, ever
+		be called outside of ini parsing code, because if you do, you will tempted to make
+		changes to the override at runtime, and end up with changes that can't be saved in savegames,
+		since ThingTemplates aren't saved (and should not be). (srj)
+	*/
+	ThingTemplate* newOverride( ThingTemplate *thingTemplate );
+
+
+	/** 
+		This now does a search through the hashmap, and returns the associated thing template
+		This should speed up load times dramatically, as we've been wasting lots of time in this
+		O(N^2) insertion.
+	
+		NOTE: this is protected since it returns a NON-CONST template, and
+		folks outside of the template system itself shouldn't get access...
+	*/
+	ThingTemplate *findTemplateInternal( const AsciiString& name, Bool check = TRUE );
+
+	ThingTemplate					*m_firstTemplate;			///< head of linked list
+	UnsignedShort					m_nextTemplateID;			///< next available ID for templates 
+	UnsignedShort					m_skippedToTemplateID;	///< (G225) no template made after skipTemplateIDsTo has an id below this one
+
+	ThingTemplateHashMap	m_templateHashMap;		///< all thing templates, for fast lookup.
+
+	/// findSideReskin's answers, NULL ones included; reset() empties it with the map's overrides
+	std::map< std::pair< const ThingTemplate*, NameKeyType >, const ThingTemplate* > m_sideReskins;
+	/// sideBorrowsTemplates' answers; reset() empties it with m_sideReskins
+	std::map< NameKeyType, Bool > m_sidesBorrowing;
+		
+};
+
+// EXTERN /////////////////////////////////////////////////////////////////////////////////////////
+extern ThingFactory *TheThingFactory;  ///< the template singleton
+
+
+#endif // __THINGFACTORY_H_
+

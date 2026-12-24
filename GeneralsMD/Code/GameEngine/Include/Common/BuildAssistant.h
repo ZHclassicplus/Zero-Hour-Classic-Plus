@@ -1,0 +1,316 @@
+/*
+**	Command & Conquer Generals Zero Hour(tm)
+**	Copyright 2025 Electronic Arts Inc.
+**
+**	This program is free software: you can redistribute it and/or modify
+**	it under the terms of the GNU General Public License as published by
+**	the Free Software Foundation, either version 3 of the License, or
+**	(at your option) any later version.
+**
+**	This program is distributed in the hope that it will be useful,
+**	but WITHOUT ANY WARRANTY; without even the implied warranty of
+**	MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+**	GNU General Public License for more details.
+**
+**	You should have received a copy of the GNU General Public License
+**	along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+// Modified 2025-2026 by Olcay Seygan for Zero Hour Reforged; see the git history.
+// Modified 2026 by İlyas Akın for the macOS/Linux port; see NOTICE.md and the git history.
+// Modified for Zero Hour Classic +, December 2026, by Criteria with Claude (AI by Anthropic)
+
+////////////////////////////////////////////////////////////////////////////////
+//																																						//
+//  (c) 2001-2003 Electronic Arts Inc.																				//
+//																																						//
+////////////////////////////////////////////////////////////////////////////////
+
+// FILE: BuildAssistant.h /////////////////////////////////////////////////////////////////////////
+// Author: Colin Day, February 2002
+// Desc:   Singleton class to encapsulate some of the more common functions or rules
+//				 that apply to building structures and units 
+///////////////////////////////////////////////////////////////////////////////////////////////////
+
+#pragma once
+
+#ifndef __BUILDASSISTANT_H_
+#define __BUILDASSISTANT_H_
+
+// USER INCLUDES //////////////////////////////////////////////////////////////////////////////////
+#include "Common/STLTypedefs.h"
+#include <vector>
+#include "Lib/BaseType.h"
+#include "Common/SubsystemInterface.h"
+#include "GameLogic/Object.h"
+
+// FORWARD DECLARATIONS ///////////////////////////////////////////////////////////////////////////
+class ThingTemplate;
+class Player;
+class Object;
+class GhostObject;
+
+// ------------------------------------------------------------------------------------------------
+// this enum is used for the construction percent of objects
+enum { CONSTRUCTION_COMPLETE = -1 };
+typedef void (*IterateFootprintFunc)( const Coord3D *samplePoint, void *userData );
+
+// ------------------------------------------------------------------------------------------------
+class ObjectSellInfo : public MemoryPoolObject
+{
+
+	MEMORY_POOL_GLUE_WITH_USERLOOKUP_CREATE( ObjectSellInfo, "ObjectSellInfo" )
+
+public:
+
+	ObjectSellInfo( void );
+	// virtual destructor prototypes provided by memory pool object
+
+	ObjectID m_id;									///< id of object to sell
+	UnsignedInt m_sellFrame;				///< frame the sell occurred on
+
+};
+
+// ------------------------------------------------------------------------------------------------
+typedef std::list<ObjectSellInfo *> ObjectSellList;
+typedef ObjectSellList::iterator ObjectSellListIterator;
+
+//-------------------------------------------------------------------------------------------------
+/** Return codes for queries about being able to build */
+//-------------------------------------------------------------------------------------------------
+enum CanMakeType : Int
+{
+	CANMAKE_OK,
+	CANMAKE_NO_PREREQ,
+	CANMAKE_NO_MONEY,
+	CANMAKE_FACTORY_IS_DISABLED,
+	CANMAKE_QUEUE_FULL,						// production bldg has full production queue
+	CANMAKE_PARKING_PLACES_FULL,	// production bldg has finite slots for existing units
+	CANMAKE_MAXED_OUT_FOR_PLAYER	// player has as many as they are allowed at once (eg, Black Lotus
+};
+
+//-------------------------------------------------------------------------------------------------
+/** Return codes for queries about legal build locations */
+//-------------------------------------------------------------------------------------------------
+enum LegalBuildCode : Int
+{
+	LBC_OK = 0,
+	LBC_RESTRICTED_TERRAIN,
+	LBC_NOT_FLAT_ENOUGH,
+	LBC_OBJECTS_IN_THE_WAY,
+	LBC_NO_CLEAR_PATH,
+	LBC_SHROUD,
+	LBC_TOO_CLOSE_TO_SUPPLIES,
+	LBC_GENERIC_FAILURE,
+	LBC_TOO_CLOSE_TO_ENEMY,			///< Pro Rules: within PRO_RULES_ENEMY_STRUCTURE_CLEARANCE of an enemy building
+	LBC_TOO_MANY_DERRICK_DEFENSES,	///< Pro Rules: the player's own defences round this oil derrick cluster are full
+};
+
+//-------------------------------------------------------------------------------------------------
+/** Does what the local player can see of a cell stop them putting a structure on it? */
+//-------------------------------------------------------------------------------------------------
+extern Bool BuildAssistant_shroudBlocksBuilding( CellShroudStatus status );
+
+//-------------------------------------------------------------------------------------------------
+/** Is this object one the player at this machine has no picture of: shrouded, or a unit in the fog,
+	* or a building the fog closed over before he ever saw it?  Client feedback only - the shroud
+	* status it reads is filled per machine and is not lockstep. */
+//-------------------------------------------------------------------------------------------------
+extern Bool BuildAssistant_isHiddenFromLocalPlayer( const Object *obj );
+
+//-------------------------------------------------------------------------------------------------
+/** The other half of that picture: a building that died where the local player could not see it
+	* is still drawn for him from its ghost, and its footprint stands until he looks there again.
+	* Fills ghosts with up to maxGhosts such ghosts touching the partition cells within radius of
+	* center and returns how many.  Client only, like the test above. */
+//-------------------------------------------------------------------------------------------------
+extern Int BuildAssistant_findDeadGhostsInFog( const Coord3D *center, Real radius,
+																							 const GhostObject **ghosts, Int maxGhosts );
+
+/// does the footprint a dead building's ghost remembers overlap this shape on the ground?
+extern Bool BuildAssistant_ghostOverlaps( const GhostObject *ghost, const Coord3D *pos,
+																					const GeometryInfo &geom, Real angle );
+
+/// does the placement grid wash this pathfinder cell red for that ghost?
+extern Bool BuildAssistant_ghostCoversCell( const GhostObject *ghost, Int cellX, Int cellY );
+
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+class BuildAssistant : public SubsystemInterface
+{
+
+public:
+	
+	struct TileBuildInfo
+	{
+		Int tilesUsed;
+		Coord3D *positions;
+	};
+
+	enum LocalLegalToBuildOptions
+	{
+		TERRAIN_RESTRICTIONS		= 0x00000001,	///< Check for basic terrain restrictions
+		CLEAR_PATH							= 0x00000002,	///< Must be able to path find to location
+		NO_OBJECT_OVERLAP				= 0X00000004,	///< Can't overlap enemy objects, or locally controled objects that can't move out of the way			
+		USE_QUICK_PATHFIND			= 0x00000008, ///< Use the quick pathfind method for CLEAR_PATH
+		SHROUD_REVEALED					= 0x00000010,	///< Check to make sure the shroud is revealed
+		NO_ENEMY_OBJECT_OVERLAP	= 0x00000020,	///< Can't overlap enemy objects only.			
+		IGNORE_STEALTHED				= 0x00000040, ///< Units that we can't see are legal to "build" on. (when moving mouse around)
+		FAIL_STEALTHED_WITHOUT_FEEDBACK = 0x00000080, ///< USE WITH IGNORE_STEALTHED except it will fail without BIB feedback (when clicking to place).
+		IGNORE_UNSEEN						= 0x00000100,	///< Client only: what the local player cannot see is legal to build on (BuildAssistant_isHiddenFromLocalPlayer); never from logic
+		TERRAIN_FIRST						= 0x00000200	///< (G85) with TERRAIN_RESTRICTIONS: the ground is checked before the objects and the path.  The answer is OK or not OK as it was; only which refusal comes back can differ
+	};
+
+public:
+
+	BuildAssistant( void );
+	virtual ~BuildAssistant( void );
+
+	virtual void init( void );					///< for subsytem
+	virtual void reset( void );					///< for subsytem
+	virtual void update( void );				///< for subsytem
+
+	/// iterate the "footprint" area of a structure at the given "sample resolution"
+	void iterateFootprint( const ThingTemplate *build,
+												 Real buildOrientation,
+												 const Coord3D *worldPos,
+												 Real sampleResolution,
+												 IterateFootprintFunc func,
+												 void *funcUserData );
+
+	/// create object from a build and put it in the world now; takeJob FALSE lays a builder's plan
+	/// without sending the builder to it (a placement made with shift, which its order queue sends)
+	virtual Object *buildObjectNow( Object *constructorObject, const ThingTemplate *what,
+																	const Coord3D *pos, Real angle, Player *owningPlayer,
+																	Bool takeJob = TRUE );
+
+	/** 2026-11-30: with no builder selected, the player's builder that
+		could start on a structure at loc the soonest - the walk there at its own pace, after the rest of
+		what it is putting up and the plans already waiting for it.  NULL when no builder of the player can
+		put it up. */
+	Object *pickBuilderForSite( Player *player, const ThingTemplate *what, const Coord3D *loc );
+
+	/** 2026-11-30: a human player's idle builder looking for a plan nobody is putting up
+		(candidates, from its own look round): the one it would get to before any other builder - before
+		the builder the plan is waiting for, and before the others standing free.  NULL when each of them
+		is someone else's to take. */
+	Object *pickPlanForIdleBuilder( Object *builder, const std::vector<Object *>& candidates );
+
+	/// how far round an idle builder looks for a structure left unfinished (the whole base)
+	Real getUnfinishedScanRange( Object *builder ) const;
+
+	/// using the "line placement" for objects (like walls etc) create that line of objects line
+	virtual void buildObjectLineNow( Object *constructorObject, const ThingTemplate *what,
+																	 const Coord3D *start, const Coord3D *end, Real angle,
+																	 Player *owningPlayer );
+
+	/// query if we can build at this location
+	virtual LegalBuildCode isLocationLegalToBuild( const Coord3D *worldPos,
+																								 const ThingTemplate *build, 
+																								 Real angle,  // angle to construct 'build' at
+																								 UnsignedInt options,		// use LocationLegalToBuildOptions
+																								 const Object *builderObject,
+																								 Player *player);
+
+	/// query if we can build at this location
+	/// (G85) isLocationLegalToBuild's TERRAIN_RESTRICTIONS alone: the ground under the footprint
+	/// (G87e) yesOrNo: the caller only asks whether the ground takes it (TERRAIN_FIRST), so the sampling stops at the
+	/// first sample that settles a no - the answer is the same, which failure is named can differ
+	LegalBuildCode checkTerrainRestrictions( const Coord3D *worldPos, const ThingTemplate *build, Real angle, Bool yesOrNo = FALSE );
+
+	virtual LegalBuildCode isLocationClearOfObjects( const Coord3D *worldPos,
+																								 const ThingTemplate *build, 
+																								 Real angle,  // angle to construct 'build' a
+																								 const Object *builderObject,
+																								 UnsignedInt options, 
+																								 Player *thePlayer);
+
+	/** (G87i) An object isLocationClearOfObjects turns a spot down for: a fixed one (immobile) that is no mine, nothing
+		inert and nothing a construction clears away.  Whatever the relationship, such an object ends in "objects in the
+		way" for a check asked without IGNORE_STEALTHED, IGNORE_UNSEEN or NO_ENEMY_OBJECT_OVERLAP alone - which is how the
+		computer player's rings ask (eaWiggleSpot), and the only use FixedBlockers is for. */
+	Bool isFixedBlockerForConstruction( Object *obj );
+
+	/** (G87i) The fixed objects round a computer player's ring of tries, gathered with one query.  blocks() says, for a
+		spot, whether one of them is an object iteratePotentialCollisions would hand isLocationClearOfObjects there - in
+		which case the engine's own check turns the spot down, whatever else it finds.  A spot it does not settle meets
+		the engine's check as before; so a search that asks blocks() first picks the very spot it picked without it. */
+	class FixedBlockers
+	{
+	public:
+		FixedBlockers() : m_build( NULL ), m_x0( 0.0f ), m_y0( 0.0f ), m_cell( 1.0f ), m_w( 0 ), m_h( 0 ), m_gathered( 0 ) { }
+		/// the fixed objects whose reach can touch build at any spot within reach of center (a square's corners included)
+		void gather( const Coord3D *center, Real reach, const ThingTemplate *build );
+		/// TRUE: the engine turns build down at worldPos (at angle) for one of them; FALSE: not settled here
+		Bool blocks( const Coord3D *worldPos, Real angle ) const;
+		Int gatheredCount( void ) const { return m_gathered; }
+	private:
+		const ThingTemplate *m_build;
+		Real m_x0, m_y0, m_cell;
+		Int m_w, m_h;
+		Int m_gathered;
+		std::vector< Int > m_start;		///< m_w * m_h + 1 offsets into m_items: each cell's objects
+		std::vector< Object * > m_items;
+	};
+
+	/// Adds bib highlighting for this location.
+	virtual void addBibs( const Coord3D *worldPos,
+																	const ThingTemplate *build );
+
+	/// tiling wall object helper function, we can use this to "tile" walls when building
+	virtual TileBuildInfo *buildTiledLocations( const ThingTemplate *thingBeingTiled,
+																							Real angle, // angle to consturct thing being tiled
+																						  const Coord3D *start, const Coord3D *end,
+																						  Real tilingSize, Int maxTiles,
+																							Object *builderObject,
+																							UnsignedInt extraOptions = 0 );	///< IGNORE_UNSEEN from the client's ghost
+
+	/// return the "scratch pad" array that can be used to create a line of build locations
+	virtual inline Coord3D *getBuildLocations( void ) { return m_buildPositions; }
+
+	/// is the template a line build object, like a wall
+	virtual Bool isLineBuildTemplate( const ThingTemplate *tTemplate );
+
+	/// are all the requirements for making this unit satisfied
+	virtual CanMakeType canMakeUnit( Object *builder, const ThingTemplate *whatToBuild ) const;
+
+	/// are all the requirements for making this unit (except available cash) are satisfied
+	virtual Bool isPossibleToMakeUnit( Object *builder, const ThingTemplate *whatToBuild ) const;
+
+	/** The template the builder's own build button names for whatToBuild, which differs from it when
+		the two are reskins of each other: asked for an AmericaVehicleChinook, a Turkiye Supply Center
+		makes its TurkiyeVehicleChinook.  NULL when no button builds it. */
+	const ThingTemplate *findBuildButtonTemplate( Object *builder, const ThingTemplate *whatToBuild ) const;
+
+	/// sell an object
+	virtual void sellObject( Object *obj );
+
+	void xferTheSellList(Xfer *xfer );
+
+	/// will move objects that can move out of the way.
+	/// will return false if there are objects that cannot be moved out of the way.
+	/// 'ignore' is left where it stands - the builder is standing against the footprint on purpose,
+	/// and shoving it away would cancel the very job it just started.
+	Bool moveObjectsForConstruction( const ThingTemplate *whatToBuild,
+																	 const Coord3D *pos, Real angle, Player *playerToBuild,
+																	 const Object *ignore = NULL );
+
+protected:
+
+	/// some objects will be "cleared" automatically when constructing
+	Bool isRemovableForConstruction( Object *obj );
+
+	/// clear the area of removable objects for construction
+	void clearRemovableForConstruction( const ThingTemplate *whatToBuild,
+																			const Coord3D *pos, Real angle );
+
+	Coord3D *m_buildPositions;			///< array used to create a line of build locations (think walls)
+	Int m_buildPositionSize;				///< number of elements in the build position array
+	ObjectSellList m_sellList;			///< list of objects currently going through the "sell process"
+
+};  // end BuildAssistant
+
+// EXTERN /////////////////////////////////////////////////////////////////////////////////////////
+extern BuildAssistant *TheBuildAssistant;
+
+#endif // __BUILDASSISTANT_H_
+

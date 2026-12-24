@@ -1,0 +1,472 @@
+/*
+**	Command & Conquer Generals Zero Hour(tm)
+**	Copyright 2025 Electronic Arts Inc.
+**
+**	This program is free software: you can redistribute it and/or modify
+**	it under the terms of the GNU General Public License as published by
+**	the Free Software Foundation, either version 3 of the License, or
+**	(at your option) any later version.
+**
+**	This program is distributed in the hope that it will be useful,
+**	but WITHOUT ANY WARRANTY; without even the implied warranty of
+**	MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+**	GNU General Public License for more details.
+**
+**	You should have received a copy of the GNU General Public License
+**	along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+// Modified 2025-2026 by Olcay Seygan for Zero Hour Reforged; see the git history.
+// Modified 2026 by İlyas Akın for the macOS/Linux port; see NOTICE.md and the git history.
+// Modified for Zero Hour Classic +, December 2026, by Criteria with Claude (AI by Anthropic)
+
+////////////////////////////////////////////////////////////////////////////////
+//																																						//
+//  (c) 2001-2003 Electronic Arts Inc.																				//
+//																																						//
+////////////////////////////////////////////////////////////////////////////////
+
+// FILE: Display.cpp //////////////////////////////////////////////////////////
+// The implementation of the Display class
+// Author: Michael S. Booth, March 2001
+
+#include "PreRTS.h"	// This must go first in EVERY cpp file int the GameEngine
+#include "Lib/Clock.h"
+#include "Common/GlobalData.h"
+
+#include "GameClient/Display.h"
+#include "GameClient/GlassPanel.h"
+#include "GameClient/Mouse.h"
+#include "GameClient/VideoPlayer.h"
+#include "GameClient/DisplayStringManager.h"
+#include "GameClient/GameText.h"
+#include "GameClient/GlobalLanguage.h"
+//#include "GameLogic/ScriptEngine.h"
+//#include "GameLogic/GameLogic.h"
+
+/// The Display singleton instance.
+Display *TheDisplay = NULL;
+
+thread_local Display::PoolRecording *Display::t_poolRecording = NULL;		// (G451)
+
+UIRect TheUIRect( void )
+{
+	if( TheDisplay == NULL )
+	{
+		UIRect none = { 0, 0, 800, 600 };
+		return none;
+	}
+	return UIRectForScreen( TheDisplay->getWidth(), TheDisplay->getHeight() );
+}
+
+
+Display::Display()
+{
+	m_viewList = NULL;
+	m_width = 0;
+	m_height = 0;
+	m_bitDepth = 0;
+	m_windowed = FALSE;
+	m_videoBuffer = NULL;
+	m_videoStream = NULL;
+	m_debugDisplayCallback = NULL;
+	m_debugDisplayUserData = NULL;
+	m_debugDisplay = NULL;
+	m_letterBoxFadeLevel = 0;
+	m_letterBoxEnabled = FALSE;
+	m_letterBoxAspect = 16.0f / 9.0f;
+	m_cinematicText = AsciiString::TheEmptyString;
+	m_cinematicFont = NULL;
+	m_cinematicTextFrames = 0;  
+	m_movieHoldTime	= -1;
+	m_copyrightHoldTime = -1;
+	m_elapsedMovieTime = 0;
+	m_elapsedCopywriteTime = 0;
+	m_copyrightDisplayString = NULL;
+
+	// Added by Sadullah Nader
+	// Initializations missing and needed
+	m_currentlyPlayingMovie.clear();
+	m_letterBoxFadeStartTime = 0;
+	// End Add
+}
+
+/**
+ * Destructor for the Display.  Destroy all views attached to it.
+ */
+Display::~Display()
+{
+
+	stopMovie();
+	// delete all our views if present
+	deleteViews();
+	// before the string manager goes (GameClient's destructor deletes this first)
+	freeDeferred();
+
+}
+
+/**
+	* Delete all views in the Display
+	*/
+void Display::deleteViews( void )
+{
+	View *v, *next;
+
+	for( v = m_viewList; v; v = next )
+	{
+		next = v->getNextView();
+		delete v;
+	}
+	m_viewList = NULL;
+}
+
+/**
+ * Attach the given view to the world
+ * @todo Rethink the "attachView" notion...
+ */
+void Display::attachView( View *view )
+{
+	// prepend to head of list
+	m_viewList = view->prependViewToList( m_viewList );
+}
+
+/**
+ * The strings a recorded overlay freed (beginRecording), once nothing recorded can draw them
+ */
+void Display::freeDeferred( void )
+{
+	for( size_t i = 0; i < m_deferredFrees.size(); ++i )
+		TheDisplayStringManager->freeDisplayString( m_deferredFrees[ i ] );
+	m_deferredFrees.clear();
+}
+
+/**
+ * Render all views of the world
+ */
+void Display::drawViews( void )
+{
+
+	for( View *v = m_viewList; v; v = v->getNextView() )
+		v->drawView();
+
+}
+
+/**
+ * Updates all views of the world.  This forces state variables
+   to refresh without actually drawing anything.
+ */
+void Display::updateViews( void )
+{
+
+	for( View *v = m_viewList; v; v = v->getNextView() )
+		v->updateView();
+
+}
+
+/// Redraw the entire display
+void Display::draw( void )
+{
+	// redraw all views
+	drawViews();
+	
+	// redraw the in-game user interface
+	/// @todo Switch between in-game and shell interfaces
+
+}
+
+/** Sets screen resolution/mode*/
+Bool Display::setDisplayMode( UnsignedInt xres, UnsignedInt yres, UnsignedInt bitdepth, Bool windowed )
+{
+	//Get old values
+	UnsignedInt oldDisplayHeight=getHeight();
+	UnsignedInt oldDisplayWidth=getWidth();
+	Int oldViewWidth=TheTacticalView->getWidth();
+	Int oldViewHeight=TheTacticalView->getHeight();
+	Int oldViewOriginX,oldViewOriginY;
+	TheTacticalView->getOrigin(&oldViewOriginX,&oldViewOriginY);
+
+	setWidth(xres);
+	setHeight(yres);
+
+	//Adjust view to match previous proportions
+	TheTacticalView->setWidth((Real)oldViewWidth/(Real)oldDisplayWidth*(Real)xres);
+	TheTacticalView->setHeight((Real)oldViewHeight/(Real)oldDisplayHeight*(Real)yres);
+	TheTacticalView->setOrigin((Real)oldViewOriginX/(Real)oldDisplayWidth*(Real)xres,
+	(Real)oldViewOriginY/(Real)oldDisplayHeight*(Real)yres);
+	return TRUE;
+}
+
+// Display::setWidth ==========================================================
+/** Set the width of the display */
+//=============================================================================
+void Display::setWidth( UnsignedInt width )
+{
+
+	// set the new width
+	m_width = width;
+
+	// set the new mouse limits
+	if( TheMouse )
+		TheMouse->setMouseLimits();
+
+}  // end setWidth
+
+// Display::setHeight =========================================================
+/** Set the height of the display */
+//=============================================================================
+void Display::setHeight( UnsignedInt height )
+{
+
+	// se the new height
+	m_height = height;
+
+	// set the new mouse limits
+	if( TheMouse )
+		TheMouse->setMouseLimits();
+
+}  // end setHeight
+
+/// 2026-12-11 (G31b): ReplayControls.cpp's; W3DDisplay.cpp sets it to make a 32-bit video buffer
+extern VideoBuffer *(*TheTrueColourVideoBufferMaker)( void );
+
+//============================================================================
+// Display::playLogoMovie
+// minMovieLength is in milliseconds
+// minCopyrightLength
+//============================================================================
+
+void Display::playLogoMovie( AsciiString movieName, Int minMovieLength, Int minCopyrightLength )
+{
+	
+	stopMovie();
+
+	m_videoStream = TheVideoPlayer->open( movieName );
+
+	if ( m_videoStream == NULL )
+	{
+		return;
+	}
+	
+	m_currentlyPlayingMovie = movieName;
+	m_movieHoldTime = minMovieLength;
+	m_copyrightHoldTime = minCopyrightLength;
+	m_elapsedMovieTime = Clock_Milliseconds();  // we're using time get time becuase legal want's actual "Seconds"
+	
+	// 2026-12-11 (G31b): a picture movie's pictures are 32-bit only, and createVideoBuffer gives the
+	// movies of a match 16 bits - Granger's Mirror Madness film played black into one
+	m_videoBuffer = NULL;
+	if ( m_videoStream->wantsTrueColour() && TheTrueColourVideoBufferMaker != NULL )
+		m_videoBuffer = TheTrueColourVideoBufferMaker();
+	if ( m_videoBuffer == NULL )
+		m_videoBuffer = createVideoBuffer();
+	if (	m_videoBuffer == NULL || 
+				!m_videoBuffer->allocate(	m_videoStream->width(), 
+													m_videoStream->height())
+		)
+	{
+		stopMovie();
+		return;
+	}
+	m_videoBuffer->setKeepsShape( m_videoStream->wantsTrueColour() );		// (G440) a film made as pictures: cut to the screen's shape
+	
+}
+
+//============================================================================
+// Display::playMovie
+//============================================================================
+
+void Display::playMovie( AsciiString movieName)
+{
+	
+	stopMovie();
+
+
+
+	m_videoStream = TheVideoPlayer->open( movieName );
+
+	if ( m_videoStream == NULL )
+	{
+		return;
+	}
+	
+	m_currentlyPlayingMovie = movieName;
+
+	// 2026-12-11 (G31b): a picture movie's pictures are 32-bit only, and createVideoBuffer gives the
+	// movies of a match 16 bits - Granger's Mirror Madness film played black into one
+	m_videoBuffer = NULL;
+	if ( m_videoStream->wantsTrueColour() && TheTrueColourVideoBufferMaker != NULL )
+		m_videoBuffer = TheTrueColourVideoBufferMaker();
+	if ( m_videoBuffer == NULL )
+		m_videoBuffer = createVideoBuffer();
+	if (	m_videoBuffer == NULL || 
+				!m_videoBuffer->allocate(	m_videoStream->width(), 
+													m_videoStream->height())
+		)
+	{
+		stopMovie();
+		return;
+	}
+	m_videoBuffer->setKeepsShape( m_videoStream->wantsTrueColour() );		// (G440) a film made as pictures: cut to the screen's shape
+	
+}
+
+//============================================================================
+// Display::stopMovie
+//============================================================================
+
+void Display::stopMovie( void )
+{
+	delete m_videoBuffer;
+	m_videoBuffer = NULL;
+
+	if ( m_videoStream )
+	{
+		m_videoStream->close();
+		m_videoStream = NULL;
+	}
+
+	if (!m_currentlyPlayingMovie.isEmpty()) {
+		//TheScriptEngine->notifyOfCompletedVideo(m_currentlyPlayingMovie); // Removing this sync-error cause MDC
+		m_currentlyPlayingMovie = AsciiString::TheEmptyString;
+	}
+	if(m_copyrightDisplayString)
+	{
+		TheDisplayStringManager->freeDisplayString(m_copyrightDisplayString);
+		m_copyrightDisplayString = NULL;
+	}
+	m_copyrightHoldTime = -1;
+	m_movieHoldTime = -1;
+}
+
+//============================================================================
+// Display::update
+//============================================================================
+
+void Display::update( void )
+{
+	if ( m_videoStream && m_videoBuffer )
+	{
+		if ( m_videoStream->isFrameReady())
+		{
+			m_videoStream->frameDecompress();
+			m_videoStream->frameRender( m_videoBuffer );
+			if( m_videoStream->frameIndex() != m_videoStream->frameCount() - 1)
+				m_videoStream->frameNext();
+			else if( m_copyrightHoldTime >= 0 ||m_movieHoldTime >= 0 )
+			{
+				if( m_elapsedCopywriteTime == 0 && m_elapsedCopywriteTime >= 0)
+				{
+					//display the copyrighttext;		
+					if(m_copyrightDisplayString)
+						m_copyrightDisplayString->deleteInstance();
+					m_copyrightDisplayString = TheDisplayStringManager->newDisplayString();
+					m_copyrightDisplayString->setText(TheGameText->fetch("GUI:EACopyright"));
+					if (TheGlobalLanguageData && TheGlobalLanguageData->m_copyrightFont.name.isNotEmpty())
+					{	FontDesc	*fontdesc=&TheGlobalLanguageData->m_copyrightFont;
+						m_copyrightDisplayString->setFont(TheFontLibrary->getFont(fontdesc->name,
+							TheGlobalLanguageData->adjustFontSize(fontdesc->size),
+							fontdesc->bold));	
+					}
+					else
+						m_copyrightDisplayString->setFont(TheFontLibrary->getFont("Courier", 
+						TheGlobalLanguageData->adjustFontSize(12), TRUE));	
+					m_elapsedCopywriteTime = Clock_Milliseconds();
+				}
+				if(m_movieHoldTime + m_elapsedMovieTime < Clock_Milliseconds() && 
+						m_copyrightHoldTime + m_elapsedCopywriteTime < Clock_Milliseconds())
+				{
+					m_movieHoldTime = -1;
+					m_elapsedMovieTime = 0;
+					m_elapsedCopywriteTime = 0;
+					m_copyrightHoldTime = -1;
+				}
+			}
+			else
+			{
+				stopMovie();
+			}
+		}
+	}
+}
+
+//============================================================================
+// Display::reset
+//============================================================================
+
+void Display::reset()
+{
+	//Remove letterbox border that may have been enabled by a script
+	m_letterBoxFadeLevel = 0;
+	m_letterBoxEnabled = FALSE;
+	stopMovie();
+	freeDeferred();
+
+	// Reset all views that need resetting
+	for( View *v = m_viewList; v; v = v->getNextView() )
+		v->reset();
+}
+
+//============================================================================
+// Display::isMoviePlaying
+//============================================================================
+
+Bool Display::isMoviePlaying(void)
+{
+	return m_videoStream != NULL && m_videoBuffer != NULL;
+}
+
+//============================================================================
+// Display::setDebugDisplayCallback
+//============================================================================
+
+void Display::setDebugDisplayCallback( DebugDisplayCallback *callback, void *userData )
+{
+	m_debugDisplayCallback = callback;
+	m_debugDisplayUserData = userData;
+}
+
+//============================================================================
+// Display::getDebugDisplayCallback
+//============================================================================
+
+Display::DebugDisplayCallback *Display::getDebugDisplayCallback()
+{
+	return m_debugDisplayCallback;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** (2026-12-04) Frosted Glass where nothing can read what is under the interface: each shape a
+	* plain backing in the glass's tint, a little more solid than the glass, with a faint rim. */
+//-------------------------------------------------------------------------------------------------
+void Display::drawGlass( const GlassPanel &panel )
+{
+	GlassLook look;
+	GlassLook_getFor( panel, panel.kind, &look );		// (G61) its own settings, or the HUD's
+	const Bool slab = panel.kind == GLASS_SLAB || panel.kind == GLASS_MENU;
+	Real alpha = panel.kind == GLASS_MENU ? 0.82f : ( slab ? 0.72f : 0.45f );
+	// with less of the dark layer the plain backing thins too, though never so far that writing on it is lost
+	if( panel.kind != GLASS_BUTTON && panel.kind != GLASS_ON )
+		alpha *= 0.45f + 0.55f * (Real)GlassPanel_darkLayer( panel ) / (Real)GLASS_SHARE_FULL;
+	Int red = REAL_TO_INT( look.tint[ 0 ] * 255.0f ), green = REAL_TO_INT( look.tint[ 1 ] * 255.0f ), blue = REAL_TO_INT( look.tint[ 2 ] * 255.0f );
+	// (2026-12-04 G4) a slab with its bar's own glass colour: the backing in that colour
+	if( slab && ( panel.colour >> 24 ) != 0 )
+	{
+		red = (Int)( ( panel.colour >> 16 ) & 0xFF );
+		green = (Int)( ( panel.colour >> 8 ) & 0xFF );
+		blue = (Int)( panel.colour & 0xFF );
+	}
+	const Color fill = GameMakeColor( red, green, blue, REAL_TO_INT( alpha * 255.0f ) );
+	const Color rim = panel.gold ? GameMakeColor( 240, 200, 112, 230 ) : GameMakeColor( 255, 255, 255, 60 );
+	for( Int i = 0; i < panel.shapes; ++i )
+	{
+		const GlassShape &s = panel.shape[ i ];
+		const Int x = REAL_TO_INT_FLOOR( s.x0 ), y = REAL_TO_INT_FLOOR( s.y0 );
+		const Int w = REAL_TO_INT_CEIL( s.x1 ) - x, h = REAL_TO_INT_CEIL( s.y1 ) - y;
+		if( w <= 0 || h <= 0 )
+			continue;
+		drawFillRect( x, y, w, h, fill );
+		if( panel.outline > 0.0f )
+			drawOpenRect( x, y, w, h, 1.0f, (Color)( panel.outlineColour | 0xFF000000u ) );
+		else if( slab || panel.gold )
+			drawOpenRect( x, y, w, h, 1.0f, rim );
+	}
+}

@@ -1,0 +1,941 @@
+/*
+**	Command & Conquer Generals Zero Hour(tm)
+**	Copyright 2025 Electronic Arts Inc.
+**
+**	This program is free software: you can redistribute it and/or modify
+**	it under the terms of the GNU General Public License as published by
+**	the Free Software Foundation, either version 3 of the License, or
+**	(at your option) any later version.
+**
+**	This program is distributed in the hope that it will be useful,
+**	but WITHOUT ANY WARRANTY; without even the implied warranty of
+**	MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+**	GNU General Public License for more details.
+**
+**	You should have received a copy of the GNU General Public License
+**	along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+// Modified 2025-2026 by Olcay Seygan for Zero Hour Reforged; see the git history.
+// Modified for Zero Hour Classic +, December 2026, by Criteria with Claude (AI by Anthropic)
+
+////////////////////////////////////////////////////////////////////////////////
+//																																						//
+//  (c) 2001-2003 Electronic Arts Inc.																				//
+//																																						//
+////////////////////////////////////////////////////////////////////////////////
+
+// SupplyTruckAIUpdate.cpp ////////////
+// Author: Graham Smallwood, February 2002
+// Desc:   State machine that controls when and with who a Truck docks
+
+#include "PreRTS.h"	// This must go first in EVERY cpp file int the GameEngine
+
+#include "Common/Player.h"
+#include "Common/ResourceGatheringManager.h"
+#include "Common/ThingTemplate.h"
+#include "GameLogic/GameLogic.h"
+#include "GameLogic/Object.h"
+#include "GameLogic/PartitionManager.h"
+#include "GameLogic/Module/SupplyTruckAIUpdate.h"
+#include "GameLogic/Module/SupplyCenterDockUpdate.h"
+#include "GameLogic/Module/SupplyWarehouseDockUpdate.h"
+#include "GameLogic/Module/WorkerAIUpdate.h"
+#include "GameNetwork/GameInfo.h"		// (G178) the rules generations
+
+#include "GameClient/Drawable.h"
+#include "GameClient/InGameUI.h"
+
+#ifdef _INTERNAL
+// for occasional debugging...
+//#pragma optimize("", off)
+//#pragma MESSAGE("************************************** WARNING, optimization disabled for debugging purposes")
+#endif
+
+#if defined(_DEBUG) || defined(_INTERNAL)
+#define NO_DEBUG_SUPPLY_STATE
+#endif
+
+#ifdef DEBUG_SUPPLY_STATE
+static const char* statenames[] =
+{
+	"ST_IDLE",						///< Not doing anything.  Should I autopilot?
+	"ST_BUSY",						///< Direct player involvement (move) has taken me off autopilot
+	"ST_WANTING",					///< Search for warehouse or center and dock with it
+	"ST_REGROUPING",			///< Wanting failed, so hang out at base until something changes.  Still on autopilot, but resting.
+	"ST_DOCKING"					///< Docking substates are running, wait for them to finish
+};
+#endif
+
+enum {
+	REGROUP_SUCCESS_DISTANCE_SQUARED = 225
+};
+
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+
+//-------------------------------------------------------------------------------------------------
+AIStateMachine* SupplyTruckAIUpdate::makeStateMachine()
+{
+	return newInstance(AIStateMachine)( getObject(), "SupplyTruckAIUpdateMachine");
+}
+
+//-------------------------------------------------------------------------------------------------
+SupplyTruckAIUpdate::SupplyTruckAIUpdate( Thing *thing, const ModuleData* moduleData ) : AIUpdateInterface( thing, moduleData )
+{
+	m_supplyTruckStateMachine = NULL;
+	m_preferredDock = INVALID_ID;
+	m_numberBoxes = 0;
+	m_forcePending = FALSE;
+	m_forcedBusyPending = FALSE;
+	m_dockActionEndFrame = 0;
+	m_supplyTruckStateMachine = newInstance(SupplyTruckStateMachine)( getObject() );
+	m_supplyTruckStateMachine->initDefaultState();
+	
+	m_suppliesDepletedVoice = getSupplyTruckAIUpdateModuleData()->m_suppliesDepletedVoice;
+
+} 
+
+//-------------------------------------------------------------------------------------------------
+SupplyTruckAIUpdate::~SupplyTruckAIUpdate( void )
+{
+	m_supplyTruckStateMachine->deleteInstance();
+} 
+
+
+//-------------------------------------------------------------------------------------------------
+UpdateSleepTime SupplyTruckAIUpdate::update( void )
+{
+
+	StateReturnType stRet = m_supplyTruckStateMachine->updateStateMachine();
+
+	UpdateSleepTime mine = IS_STATE_SLEEP(stRet) ? UPDATE_SLEEP(GET_STATE_SLEEP_FRAMES(stRet)) : UPDATE_SLEEP_NONE;
+
+	// extend
+	UpdateSleepTime ret = AIUpdateInterface::update();
+	return (mine < ret) ? mine : ret;
+}
+
+//-------------------------------------------------------------------------------------------------
+Bool SupplyTruckAIUpdate::isCurrentlyFerryingSupplies() const
+{
+	if (m_supplyTruckStateMachine)
+	{
+		switch (m_supplyTruckStateMachine->getCurrentStateID())
+		{
+			case ST_IDLE:
+			case ST_BUSY:
+			case ST_REGROUPING:
+				return false;
+			case ST_WANTING:
+			case ST_DOCKING:
+				return true;
+		}
+	}
+	return false;
+}
+
+//-------------------------------------------------------------------------------------------------
+Bool SupplyTruckAIUpdate::isAvailableForSupplying() const 
+{ 
+	return true;
+}
+
+//-------------------------------------------------------------------------------------------------
+Bool SupplyTruckAIUpdate::loseOneBox()
+{
+	if( m_numberBoxes == 0 )
+		return FALSE;
+	--m_numberBoxes;
+
+	Drawable *draw = getObject()->getDrawable();
+	if( draw )
+	{
+		draw->updateDrawableSupplyStatus( getSupplyTruckAIUpdateModuleData()->m_maxBoxesData, m_numberBoxes );
+	}
+
+	return TRUE;
+}
+
+//-------------------------------------------------------------------------------------------------
+Bool SupplyTruckAIUpdate::gainOneBox( Int remainingStock )
+{
+	if( getSupplyTruckAIUpdateModuleData() && m_numberBoxes >= getSupplyTruckAIUpdateModuleData()->m_maxBoxesData )
+		return FALSE;
+	++m_numberBoxes;
+
+
+	//if I just took the last box, 
+	//i will announce that this supply source is now empty
+	if (remainingStock == 0)
+	{
+		Object* bestWarehouse = getObject()->getControllingPlayer()->getResourceGatheringManager()->findBestSupplyWarehouse( getObject() );
+		
+		Bool playDepleted = FALSE;
+		if ( bestWarehouse )
+		{
+			//figure out whether the best one is considerably far from the previous one (current position)
+			Coord3D delta = *getObject()->getPosition();
+			delta.sub( bestWarehouse->getPosition() ); 
+			if ( delta.length() > getWarehouseScanDistance()/4)
+			playDepleted = TRUE;
+		}
+		else
+			playDepleted = TRUE;
+
+		if (playDepleted && m_suppliesDepletedVoice.getEventName().isEmpty() == false
+			&& getObject()->getControllingPlayer()->getResourceGatheringManager()->claimSuppliesDepletedVoice())
+		{
+			m_suppliesDepletedVoice.setObjectID(getObject()->getID());
+			m_suppliesDepletedVoice.setPlayingHandle(TheAudio->addAudioEvent(&m_suppliesDepletedVoice));
+		}
+	}
+
+	Drawable *draw = getObject()->getDrawable();
+	if( draw )
+	{
+		draw->updateDrawableSupplyStatus( getSupplyTruckAIUpdateModuleData()->m_maxBoxesData, m_numberBoxes );
+	}
+
+	return TRUE;
+}
+
+//----------------------------------------------------------------------------------------
+void SupplyTruckAIUpdate::privateIdle(CommandSourceType cmdSource)
+{
+	// If the user gives a stop command, I have to turn off autopilot
+	if( cmdSource == CMD_FROM_PLAYER )
+		setForceBusyState(TRUE);
+
+	AIUpdateInterface::privateIdle(cmdSource);
+}
+
+//----------------------------------------------------------------------------------------
+void SupplyTruckAIUpdate::privateDock( Object *dock, CommandSourceType cmdSource )
+{
+	AIUpdateInterface::privateDock( dock, cmdSource );
+
+	// If this is a command from a player, I will remember this as my favorite dock to override
+	// ResourceManager searches.
+	if ((cmdSource == CMD_FROM_PLAYER) && dock)
+	{
+		// Please note, there is not a separate Warehouse and Center memory by Design.  Because
+		// we lack a UI way to click Warehouse and drag to center to set up a specific path, the
+		// practical realization has been made that you do not want separate memory.
+		m_preferredDock = dock->getID();
+	}
+}
+
+//----------------------------------------------------------------------------------------
+UnsignedInt SupplyTruckAIUpdate::getActionDelayForDock( Object *dock )
+{
+	// Decide whether to use my Center or Warehouse delay time
+	static const NameKeyType key_warehouseUpdate = NAMEKEY("SupplyWarehouseDockUpdate");
+	SupplyWarehouseDockUpdate *warehouseModule = (SupplyWarehouseDockUpdate*) dock->findUpdateModule( key_warehouseUpdate );
+	if (warehouseModule) {
+		// One action moves the whole load, so the wait is the whole load's worth of action delay.
+		// Never sooner after the last docking than a walk could have been: see supplyDockLegDelay.
+		return supplyDockLegDelay( supplyWarehouseActionDelay( getSupplyTruckAIUpdateModuleData()->m_warehouseDelay,
+																			 warehouseModule->getBoxesStored(), m_numberBoxes, getMaxBoxes() ),
+															 TheGameLogic->getFrame(), m_dockActionEndFrame );
+	}
+	static const NameKeyType key_centerUpdate = NAMEKEY("SupplyCenterDockUpdate");
+	SupplyCenterDockUpdate *centerModule = (SupplyCenterDockUpdate*) dock->findUpdateModule( key_centerUpdate );
+	if (centerModule) {
+		return supplyDockLegDelay( getSupplyTruckAIUpdateModuleData()->m_centerDelay, TheGameLogic->getFrame(), m_dockActionEndFrame );
+	}
+
+	return 0;
+}
+
+//----------------------------------------------------------------------------------------
+void SupplyTruckAIUpdate::noteDockActionWindow( UnsignedInt frames )
+{
+	m_dockActionEndFrame = TheGameLogic->getFrame() + frames;
+}
+
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+Real SupplyTruckAIUpdate::getWarehouseScanDistance() const
+{
+	// The computer's reach, for everybody, as in WorkerAIUpdate::getWarehouseScanDistance.
+	return 2 * getSupplyTruckAIUpdateModuleData()->m_warehouseScanDistance;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** A player's order ends the forced trip back to supply duty that a supply center gives a fresh
+	* truck. */
+//-------------------------------------------------------------------------------------------------
+void SupplyTruckAIUpdate::aiDoCommand(const AICommandParms* parms)
+{
+	if (parms->m_cmdSource == CMD_FROM_PLAYER)
+	{
+		setForceWantingState(FALSE);
+	}
+
+	AIUpdateInterface::aiDoCommand(parms);
+}
+
+// ------------------------------------------------------------------------------------------------
+/** CRC */
+// ------------------------------------------------------------------------------------------------
+void SupplyTruckAIUpdate::crc( Xfer *xfer )
+{
+	// extend base class
+	AIUpdateInterface::crc(xfer);
+}  // end crc
+
+// ------------------------------------------------------------------------------------------------
+/** Xfer method
+	* Version Info:
+	* 1: Initial version
+	* 2: The dock action window, which now times the shortest leg between two supply dockings
+	* 3: Only the window's end; its start fed nothing but a progress bar */
+// ------------------------------------------------------------------------------------------------
+void SupplyTruckAIUpdate::xfer( Xfer *xfer )
+{
+  XferVersion currentVersion = 4;	// 4: 2026-11-20: a busy order waiting for the next pass
+  XferVersion version = currentVersion;
+  xfer->xferVersion( &version, currentVersion );
+ 
+ // extend base class
+	AIUpdateInterface::xfer(xfer);
+
+	xfer->xferSnapshot(m_supplyTruckStateMachine);
+	xfer->xferObjectID(&m_preferredDock);
+	xfer->xferInt(&m_numberBoxes);
+	xfer->xferBool(&m_forcePending);
+	if( version == 2 )
+	{
+		UnsignedInt startFrame = 0;
+		xfer->xferUnsignedInt(&startFrame);
+	}
+	if( version >= 2 )
+		xfer->xferUnsignedInt(&m_dockActionEndFrame);
+
+	// 2026-11-20: a busy order waiting for the next pass, so a replay that jumps to a saved moment plays on exactly as the match did
+	if( version >= 4 )
+	{
+		xfer->xferBool( &m_forcedBusyPending );
+	}
+
+}  // end xfer
+
+// ------------------------------------------------------------------------------------------------
+/** Load post process */
+// ------------------------------------------------------------------------------------------------
+void SupplyTruckAIUpdate::loadPostProcess( void )
+{
+ // extend base class
+	AIUpdateInterface::loadPostProcess();
+}  // end loadPostProcess
+
+//----------------------------------------------------------------------------------------
+//----------------------------------------------------------------------------------------
+//----------------------------------------------------------------------------------------
+//----------------------------------------------------------------------------------------
+
+class SupplyTruckBusyState :  public State
+{
+	MEMORY_POOL_GLUE_WITH_USERLOOKUP_CREATE(SupplyTruckBusyState, "SupplyTruckBusyState")		
+protected:
+	// snapshot interface STUBBED.
+	virtual void crc( Xfer *xfer ){};
+	virtual void xfer( Xfer *xfer ){};
+	virtual void loadPostProcess(){};
+
+public:
+	SupplyTruckBusyState( StateMachine *machine ) : State( machine, "SupplyTruckBusyState" ) { }
+	virtual StateReturnType onEnter() 
+	{ 
+		if( getMachineOwner() && getMachineOwner()->getAI() )
+		{
+			// Have to check, since constructor sets a state.  Phhbbt. Constructor = set up, init = do first thing.
+			SupplyTruckAIInterface *update = getMachineOwner()->getAI()->getSupplyTruckAIInterface();
+			if( update )
+			{
+				// Turn off the Busy latch when we make it to Busy
+				update->setForceBusyState( FALSE );
+			}
+		}
+
+#ifdef DEBUG_SUPPLY_STATE
+TheInGameUI->DEBUG_addFloatingText("entering busy state", getMachineOwner()->getPosition(), GameMakeColor(255, 0, 0, 255));
+#endif
+		return STATE_CONTINUE; 
+	}	
+	virtual StateReturnType update() 
+	{ 
+		return STATE_CONTINUE; 
+	}
+	virtual void onExit(StateExitType status)
+	{
+#ifdef DEBUG_SUPPLY_STATE
+TheInGameUI->DEBUG_addFloatingText("exiting busy state", getMachineOwner()->getPosition(), GameMakeColor(255, 0, 0, 255));
+#endif
+	}
+
+};
+EMPTY_DTOR(SupplyTruckBusyState)
+
+//-----------------------------------------------------------------------------------------------------------
+class SupplyTruckIdleState :  public State
+{
+	MEMORY_POOL_GLUE_WITH_USERLOOKUP_CREATE(SupplyTruckIdleState, "SupplyTruckIdleState")		
+protected:
+	// snapshot interface STUBBED.
+	virtual void crc( Xfer *xfer ){};
+	virtual void xfer( Xfer *xfer ){};
+	virtual void loadPostProcess(){};
+
+public:
+	SupplyTruckIdleState( StateMachine *machine ) : State( machine, "SupplyTruckIdleState" ) { }
+	virtual StateReturnType onEnter();
+	virtual StateReturnType update() 
+	{ 
+		return STATE_CONTINUE; 
+	}
+	virtual void onExit(StateExitType status)
+	{
+#ifdef DEBUG_SUPPLY_STATE
+TheInGameUI->DEBUG_addFloatingText("exiting idle state", getMachineOwner()->getPosition(), GameMakeColor(255, 0, 0, 255));
+#endif
+	}
+
+};
+EMPTY_DTOR(SupplyTruckIdleState)
+
+StateReturnType SupplyTruckIdleState::onEnter() 
+{ 
+#ifdef DEBUG_SUPPLY_STATE
+TheInGameUI->DEBUG_addFloatingText("entering idle state", getMachineOwner()->getPosition(), GameMakeColor(255, 0, 0, 255));
+#endif
+ 
+ 	Object *owner = getMachineOwner();
+ 	if (owner != NULL) {
+ 		AIUpdateInterface * ownerAI = owner->getAIUpdateInterface();
+ 		if (ownerAI != NULL) {
+ 			// This is to get idle workers to always show up on the
+ 			// "idle worker button."
+ 			// Basically if you have a worker interface, and we are entering
+ 			// the idle state for the supply truck, we let the worker interface
+ 			// know so it can decide which idle state it wants us to actually
+ 			// be in from its perspective.
+ 			WorkerAIInterface *workerAI = ownerAI->getWorkerAIInterface();
+ 			if (workerAI != NULL) {
+ 				workerAI->exitingSupplyTruckState();
+ 			}
+ 		}
+ 	}
+
+	return STATE_CONTINUE; 
+}	
+
+
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+
+//-------------------------------------------------------------------------------------------------
+SupplyTruckStateMachine::SupplyTruckStateMachine( Object *owner ) : StateMachine( owner, "SupplyTruckStateMachine" )
+{
+	static const StateConditionInfo busyConditions[] = 
+	{
+		StateConditionInfo(ownerIdle, ST_IDLE, NULL),
+		StateConditionInfo(ownerDocking, ST_DOCKING, NULL),
+		StateConditionInfo(NULL, NULL, NULL)	// keep last
+	};
+
+	static const StateConditionInfo idleConditions[] = 
+	{
+		StateConditionInfo(isForcedIntoBusyState, ST_BUSY, NULL),
+		StateConditionInfo(isForcedIntoWantingState, ST_WANTING, NULL),
+		StateConditionInfo(ownerDocking, ST_DOCKING, NULL),
+		StateConditionInfo(ownerNotDockingOrIdle, ST_BUSY, NULL),
+		StateConditionInfo(NULL, NULL, NULL)	// keep last
+	};
+
+	static const StateConditionInfo wantingConditions[] = 
+	{
+		StateConditionInfo(ownerDocking, ST_DOCKING, NULL),
+		StateConditionInfo(ownerNotDockingOrIdle, ST_BUSY, NULL),
+		StateConditionInfo(NULL, NULL, NULL)	// keep last
+	};
+
+	static const StateConditionInfo regroupingConditions[] = 
+	{
+		StateConditionInfo(ownerPlayerCommanded, ST_BUSY, NULL),
+		StateConditionInfo(NULL, NULL, NULL)	// keep last
+	};
+
+	static const StateConditionInfo dockingConditions[] = 
+	{
+		StateConditionInfo(isForcedIntoBusyState, ST_BUSY, NULL),
+		StateConditionInfo(ownerAvailableForSupplying, ST_WANTING, NULL),
+		StateConditionInfo(ownerNotDockingOrIdle, ST_BUSY, NULL),
+		StateConditionInfo(NULL, NULL, NULL)	// keep last
+	};
+
+	// order matters: first state is the default state.
+	defineState( ST_BUSY,							newInstance(SupplyTruckBusyState)( this ),												ST_BUSY,		ST_BUSY,					busyConditions );
+	defineState( ST_IDLE,							newInstance(SupplyTruckIdleState)( this ),												ST_BUSY,		ST_BUSY,					idleConditions );
+	defineState( ST_WANTING,					newInstance(SupplyTruckWantsToPickUpOrDeliverBoxesState)( this ),	ST_BUSY,		ST_REGROUPING,		wantingConditions );
+	defineState( ST_REGROUPING,				newInstance(RegroupingState)( this ),															ST_WANTING, ST_BUSY,					regroupingConditions );
+	defineState( ST_DOCKING,					newInstance(DockingState)( this ),																ST_BUSY,		ST_BUSY,					dockingConditions );
+}
+
+//-------------------------------------------------------------------------------------------------
+SupplyTruckStateMachine::~SupplyTruckStateMachine()
+{
+}
+
+// ------------------------------------------------------------------------------------------------
+/** CRC */
+// ------------------------------------------------------------------------------------------------
+void SupplyTruckStateMachine::crc( Xfer *xfer )
+{
+	StateMachine::crc(xfer);
+}  // end crc
+
+// ------------------------------------------------------------------------------------------------
+/** Xfer Method */
+// ------------------------------------------------------------------------------------------------
+void SupplyTruckStateMachine::xfer( Xfer *xfer )
+{
+	XferVersion cv = 1;	
+	XferVersion v = cv; 
+	xfer->xferVersion( &v, cv );
+
+	StateMachine::xfer(xfer);
+}  // end xfer
+
+// ------------------------------------------------------------------------------------------------
+/** Load post process */
+// ------------------------------------------------------------------------------------------------
+void SupplyTruckStateMachine::loadPostProcess( void )
+{
+	StateMachine::loadPostProcess();
+}  // end loadPostProcess
+
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+
+//-------------------------------------------------------------------------------------------------
+StateReturnType SupplyTruckWantsToPickUpOrDeliverBoxesState::onEnter()
+{
+#ifdef DEBUG_SUPPLY_STATE
+TheInGameUI->DEBUG_addFloatingText("entering wanting state", getMachineOwner()->getPosition(), GameMakeColor(255, 0, 0, 255));
+#endif
+	Object *owner = getMachineOwner();
+	SupplyTruckAIInterface *update = owner->getAIUpdateInterface()->getSupplyTruckAIInterface();
+	if( !update )
+	{
+		return STATE_FAILURE;
+	}
+
+	// We can only force Wanting for one go at Wanting.  It could fail and we would be stuck forever.
+	// So a force means one try at the wanting state, then back to normal.
+	update->setForceWantingState(false);
+
+	return STATE_CONTINUE;
+}
+
+//-------------------------------------------------------------------------------------------------
+void SupplyTruckWantsToPickUpOrDeliverBoxesState::onExit(StateExitType status)
+{
+#ifdef DEBUG_SUPPLY_STATE
+TheInGameUI->DEBUG_addFloatingText("exiting wanting state", getMachineOwner()->getPosition(), GameMakeColor(255, 0, 0, 255));
+#endif
+}
+
+//-------------------------------------------------------------------------------------------------
+/// (G174) logging only: how many gatherers ask for a dock a tick, and who asks again and again
+static void noteBoxesWanted( const Object *owner, Bool hasBoxes, Bool found )
+{
+#ifdef DEBUG_LOGGING
+	static UnsignedInt s_told = 0, s_first = 0, s_asked[ 2 ][ 2 ] = { { 0 } };
+	static std::map< ObjectID, UnsignedInt > s_who;
+	const UnsignedInt now = TheGameLogic->getFrame();
+	if( now < s_told )
+		s_told = 0;
+	if( s_first == 0 || now < s_first )
+		s_first = now;
+	++s_asked[ hasBoxes ? 1 : 0 ][ found ? 1 : 0 ];
+	++s_who[ owner->getID() ];
+	if( now < s_told + 900 )
+		return;
+	const Real ticks = (Real)max( now - s_first, 1u );
+	char line[ 700 ];
+	Int used = 0;
+	line[ 0 ] = 0;
+	const size_t count = s_who.size();
+	for( Int n = 0; n < 8 && !s_who.empty() && used < (Int)sizeof( line ) - 96; ++n )
+	{
+		std::map< ObjectID, UnsignedInt >::iterator most = s_who.begin();
+		for( std::map< ObjectID, UnsignedInt >::iterator it = s_who.begin(); it != s_who.end(); ++it )
+			if( it->second > most->second )
+				most = it;
+		const Object *who = TheGameLogic->findObjectByID( most->first );
+		used += snprintf( line + used, sizeof( line ) - used, "%s%.40s %u: %u", used ? ", " : "", who ? who->getTemplate()->getName().str() : "(gone)",
+			(UnsignedInt)most->first, most->second );
+		s_who.erase( most );
+	}
+	DEBUG_LOG(( "BOXES WANTED frame %u: a tick %.2f with boxes for a center (%.2f more found none), %.2f without for a warehouse (%.2f found none); %u gatherers, the most often: %s\n",
+		now, s_asked[ 1 ][ 1 ] / ticks, s_asked[ 1 ][ 0 ] / ticks, s_asked[ 0 ][ 1 ] / ticks, s_asked[ 0 ][ 0 ] / ticks, (UnsignedInt)count, line ));
+	s_told = s_first = now;
+	s_who.clear();
+	memset( s_asked, 0, sizeof( s_asked ) );
+#endif
+}
+
+StateReturnType SupplyTruckWantsToPickUpOrDeliverBoxesState::update()
+{
+	Object* owner = getMachineOwner();
+	AIUpdateInterface* ownerAI = owner->getAIUpdateInterface();
+	if (!ownerAI)
+		return STATE_FAILURE;
+
+	Player* ownerPlayer = owner->getControllingPlayer();
+	ResourceGatheringManager *manager = ownerPlayer->getResourceGatheringManager();
+
+	SupplyTruckAIInterface* update = ownerAI->getSupplyTruckAIInterface();
+	if (!update)
+		return STATE_FAILURE;
+
+	if (!update->isAvailableForSupplying())
+	{
+		DEBUG_CRASH(("SupplyTruckWantsToPickUpOrDeliverBoxesState: isAvailableForSupplying==false; should not get here"));
+		return STATE_FAILURE;
+	}
+
+	//
+	// We came here because the docking that sent us had ended and the truck stood idle.  The machine
+	// runs this update before it checks its transitions, so an order the player gave on the frame we
+	// arrived is already running, and docking now would throw it away: the truck that was told to go
+	// somewhere else as it pulled off the dock drove back to the supplies instead.  Busy is where the
+	// same order lands a frame earlier, through ownerNotDockingOrIdle.
+	//
+	if (!ownerAI->isIdle() && ownerAI->getLastCommandSource() != CMD_FROM_AI)
+		return STATE_SUCCESS;
+
+	/* (G178, rules generation 50) A gatherer whose player has no center left, or no warehouse in reach, went over all of them on every
+		 other tick, for as long as that stayed so: four of them a tick late in a big match, an eighth of a millisecond.  It looks
+		 again after half a second. */
+	const UnsignedInt now = TheGameLogic->getFrame();
+	const Bool waits = TheGameLogic->getRulesGeneration() >= RULES_GENERATION_G164;
+	if( waits && now < m_askAgainFrame )
+		return STATE_CONTINUE;
+
+	Int numBoxes = update->getNumberBoxes();
+	if (numBoxes > 0)
+	{
+		// want a center.
+		Object *bestCenter = manager->findBestSupplyCenter( owner );
+		noteBoxesWanted( owner, TRUE, bestCenter != NULL );
+		if( bestCenter )
+		{
+			ownerAI->aiDock( bestCenter, CMD_FROM_AI );
+			return STATE_SUCCESS;
+		}
+	}
+	else
+	{
+		// want a warehouse.
+		Object* bestWarehouse = manager->findBestSupplyWarehouse( owner );
+		noteBoxesWanted( owner, FALSE, bestWarehouse != NULL );
+		if( bestWarehouse )
+		{
+			ownerAI->aiDock( bestWarehouse, CMD_FROM_AI );
+			return STATE_SUCCESS;
+		}
+	}
+	if( waits )
+		m_askAgainFrame = now + LOGICFRAMES_PER_SECOND / 2;
+	return STATE_FAILURE;// we aren't going to wait right here, we will go back to base and wait for
+	// wanting to succeed some place safe.
+}
+
+//-------------------------------------------------------------------------------------------------
+StateReturnType RegroupingState::onEnter()
+{
+#ifdef DEBUG_SUPPLY_STATE
+TheInGameUI->DEBUG_addFloatingText("entering regrouping state", getMachineOwner()->getPosition(), GameMakeColor(255, 0, 0, 255));
+#endif
+	// I have failed to find a dock, so my first choice is to go hang out at a Supply Center (I may have
+	// failed to find a Warehouse).  My second choices is to go to a ConYard.  My last choice is just to 
+	// go to a friendly building.
+
+	Object* owner = getMachineOwner();
+	AIUpdateInterface* ownerAI = owner->getAIUpdateInterface();
+	Player* ownerPlayer = owner->getControllingPlayer();
+	if( !ownerPlayer || !ownerAI )
+		return STATE_FAILURE;
+
+	ownerAI->ignoreObstacle( NULL );
+	SupplyTruckAIInterface *update = owner->getAIUpdateInterface()->getSupplyTruckAIInterface();
+	if( !update )
+	{
+		return STATE_FAILURE;
+	}
+
+	Object *destinationObject = NULL;
+	
+	KindOfMaskType kindof;
+	KindOfMaskType kindofnot;
+	kindof.set(KINDOF_CASH_GENERATOR);
+	kindofnot.clear();
+	// can't do best supply center of the player's resource brain, because that adds canTransfer checks.
+	destinationObject = ownerPlayer->findClosestByKindOf( owner, kindof, kindofnot );
+	if( !destinationObject )
+	{
+		kindof.clear();
+		kindof.set(KINDOF_COMMANDCENTER);
+		kindofnot.clear();
+		destinationObject = ownerPlayer->findClosestByKindOf( owner, kindof, kindofnot );
+	}
+	if( !destinationObject )
+	{
+		kindof.clear();
+		kindof.set( KINDOF_STRUCTURE );
+		kindofnot.clear();
+		destinationObject = ownerPlayer->findClosestByKindOf( owner, kindof, kindofnot );
+	}
+	if( !destinationObject )
+	{
+		return STATE_FAILURE;
+	}
+
+	if( ThePartitionManager->getDistanceSquared(owner, destinationObject, FROM_BOUNDINGSPHERE_2D) < REGROUP_SUCCESS_DISTANCE_SQUARED )
+		return STATE_CONTINUE; // Don't say Success so we don't spin the machine.  After one update we'll go back.
+	
+	Coord3D destination;
+	FindPositionOptions fpOptions;
+	fpOptions.minRadius = 0.0f;
+	fpOptions.maxRadius = 100.0f;
+
+	if( ! ThePartitionManager->findPositionAround( destinationObject->getPosition(), &fpOptions, &destination ) )
+		return STATE_FAILURE;
+
+	ownerAI->aiMoveToPosition( &destination, CMD_FROM_AI );
+	return STATE_CONTINUE;// Remember to say continue when you change ai command inside a state
+}
+
+//-------------------------------------------------------------------------------------------------
+StateReturnType RegroupingState::update()
+{
+	Object *owner = getMachineOwner();
+
+	if( owner->getAI()->isIdle() )
+		return STATE_SUCCESS; // Once we have regrouped, chill with the regrouping.  We will succeed to Wanting, which can handle Busy.
+
+	return STATE_CONTINUE;
+}
+
+//-------------------------------------------------------------------------------------------------
+void RegroupingState::onExit(StateExitType status)
+{
+#ifdef DEBUG_SUPPLY_STATE
+	TheInGameUI->DEBUG_addFloatingText("exiting regroup state", getMachineOwner()->getPosition(), GameMakeColor(255, 0, 0, 255));
+#endif
+}
+
+
+//-------------------------------------------------------------------------------------------------
+StateReturnType DockingState::onEnter()
+{
+#ifdef DEBUG_SUPPLY_STATE
+TheInGameUI->DEBUG_addFloatingText("entering docking state", getMachineOwner()->getPosition(), GameMakeColor(255, 0, 0, 255));
+#endif
+	Object *owner = getMachineOwner();
+	SupplyTruckAIInterface *update = owner->getAIUpdateInterface()->getSupplyTruckAIInterface();
+	if( !update )
+	{
+		return STATE_FAILURE;
+	}
+
+	// after we dock the first time, we clear this, and then follow our normal state machine path
+	update->setForceWantingState(false);
+
+	return STATE_CONTINUE;
+}
+
+//-------------------------------------------------------------------------------------------------
+StateReturnType DockingState::update()
+{
+	return STATE_CONTINUE;
+}
+
+//-------------------------------------------------------------------------------------------------
+void DockingState::onExit(StateExitType status)
+{
+#ifdef DEBUG_SUPPLY_STATE
+TheInGameUI->DEBUG_addFloatingText("exiting docking state", getMachineOwner()->getPosition(), GameMakeColor(255, 0, 0, 255));
+#endif
+}
+
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+
+//-------------------------------------------------------------------------------------------------
+/* static */ Bool SupplyTruckStateMachine::isForcedIntoWantingState( State *thisState, void* userData )
+{
+	Object *owner = thisState->getMachineOwner();
+	AIUpdateInterface *ai = owner->getAIUpdateInterface();
+	if( !ai )
+		return false;
+	SupplyTruckAIInterface *update = ai->getSupplyTruckAIInterface();
+	if( !update )
+		return false;
+
+	if (update->isForcedIntoWantingState())
+	{
+#ifdef DEBUG_SUPPLY_STATE
+AsciiString tmp;
+tmp.format("isForcedIntoWantingState returns true (%s)",statenames[thisState->getID()]);
+TheInGameUI->DEBUG_addFloatingText(tmp, owner->getPosition(), GameMakeColor(255, 0, 0, 255));
+#endif
+		return true;
+	}
+
+	return false;
+}
+
+//-------------------------------------------------------------------------------------------------
+/* static */ Bool SupplyTruckStateMachine::isForcedIntoBusyState( State *thisState, void* userData )
+{
+	Object *owner = thisState->getMachineOwner();
+	AIUpdateInterface *ai = owner->getAIUpdateInterface();
+	if( !ai )
+		return false;
+	SupplyTruckAIInterface *update = ai->getSupplyTruckAIInterface();
+	if( !update )
+		return false;
+
+	if (update->isForcedIntoBusyState())
+	{
+#ifdef DEBUG_SUPPLY_STATE
+AsciiString tmp;
+tmp.format("isForcedIntoBusytate returns true (%s)",statenames[thisState->getID()]);
+TheInGameUI->DEBUG_addFloatingText(tmp, owner->getPosition(), GameMakeColor(255, 0, 0, 255));
+#endif
+		return true;
+	}
+
+	return false;
+}
+
+//-------------------------------------------------------------------------------------------------
+/* static */ Bool SupplyTruckStateMachine::ownerDocking( State *thisState, void* userData )
+{
+	Object *owner = thisState->getMachineOwner();
+	AIUpdateInterface *ai = owner->getAIUpdateInterface();
+	if( !ai )
+		return false;
+
+	AIStateType masterState = ai->getAIStateType();
+
+	if (masterState == AI_DOCK)
+	{
+#ifdef DEBUG_SUPPLY_STATE
+AsciiString tmp;
+tmp.format("ownerDocking returns true (%s)",statenames[thisState->getID()]);
+TheInGameUI->DEBUG_addFloatingText(tmp, owner->getPosition(), GameMakeColor(255, 0, 0, 255));
+#endif
+		return true;
+	}
+
+	return false;
+}
+
+//-------------------------------------------------------------------------------------------------
+/* static */ Bool SupplyTruckStateMachine::ownerPlayerCommanded( State *thisState, void* userData )
+{
+	Object *owner = thisState->getMachineOwner();
+	AIUpdateInterface *ai = owner->getAIUpdateInterface();
+	if( !ai )
+		return false;
+
+	if( ai->getLastCommandSource() == CMD_FROM_PLAYER )
+	{
+#ifdef DEBUG_SUPPLY_STATE
+AsciiString tmp;
+tmp.format("ownerPlayerCommanded returns true (%s)",statenames[thisState->getID()]);
+TheInGameUI->DEBUG_addFloatingText(tmp, owner->getPosition(), GameMakeColor(255, 0, 0, 255));
+#endif
+		return true;
+	}
+
+	return false;
+}
+
+//-------------------------------------------------------------------------------------------------
+/* static */ Bool SupplyTruckStateMachine::ownerIdle( State *thisState, void* userData )
+{
+	Object *owner = thisState->getMachineOwner();
+	AIUpdateInterface *ai = owner->getAIUpdateInterface();
+	if( !ai )
+		return false;
+
+	if (ai->isIdle())
+	{
+#ifdef DEBUG_SUPPLY_STATE
+AsciiString tmp;
+tmp.format("ownerIdle returns true (%s)",statenames[thisState->getID()]);
+TheInGameUI->DEBUG_addFloatingText(tmp, owner->getPosition(), GameMakeColor(255, 0, 0, 255));
+#endif
+		return true;
+	}
+
+	return false;
+}
+
+//-------------------------------------------------------------------------------------------------
+/* static */ Bool SupplyTruckStateMachine::ownerAvailableForSupplying( State *thisState, void* userData )
+{
+	Object *owner = thisState->getMachineOwner();
+	AIUpdateInterface *ai = owner->getAIUpdateInterface();
+	if( !ai )
+		return false;
+	SupplyTruckAIInterface *update = ai->getSupplyTruckAIInterface();
+	if( !update )
+		return false;
+
+	if (update->isAvailableForSupplying() && ai->isIdle())
+	{
+#ifdef DEBUG_SUPPLY_STATE
+AsciiString tmp;
+tmp.format("ownerAvailableForSupplying returns true (%s)",statenames[thisState->getID()]);
+TheInGameUI->DEBUG_addFloatingText(tmp, owner->getPosition(), GameMakeColor(255, 0, 0, 255));
+#endif
+		return true;
+	}
+
+	return false;
+}
+
+//-------------------------------------------------------------------------------------------------
+/* static */ Bool SupplyTruckStateMachine::ownerNotDockingOrIdle( State *thisState, void* userData )
+{
+	Object *owner = thisState->getMachineOwner();
+	AIUpdateInterface *ai = owner->getAIUpdateInterface();
+	if( !ai )
+		return false;
+
+	if (!ai->isIdle() && ai->getAIStateType() != AI_DOCK)
+	{
+#ifdef DEBUG_SUPPLY_STATE
+AsciiString tmp;
+tmp.format("ownerNotDockingOrIdle returns true (%s)",statenames[thisState->getID()]);
+TheInGameUI->DEBUG_addFloatingText(tmp, owner->getPosition(), GameMakeColor(255, 0, 0, 255));
+#endif
+		return true;
+	}
+
+	return false;
+}
+

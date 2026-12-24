@@ -1,0 +1,206 @@
+/*
+**	Command & Conquer Generals Zero Hour(tm)
+**	Copyright 2025 Electronic Arts Inc.
+**
+**	This program is free software: you can redistribute it and/or modify
+**	it under the terms of the GNU General Public License as published by
+**	the Free Software Foundation, either version 3 of the License, or
+**	(at your option) any later version.
+**
+**	This program is distributed in the hope that it will be useful,
+**	but WITHOUT ANY WARRANTY; without even the implied warranty of
+**	MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+**	GNU General Public License for more details.
+**
+**	You should have received a copy of the GNU General Public License
+**	along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+// Modified for Zero Hour Classic +, December 2026, by Criteria with Claude (AI by Anthropic)
+
+/*
+** The Direct3D 11 copy of a vertex or index buffer, and the heap block both copies are written
+** through.
+**
+** A D3D9 buffer is created write-only, so nothing can read back what the engine put in it and there
+** is no way to build the D3D11 copy after the fact.  The twin solves that by moving the write: when
+** one exists, a lock hands out the twin's own heap block rather than the D3D9 pointer, and the
+** unlock writes that range into both buffers.  The D3D9 side is byte for byte what it was without
+** the twin, so a -dx11 run draws the same frame it would have drawn; the difference is that the
+** D3D11 buffer now holds the same bytes and a draw can go through the backend.
+**
+** Nothing here asks whether Direct3D 11 is running.  The device and its context arrive as
+** arguments, which keeps the file testable against an offscreen device; dx11runtime answers null
+** for the buffers on an ordinary run, and every caller carries that null through to the old path.
+*/
+
+#ifndef DX11TWIN_H
+#define DX11TWIN_H
+
+struct ID3D11Buffer;
+struct ID3D11Device;
+struct ID3D11DeviceContext;
+
+/*
+** (G457) Buffers of one size that take turns.
+**
+** Thrown away and written anew, a dynamic buffer is given other memory by the driver each time.  With more than some
+** hundred megabytes of it on their way to the card the driver stands still instead, until the oldest is through: with a
+** hundred players' whole map in view that was eight milliseconds of every picture.  So whoever writes much keeps buffers of
+** its own, each resting until no picture under way can still read it, and takes the next one.
+*/
+class DX11TurnsClass
+{
+public:
+	DX11TurnsClass() : First(0), Count(0) {}
+	~DX11TurnsClass() { Let_Go(); }
+
+	// The one to write into now, in the place of that one, which rests from here on; rested says that nothing need be thrown
+	// away for it.  The same one again where none has rested yet and there are enough: it is written anew as ever.
+	ID3D11Buffer * Next(ID3D11DeviceContext * context, ID3D11Buffer * now, bool & rested);
+	void Let_Go();
+
+	static void Next_Picture() { ++Pictures; }
+	static bool Used;		// false: as before
+
+private:
+	enum { RESTS_MOST = 40, REST_PICTURES = 5, REST_BYTES_MOST = 128 << 20 };
+	struct Rest { ID3D11Buffer * Buffer; unsigned Picture; };
+	static unsigned Pictures;
+	Rest Rests[RESTS_MOST];
+	unsigned First;
+	unsigned Count;
+};
+
+class DX11BufferTwinClass
+{
+public:
+	// Takes the mirror block and the buffer; the context is borrowed and outlives the twin.
+	// base: (G367) where in the buffer it lies, for one that shares it (DX11TwinRoomClass).
+	DX11BufferTwinClass(unsigned char * mirror, unsigned byte_count, ID3D11Buffer * buffer,
+		ID3D11DeviceContext * context, bool dynamic, unsigned base = 0);
+	~DX11BufferTwinClass();
+
+	// The block a lock hands out.  Offsets into it are byte offsets into the buffer.
+	unsigned char * Mirror() const { return Mirror_Bytes; }
+	unsigned Byte_Count() const { return Byte_Total; }
+	ID3D11Buffer * Buffer() const { return D3D11Buffer; }
+	unsigned Base() const { return Base_Bytes; }
+	bool Is_Dynamic() const { return Dynamic; }
+
+	// A dynamic buffer mapped for writing with D3D9's own DISCARD or NOOVERWRITE, the way Upload
+	// maps it; null when the device refuses.  The caller writes straight into it, then calls Unmap.
+	unsigned char * Map_Write(bool discard);
+	void Unmap();
+
+	// Copy one range of the mirror into the D3D11 buffer.  A count of zero means to the end, which
+	// is what D3D9's own lock means by it.
+	//
+	// A static buffer is written with UpdateSubresource; a dynamic one is mapped, because a partial
+	// UpdateSubresource cannot rename the buffer and so waits for every draw still reading it.  The
+	// engine locks its dynamic buffers several hundred times a frame, and that wait was a second a
+	// frame on Tournament Desert.  discard is D3D9's own D3DLOCK_DISCARD, passed through: it says
+	// the rest of the buffer is not worth keeping, which is what lets the driver rename.
+	void Upload(unsigned byte_offset, unsigned byte_count, bool discard);
+
+	// (G457) What was set as the source of the draws goes along when the twin takes its next buffer, as it did when it was the
+	// driver who gave it other memory.
+	static void (*Turned)(ID3D11Buffer * from, ID3D11Buffer * to);
+
+private:
+	DX11BufferTwinClass(const DX11BufferTwinClass &);
+	DX11BufferTwinClass & operator=(const DX11BufferTwinClass &);
+
+	bool Take_Turn();		// true: the one it has now may be written without throwing anything away
+	DX11TurnsClass * Turns;
+
+	unsigned char * Mirror_Bytes;
+	unsigned Byte_Total;
+	ID3D11Buffer * D3D11Buffer;
+	ID3D11DeviceContext * Context;
+	bool Dynamic;
+	unsigned Base_Bytes;
+};
+
+/*
+** (G367) Static vertex buffers made one after the other that lie side by side in one of the card's.
+**
+** Between Begin and End a static vertex buffer's twin is the next stretch of the room, while there is
+** any left; past that, or when the device refuses the room, it is a buffer of its own as ever.  Of two
+** that adjoin, a draw from the first runs on into the second.  The ground is some two thousand tiles
+** with a whole map in view, and each was a buffer bound and a draw of its own.
+*/
+class DX11TwinRoomClass
+{
+public:
+	static void Begin(ID3D11Device * device, unsigned byte_count);		// ends the one before
+	static void End();
+	static DX11BufferTwinClass * Take(ID3D11DeviceContext * context, unsigned byte_count);		// NULL: no room
+	static bool Adjoin(const DX11BufferTwinClass * first, const DX11BufferTwinClass * next);
+};
+
+// Null when the device refused the buffer.  The caller owns what comes back.  dynamic is the
+// engine's own USAGE_DYNAMIC for this buffer and decides how an upload is written.
+DX11BufferTwinClass * DX11Twin_Create_Vertex_Buffer(ID3D11Device * device,
+	ID3D11DeviceContext * context, unsigned byte_count, bool dynamic);
+DX11BufferTwinClass * DX11Twin_Create_Index_Buffer(ID3D11Device * device,
+	ID3D11DeviceContext * context, unsigned byte_count, bool dynamic);
+
+/*
+** One redirected lock, held for as long as the buffer's own lock object is.
+**
+** Begin answers the pointer the lock should hand out, or null when there is no twin and the caller
+** keeps the D3D9 pointer it already has.  End writes the range into the D3D9 memory and then into
+** the D3D11 buffer, and has to run before the D3D9 unlock while that pointer is still mapped.
+*/
+class DX11BufferLockClass
+{
+public:
+	DX11BufferLockClass();
+
+	// lock_flags is the D3DLOCK_* set the caller handed Direct3D 9, so the upload can be written
+	// the same way the D3D9 lock was.
+	//
+	// copy_to_d3d9 false leaves the D3D9 memory as it was.  A dynamic buffer passes it while
+	// Direct3D 11 presents: Direct3D 9 skips its indexed draws then and nothing reads a D3D9 buffer
+	// back, and a dynamic buffer is written again every frame, so the copy was a second memcpy of
+	// every particle vertex for a device that never looks at it.  A dynamic twin locked that way is
+	// also written straight into the mapped D3D11 buffer, with no mirror to fill and copy out of.
+	void * Begin(DX11BufferTwinClass * twin, void * d3d9_memory, unsigned byte_offset,
+		unsigned byte_count, unsigned lock_flags, bool copy_to_d3d9 = true, bool through_mirror = false);		// (G265) through_mirror: never the mapped buffer itself, for a caller that may read what it wrote before
+	void End();
+
+private:
+	DX11BufferTwinClass * Twin;
+	void * D3D9Memory;
+	unsigned ByteOffset;
+	unsigned ByteCount;
+	bool Discard;
+	bool CopyToD3D9;
+	bool Mapped;			// Begin handed out the mapped D3D11 buffer itself, so End only unmaps
+};
+
+/*
+** (G289) The ends of many locks on static buffers, sent to the card at once.
+**
+** UpdateSubresource copies its bytes on the thread that calls it, one lock after the other, and the
+** ground's tiles under the flashes of a big battle are some megabytes behind every step of the game.
+** Between Gather and Send an End only notes its range.  Send has the ranges copied into one mapped
+** buffer, by the helpers, and the card move each to its place.  One thread; no twin may go and
+** nothing may be drawn from one in between.
+*/
+class DX11TwinGathering
+{
+public:
+	typedef void (*ParallelForPtr)(int count, int chunk, void (*job)(int index, void * context), void * context);
+
+	static void Gather();
+	static void Send(ID3D11Device * device, ID3D11DeviceContext * context, ParallelForPtr parallel_for);
+
+	// The device is going: the buffer the ranges are copied through goes first.
+	static void Release();
+
+	// False when nobody is gathering and the range is to be sent now.
+	static bool Note(DX11BufferTwinClass * twin, unsigned byte_offset, unsigned byte_count);
+};
+
+#endif // DX11TWIN_H

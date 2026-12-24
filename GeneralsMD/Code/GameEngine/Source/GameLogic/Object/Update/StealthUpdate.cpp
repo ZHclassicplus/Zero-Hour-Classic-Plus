@@ -1,0 +1,1514 @@
+/*
+**	Command & Conquer Generals Zero Hour(tm)
+**	Copyright 2025 Electronic Arts Inc.
+**
+**	This program is free software: you can redistribute it and/or modify
+**	it under the terms of the GNU General Public License as published by
+**	the Free Software Foundation, either version 3 of the License, or
+**	(at your option) any later version.
+**
+**	This program is distributed in the hope that it will be useful,
+**	but WITHOUT ANY WARRANTY; without even the implied warranty of
+**	MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+**	GNU General Public License for more details.
+**
+**	You should have received a copy of the GNU General Public License
+**	along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+// Modified 2025-2026 by Olcay Seygan for Zero Hour Reforged; see the git history.
+// Modified for Zero Hour Classic +, December 2026, by Criteria with Claude (AI by Anthropic)
+
+////////////////////////////////////////////////////////////////////////////////
+//																																						//
+//  (c) 2001-2003 Electronic Arts Inc.																				//
+//																																						//
+////////////////////////////////////////////////////////////////////////////////
+
+// FILE: StealthUpdate.cpp ////////////////////////////////////////////////////////////////////////
+// Author: Kris Morness, May 2002
+// Desc:	 An update that checks for a status bit to stealth the owning object
+///////////////////////////////////////////////////////////////////////////////////////////////////
+
+#include "PreRTS.h"	// This must go first in EVERY cpp file int the GameEngine
+
+#define DEFINE_STEALTHLEVEL_NAMES
+#define DEFINE_OBJECT_STATUS_NAMES
+
+// INCLUDES ///////////////////////////////////////////////////////////////////////////////////////
+#include "Common/GameState.h"
+#include "Common/Player.h"
+#include "Common/PlayerList.h"
+#include "Common/Radar.h"
+#include "Common/Team.h"
+#include "Common/ThingTemplate.h"
+#include "Common/ThingFactory.h"
+#include "Common/Xfer.h"
+
+#include "GameClient/ControlBar.h"
+#include "GameClient/Drawable.h"
+#include "GameClient/FXList.h"
+#include "GameClient/GameClient.h"
+#include "GameClient/Eva.h"
+#include "GameClient/ObserverCamera.h"
+
+#include "GameLogic/Damage.h"
+#include "GameLogic/Object.h"
+#include "GameLogic/PartitionManager.h"
+#include "GameLogic/Weapon.h"
+
+#include "GameLogic/Module/AIUpdate.h"
+#include "GameLogic/Module/StealthUpdate.h"
+#include "GameLogic/Module/PhysicsUpdate.h"
+#include "GameLogic/Module/ContainModule.h"
+#include "GameLogic/Module/SpawnBehavior.h"
+#include "Common/LogicJobs.h"		// (G54b) the enemy players' walks on the logic's helpers
+#include "GameNetwork/GameInfo.h"		// (G115) RULES_GENERATION_G115
+
+
+#ifdef _INTERNAL
+// for occasional debugging...
+//#pragma optimize("", off)
+//#pragma MESSAGE("************************************** WARNING, optimization disabled for debugging purposes")
+#endif
+
+StealthUpdateModuleData::StealthUpdateModuleData()
+{
+		//Added By Sadullah Nader
+		//Initialization(s) inserted
+		m_disguiseFX = NULL;
+    m_disguiseRevealFX = NULL;
+    //
+    m_stealthDelay		= UINT_MAX;
+    m_stealthLevel		= 0;
+    m_stealthSpeed		= 0.0f;
+    m_friendlyOpacityMin = 0.5f;
+    m_friendlyOpacityMax = 1.0f;
+    m_pulseFrames = LOGICFRAMES_PER_SECOND;
+    m_teamDisguised		= false;
+    m_revealDistanceFromTarget = 0.0f;
+    m_orderIdleEnemiesToAttackMeUponReveal = false;
+    m_innateStealth   = true;
+    m_disguiseTransitionFrames = 0;
+    m_disguiseRevealTransitionFrames = 0;
+    m_blackMarketCheckFrames = 0;
+    m_enemyDetectionEvaEvent = EVA_Invalid;
+    m_ownDetectionEvaEvent = EVA_Invalid;
+    m_grantedBySpecialPower = FALSE;
+    m_useRiderStealth = FALSE;
+}
+
+
+//-------------------------------------------------------------------------------------------------
+void StealthUpdateModuleData::buildFieldParse(MultiIniFieldParse& p) 
+{
+  UpdateModuleData::buildFieldParse(p);
+
+	static const FieldParse dataFieldParse[] = 
+	{
+		{ "StealthDelay",									INI::parseDurationUnsignedInt,	NULL, offsetof( StealthUpdateModuleData, m_stealthDelay ) },
+		{ "MoveThresholdSpeed",						INI::parseVelocityReal,					NULL, offsetof( StealthUpdateModuleData, m_stealthSpeed ) },
+		{ "StealthForbiddenConditions",		INI::parseBitString32,					TheStealthLevelNames, offsetof( StealthUpdateModuleData, m_stealthLevel) }, 
+		{ "HintDetectableConditions",	  	ObjectStatusMaskType::parseFromINI,	NULL, offsetof( StealthUpdateModuleData, m_hintDetectableStates) },
+		{ "RequiredStatus",								ObjectStatusMaskType::parseFromINI,	NULL, offsetof( StealthUpdateModuleData, m_requiredStatus ) },
+		{ "ForbiddenStatus",							ObjectStatusMaskType::parseFromINI,	NULL, offsetof( StealthUpdateModuleData, m_forbiddenStatus ) },
+		{ "FriendlyOpacityMin",						INI::parsePercentToReal,				NULL, offsetof( StealthUpdateModuleData, m_friendlyOpacityMin ) },
+		{ "FriendlyOpacityMax",						INI::parsePercentToReal,				NULL, offsetof( StealthUpdateModuleData, m_friendlyOpacityMax ) },
+		{ "PulseFrequency",								INI::parseDurationUnsignedInt,	NULL, offsetof( StealthUpdateModuleData, m_pulseFrames ) },
+		{ "DisguisesAsTeam",							INI::parseBool,									NULL, offsetof( StealthUpdateModuleData, m_teamDisguised ) },
+		{ "RevealDistanceFromTarget",			INI::parseReal,									NULL, offsetof( StealthUpdateModuleData, m_revealDistanceFromTarget ) },
+		{ "OrderIdleEnemiesToAttackMeUponReveal", INI::parseBool,					NULL, offsetof( StealthUpdateModuleData, m_orderIdleEnemiesToAttackMeUponReveal ) },
+		{ "DisguiseFX",										INI::parseFXList,								NULL, offsetof( StealthUpdateModuleData, m_disguiseFX ) },
+		{ "DisguiseRevealFX",							INI::parseFXList,								NULL, offsetof( StealthUpdateModuleData, m_disguiseRevealFX ) },
+		{ "DisguiseTransitionTime",				INI::parseDurationUnsignedInt,  NULL, offsetof( StealthUpdateModuleData, m_disguiseTransitionFrames ) },
+		{ "DisguiseRevealTransitionTime",	INI::parseDurationUnsignedInt,  NULL, offsetof( StealthUpdateModuleData, m_disguiseRevealTransitionFrames ) },
+		{ "InnateStealth",								INI::parseBool,									NULL, offsetof( StealthUpdateModuleData, m_innateStealth ) },
+		{ "UseRiderStealth",							INI::parseBool,									NULL, offsetof( StealthUpdateModuleData, m_useRiderStealth ) },
+    { "EnemyDetectionEvaEvent",				Eva::parseEvaMessageFromIni,  	NULL, offsetof( StealthUpdateModuleData, m_enemyDetectionEvaEvent ) },
+    { "OwnDetectionEvaEvent",		  		Eva::parseEvaMessageFromIni,  	NULL, offsetof( StealthUpdateModuleData, m_ownDetectionEvaEvent ) },
+		{ "BlackMarketCheckDelay",				INI::parseDurationUnsignedInt,  NULL, offsetof( StealthUpdateModuleData, m_blackMarketCheckFrames ) },
+    { "GrantedBySpecialPower",        INI::parseBool,                 NULL, offsetof( StealthUpdateModuleData, m_grantedBySpecialPower ) },
+
+		{ 0, 0, 0, 0 }
+	};
+  p.add(dataFieldParse);
+}
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+StealthUpdate::StealthUpdate( Thing *thing, const ModuleData* moduleData ) : UpdateModule( thing, moduleData )
+{
+	const StealthUpdateModuleData *data = getStealthUpdateModuleData();
+
+	m_stealthAllowedFrame = TheGameLogic->getFrame() + data->m_stealthDelay;
+
+	//Must be enabled manually if using disguise system (bomb truck uses)
+	m_enabled = !data->m_teamDisguised;
+
+	//Added By Sadullah Nader
+	//Initialization(s) inserted
+	m_detectionExpiresFrame = 0;
+	//
+	m_pulsePhaseRate		= ConvertRetailPerFrameRate(0.2f);
+	m_pulsePhase				= GameClientRandomValueReal(0, PI);
+
+	m_disguiseAsPlayerIndex			= -1;
+	m_disguiseAsTemplate			  = NULL;
+	m_transitioningToDisguise		= false;
+	m_disguised									= false;
+	m_disguiseTransitionFrames	= 0;
+	m_disguiseHalfpointReached  = false;
+	m_nextBlackMarketCheckFrame = 0;
+	m_framesGranted = 0;
+	
+	if( data->m_innateStealth )
+	{
+		//Giving innate stealth units this status bit allows other code to easily check the status bit.
+		getObject()->setStatus( MAKE_OBJECT_STATUS_MASK( OBJECT_STATUS_CAN_STEALTH ) );
+	}
+
+	// start active, since some stealths start enabled from the get-go
+  if ( data->m_grantedBySpecialPower )
+	  setWakeFrame( getObject(), UPDATE_SLEEP_FOREVER );
+  else
+	  setWakeFrame( getObject(), UPDATE_SLEEP_NONE );
+
+	// we do not need to restore a disguise
+	m_xferRestoreDisguise = FALSE;
+
+} 
+
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+StealthUpdate::~StealthUpdate( void )
+{
+
+}
+
+//-------------------------------------------------------------------------------------------------
+void isBlackMarket( Object *obj, void *userData )
+{
+	if( obj && obj->isKindOf( KINDOF_FS_BLACK_MARKET ) )
+	{
+		if( obj->isEffectivelyDead() )
+		{
+			return;
+		}
+		if( obj->testStatus(OBJECT_STATUS_UNDER_CONSTRUCTION) )
+		{
+			return;
+		}
+		if( obj->testStatus( OBJECT_STATUS_SOLD ) )
+		{
+			return;
+		}
+		*(Bool*)userData = TRUE;
+	}
+}
+
+//---------------------------------------------------------------------------------------~-_-~-_-~-
+void StealthUpdate::receiveGrant( Bool active, UnsignedInt frames )
+{
+  Object *obj = getObject();
+  if ( obj == NULL )
+    return;
+
+  if (this->canDisguise())
+    return; //so bombtrucks and stuff do not get foiled by this.
+
+	//Kris: Turn it off if we pass in FALSE for active.
+	if( !active && m_enabled )
+	{
+		//markAsDetected();
+	}
+
+	m_enabled = active;
+
+	if( m_enabled )
+	{
+		//On
+		obj->setStatus( MAKE_OBJECT_STATUS_MASK2( OBJECT_STATUS_CAN_STEALTH, OBJECT_STATUS_STEALTHED ) );
+		m_stealthAllowedFrame = TheGameLogic->getFrame();
+	  setWakeFrame( obj, UPDATE_SLEEP_NONE );
+		m_framesGranted = frames;
+	}
+	else
+	{
+		//Off
+		obj->clearStatus( MAKE_OBJECT_STATUS_MASK2( OBJECT_STATUS_CAN_STEALTH, OBJECT_STATUS_STEALTHED ) );
+		m_stealthAllowedFrame = FOREVER;
+		m_framesGranted = 0;
+		Drawable *draw = obj->getDrawable();
+		if( draw )
+		{
+			draw->setEffectiveOpacity( 1.0f );
+		}
+	}
+
+  const ContainModuleInterface *contain = obj->getContain();
+  if ( contain && contain->isRiderChangeContain() )
+  {
+    const Object *rider = contain->friend_getRider(); 
+    if ( rider )
+    {
+      StealthUpdate *riderStealth = rider->getStealth();
+      if ( riderStealth )
+        riderStealth->receiveGrant( active, frames );
+    }
+  }
+
+
+
+}
+
+
+//-------------------------------------------------------------------------------------------------
+Bool StealthUpdate::allowedToStealth( Object *stealthOwner ) const
+{
+	const Object *self = getObject();
+	const StealthUpdateModuleData *data = getStealthUpdateModuleData();
+	UnsignedInt now = TheGameLogic->getFrame();
+
+	UnsignedInt flags = data->m_stealthLevel;
+	if( self != stealthOwner )
+	{
+		//Extract the rules from the rider's stealthupdate module data instead
+		//of our own, because the rider determines if the container can stealth or not.
+
+    const StealthUpdate *stealthUpdate = stealthOwner->getStealth();
+		if( stealthUpdate )
+		{
+			flags = stealthUpdate->getStealthLevel();
+		}
+	}
+
+	//With regards to slaves that stealth with us, we need to all be stealthed or not at all. If
+	//any of the slaves can't stealth, then reveal everyone!
+	if( self->isKindOf( KINDOF_SPAWNS_ARE_THE_WEAPONS ) )
+	{
+		SpawnBehaviorInterface *sbInterface = self->getSpawnBehaviorInterface();
+		if( sbInterface )
+		{
+			if( !sbInterface->areAllSlavesStealthed() )
+			{
+				sbInterface->revealSlaves();
+				return FALSE;
+			}
+		}
+	}
+
+	if( flags & STEALTH_NOT_WHILE_ATTACKING && self->getStatusBits().test( OBJECT_STATUS_IS_FIRING_WEAPON ) )
+	{
+		//Doesn't stealth while aggressive (includes approaching).
+		return FALSE;
+	}
+	
+	if( flags & STEALTH_NOT_WHILE_USING_ABILITY && self->getStatusBits().test( OBJECT_STATUS_IS_USING_ABILITY ) )
+	{
+		//Doesn't stealth while using a special ability (starting with preparation, which takes place after unpacking).
+		return FALSE;
+	}
+	
+	if( flags & STEALTH_ONLY_WITH_BLACK_MARKET && m_nextBlackMarketCheckFrame < now )
+	{
+		//randomize timer a little incase we have a whole bunch on the same frame.
+		// set from now, don't accumulate: after the object slept for a while the timer was far
+		// behind the current frame, and advancing it one interval per call meant the full
+		// iterateObjects player scan below ran EVERY frame until it caught up.
+		m_nextBlackMarketCheckFrame = now + data->m_blackMarketCheckFrames + GameLogicRandomValue( 0, ConvertRetailFrames( 10 ) );
+		
+		//If we can't find an active black market, then we can't stealth.
+		Bool blackMarket = FALSE;
+		self->getControllingPlayer()->iterateObjects( isBlackMarket, &blackMarket );
+		if( !blackMarket )
+		{
+			return FALSE;
+		}
+	}
+
+	if( !stealthOwner->getStatusBits().test( OBJECT_STATUS_CAN_STEALTH ) )
+	{
+		return FALSE;
+	}
+
+	// A vehicle whose crew was killed belongs to nobody, and no detector reveals a stealthed object it
+	// is not an enemy of, so it stayed invisible to everyone for good. It stealths again once manned.
+	if( self->isDisabledByType( DISABLED_UNMANNED ) )
+	{
+		return FALSE;
+	}
+	
+	// hit this retail (30 Hz) frame or the one before, as EA's "now - 1" meant
+	// 2026-11-20: anything stealthed that takes damage is shown, whatever its data says
+	if( self->getBodyModule()->getLastDamageTimestamp() >= now - ConvertRetailFrames( 1u ) )
+	{
+		// the healing test that used to sit here is gone: a heal no longer stamps the damage
+		// timestamp at all, so getting patched up does not keep a unit visible.
+		{
+			//Can't stealth if we just took damage in the last frame or two.
+			if( self->getBodyModule()->getLastDamageTimestamp() != 0xffffffff )
+			{
+				//But it's initialized to 0xffffffff so we don't think we took damage on the first frame. 
+				return FALSE;
+			}
+		}
+	}
+
+	//We need all required status or else we fail
+	// If we have any requirements
+	if( data->m_requiredStatus.any()  &&  !self->getStatusBits().testForAll( data->m_requiredStatus ) )
+		return FALSE; 
+
+	//If we have any forbidden statii, then fail
+	if( self->getStatusBits().testForAny( data->m_forbiddenStatus ) )
+		return FALSE; 
+
+
+	//Do a quick preliminary test to see if we are restricted by firing particular weapons and we fired a shot last frame or this frame.
+	if( flags & STEALTH_NOT_WHILE_FIRING_WEAPON && self->getStatusBits().test( OBJECT_STATUS_IS_FIRING_WEAPON ) )
+	{
+		if( (flags & STEALTH_NOT_WHILE_FIRING_WEAPON) == STEALTH_NOT_WHILE_FIRING_WEAPON )
+		{
+			//Not allowed to stealth while firing ANY weapon!
+			return FALSE;
+		}
+
+		//Now do weapon specific checks.
+		Weapon *weapon;
+		UnsignedInt lastFrame = TheGameLogic->getFrame() - 1;
+
+		if( flags & STEALTH_NOT_WHILE_FIRING_PRIMARY )
+		{
+			//Check primary weapon status
+			weapon = self->getWeaponInWeaponSlot( PRIMARY_WEAPON );
+			if( weapon && weapon->getLastShotFrame() >= lastFrame )
+			{
+				return FALSE;
+			}
+		}
+		if( flags & STEALTH_NOT_WHILE_FIRING_SECONDARY )
+		{
+			//Check secondary weapon status
+			weapon = self->getWeaponInWeaponSlot( SECONDARY_WEAPON );
+			if( weapon && weapon->getLastShotFrame() >= lastFrame )
+			{
+				return FALSE;
+			}
+		}
+		if( flags & STEALTH_NOT_WHILE_FIRING_TERTIARY )
+		{
+			//Check tertiary weapon status
+			weapon = self->getWeaponInWeaponSlot( TERTIARY_WEAPON );
+			if( weapon && weapon->getLastShotFrame() >= lastFrame )
+			{
+				return FALSE;
+			}
+		}
+	}
+
+	const Object *containedBy = self->getContainedBy();
+	if( containedBy )
+	{
+		ContainModuleInterface *contain = containedBy->getContain();
+		if( contain && !contain->isGarrisonable() )
+		{
+			return FALSE;
+		}
+	}
+
+  //new past-alpha feature, grr...
+	if( flags & STEALTH_NOT_WHILE_RIDERS_ATTACKING )
+	{
+    ContainModuleInterface *myContain = self->getContain();
+    if ( myContain && myContain->isPassengerAllowedToFire() )
+    {
+      if ( myContain->isAnyRiderAttacking() )
+        return FALSE;
+
+    }
+  }
+
+
+
+	const PhysicsBehavior *physics = self->getPhysics();
+	if ((flags & STEALTH_NOT_WHILE_MOVING) && physics != NULL && 
+					physics->getVelocityMagnitude() > getStealthUpdateModuleData()->m_stealthSpeed)
+		return FALSE;
+	
+	if( self->testScriptStatusBit(OBJECT_STATUS_SCRIPT_UNSTEALTHED))
+	{
+		//We can't stealth because a script disabled this ability for this object!
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
+
+//---------------------------------------------------------------------------
+
+//-------------------------------------------------------------------------------------------------
+void StealthUpdate::hintDetectableWhileUnstealthed() 
+{
+	Object *self = getObject();
+	const StealthUpdateModuleData *md = getStealthUpdateModuleData();
+
+	if( self && md->m_hintDetectableStates.testForAny( self->getStatusBits() ) )
+	{
+		if ( self->getControllingPlayer() == ThePlayerList->getLocalPlayer() )
+		{
+			Drawable *selfDraw = self->getDrawable();
+			if ( selfDraw )
+				selfDraw->setSecondMaterialPassOpacity( 1.0f );
+		}
+	}
+}
+
+
+
+//-------------------------------------------------------------------------------
+
+
+Real StealthUpdate::getFriendlyOpacity() const
+{
+	return getStealthUpdateModuleData()->m_friendlyOpacityMin; 
+}
+
+
+//=============================================================================
+// indicate how the given unit is "stealthed" with respect to a given player.
+StealthLookType StealthUpdate::calcStealthedStatusForPlayer(const Object* obj, const Player* player)
+{
+	/*
+		for stealthy things, there are these distinct "logical" states:
+
+		-- not stealthed at all (ie, totally visible)
+		-- stealthed 
+		-- stealthed-but-detected
+
+		and the following visual states:
+
+		-- normal (n)
+		-- invisible (i)
+		-- stealthed-but-visible-to-friendly-folks (sv)
+		-- stealthed-but-visible-to-everyone-due-to-being-detected (sd)
+
+		Let's be ubergeeks and make a matrix of the possibilities:
+				
+								Ally		Nonally
+		normal:			(n)			(n)
+		stealthed:	(sv)		(i)
+		detected:		(sd)		(sd)
+
+
+		Or, to put it another way:
+
+		If normal, you always appear normal.
+		If stealthed (and not detected), you appear as (sv) to allies and (i) to others. 
+		If detected, you always appears as (sd).
+
+		Sorry, there is one more condition, stealthed, but visible to friendly folks, YET detected
+		In this state we render outselves visible and we ovlerlay the detection effect as a warning
+		we'll call this STEALTHLOOK_VISIBLE_FRIENDLY_DETECTED
+
+
+	*/
+	
+
+	if (obj->isEffectivelyDead())
+		return STEALTHLOOK_NONE;			// making sure he turns visible when he dies
+
+	if( obj->getStatusBits().test( OBJECT_STATUS_STEALTHED ) )
+	{
+		const Team* team = obj->getTeam();
+		Relationship r = team ? team->getRelationship(player->getDefaultTeam()) : NEUTRAL;
+		if( !player->isPlayerActive() )
+		{
+			//Observer players are friends to everyone!
+			r = ALLIES;
+		}
+
+// srj sez: disguised stuff doesn't work well when combined with the normal "detected" stuff.
+// so special case it here.
+		if (canDisguise())
+		{
+			if (r != ALLIES && isDisguised())
+				return STEALTHLOOK_DISGUISED_ENEMY;
+			else
+				return STEALTHLOOK_NONE;
+		}
+
+		if( obj->getStatusBits().test( OBJECT_STATUS_DETECTED ) )			// we're detected.
+		{
+			if (r == ALLIES)// if we're friendly to the given player, detection DOES matter though.
+				return STEALTHLOOK_VISIBLE_FRIENDLY_DETECTED;
+			else
+				return STEALTHLOOK_VISIBLE_DETECTED;
+		}
+		else
+		{
+			if (r == ALLIES)
+			{
+				// if we're friendly to the given player, detection doesn't matter.
+				return STEALTHLOOK_VISIBLE_FRIENDLY;
+			}
+			else
+			{
+// srj sez: disguised stuff doesn't work well when combined with the normal "detected" stuff.
+// so special case it above.
+//				if( getStealthUpdateModuleData()->m_teamDisguised )
+//				{
+//					return STEALTHLOOK_DISGUISED_ENEMY;
+//				}
+				// we're effectively hidden.
+				return STEALTHLOOK_INVISIBLE;
+			}
+		}
+	}
+	else
+	{
+		return STEALTHLOOK_NONE;
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
+Object* StealthUpdate::calcStealthOwner()
+{
+	const StealthUpdateModuleData *data = getStealthUpdateModuleData();
+	//If we are going to use the rider for stealth rules, then we need to separate the
+	//rider and the container. The rider will determine if the container is stealthed or
+	//not.
+	if( data->m_useRiderStealth )
+	{
+		//We're actually going to logically check the rider as the stealth owner, but the
+		//stealth effects will go on the container.
+		ContainModuleInterface *contain = getObject()->getContain();
+		if( contain )
+		{
+			const ContainedItemsList *riderList = contain->getContainedItemsList();
+			ContainedItemsList::const_iterator riderIterator;
+			riderIterator = riderList->begin();
+			if( riderIterator != riderList->end() )
+			{
+				//Return this rider!
+				return *riderIterator;
+			}
+		}
+	}
+	//Not applicable, return ourself.
+	return getObject();
+}
+
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+UpdateSleepTime StealthUpdate::calcSleepTime() const
+{
+	return m_enabled ? UPDATE_SLEEP_NONE : UPDATE_SLEEP_FOREVER;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** The update callback. */
+//-------------------------------------------------------------------------------------------------
+Bool StealthUpdate::wouldAskTheMarket( UnsignedInt now ) const
+{
+	return ( getStealthUpdateModuleData()->m_stealthLevel & STEALTH_ONLY_WITH_BLACK_MARKET ) != 0 && m_nextBlackMarketCheckFrame < now;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** (G141) the update below when nobody is told anything by it: it is and stays hidden or in the open, found or not, and looks as
+	* it did.  A disguise at work, a rider's stealth, a grant, members that hide with it, a market to look for and a target to be
+	* wary of are the logic thread's. */
+//-------------------------------------------------------------------------------------------------
+Bool StealthUpdate::updateAlone( UnsignedInt now, UpdateSleepTime &sleep )
+{
+	Object *self = getObject();
+	const StealthUpdateModuleData *data = getStealthUpdateModuleData();
+	if( m_xferRestoreDisguise || data->m_useRiderStealth || m_disguiseTransitionFrames != 0 || m_framesGranted > 0 )
+		return FALSE;
+	if( !m_enabled )
+	{
+		sleep = UPDATE_SLEEP_FOREVER;
+		return TRUE;
+	}
+	if( wouldAskTheMarket( now ) )
+		return FALSE;
+	if( self->isKindOf( KINDOF_SPAWNS_ARE_THE_WEAPONS ) )
+	{
+		// (G174, rules generation 50) as long as all its members may hide too, the asking tells nobody anything
+		const SpawnBehaviorInterface *spawns = self->getSpawnBehaviorInterface();
+		if( TheGameLogic->getRulesGeneration() < RULES_GENERATION_G164 || ( spawns != NULL && !spawns->mayAllHideAlone( now ) ) )
+			return FALSE;
+	}
+	if( getRevealDistanceFromTarget() > 0.0f && self->getAI() != NULL )
+		return FALSE;
+
+	const Bool allowed = allowedToStealth( self );
+	const Bool waits = allowed && m_stealthAllowedFrame > now;		// the update is over there
+	const Bool stealthed = self->getStatusBits().test( OBJECT_STATUS_STEALTHED );
+	Drawable *draw = self->getDrawable();
+	if( !waits )
+	{
+		if( allowed != stealthed || ( m_detectionExpiresFrame > now ) != self->getStatusBits().test( OBJECT_STATUS_DETECTED ) )
+			return FALSE;
+		if( draw != NULL )
+		{
+			/* (G498) The look is this computer's own (whose eyes the screen has), so it may not decide when the update is made: something may
+				 find the unit between now and its turn, and one PC of a network match would mark it a tick before the others.  Where it
+				 changes, the sweep puts it on (GameLogic::seeToAloneDone). */
+			const Player *viewer = ThePlayerList->getNthPlayer( TheObserverCamera.getShroudPlayerIndex() );
+			if( calcStealthedStatusForPlayer( self, viewer ) != draw->getStealthLook() )
+			{
+				if( TheGameLogic->getRulesGeneration() < RULES_GENERATION_G498 )
+					return FALSE;
+				GameLogic::notePictureOfAlone( 3 );
+			}
+		}
+	}
+
+	if( draw != NULL )
+	{
+		if( self->isKindOf( KINDOF_MINE ) )
+			draw->setEffectiveOpacity( 0.0f, 0.0f );
+		else
+		{
+			draw->setEffectiveOpacity( 0.5f + ( Sin( m_pulsePhase ) * 0.5f ) );
+			m_pulsePhase += m_pulsePhaseRate;
+		}
+	}
+	if( !allowed )
+	{
+		m_stealthAllowedFrame = now + data->m_stealthDelay;
+		hintDetectableWhileUnstealthed();
+	}
+	sleep = calcSleepTime();
+	return TRUE;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** The look is for whoever the screen is drawn for: this machine's player, or the one a watcher follows with his fog on, so a
+	* stealthed enemy he has not found is not on the screen either. */
+void StealthUpdate::showLook( void )
+{
+	Drawable *draw = getObject()->getDrawable();
+	if( draw != NULL )
+		draw->setStealthLook( calcStealthedStatusForPlayer( getObject(), ThePlayerList->getNthPlayer( TheObserverCamera.getShroudPlayerIndex() ) ) );
+}
+
+//-------------------------------------------------------------------------------------------------
+UpdateSleepTime StealthUpdate::update( void )
+{
+
+	// restore disguise if we need to from a game load
+	if( m_xferRestoreDisguise == TRUE )
+	{
+		Drawable *draw = getObject()->getDrawable();
+		Bool wasHidden = FALSE;
+
+		// hack! if drawable was hidden (such as if we're inside a container) we must keep that state
+		if( draw && draw->isDrawableEffectivelyHidden() )
+			wasHidden = TRUE;
+
+		// do the change (we get a new drawable from this)
+		changeVisualDisguise();
+
+		// restore hidden state in the new drawable
+		draw = getObject()->getDrawable();
+		if( wasHidden && draw )
+			draw->setDrawableHidden( TRUE );
+
+	}  // end if
+
+	Object *self = getObject();
+	Object *stealthOwner = calcStealthOwner();
+
+	// our own delay unless a rider's stealth module overrides it below; a rider without one left
+	// this as stack garbage
+	UnsignedInt stealthDelay = getStealthUpdateModuleData()->m_stealthDelay;
+
+	if( self == stealthOwner )
+	{
+		const StealthUpdateModuleData *data = getStealthUpdateModuleData();
+		stealthDelay = data->m_stealthDelay;
+	}
+	else
+	{
+		//Extract the rules from the rider's stealthupdate module data instead
+		//of our own, because the rider determines if the container can stealth or not.
+    const StealthUpdate *stealthUpdate = stealthOwner->getStealth();
+		if( stealthUpdate )
+		{
+			stealthDelay = stealthUpdate->getStealthDelay();
+		}
+	}
+
+	UnsignedInt now = TheGameLogic->getFrame();
+
+/// @todo srj -- improve sleeping behavior. we currently just sleep when not enabled,
+// and demand every-frame attention when enabled. this could probably be smartened.
+
+	if( !m_enabled )
+	{
+		return calcSleepTime();
+	}
+
+	Drawable* draw = self->getDrawable();
+
+	if( draw )
+	{
+		const StealthUpdateModuleData *data = getStealthUpdateModuleData();
+		//Are we disguise transitioning (either gaining or losing disguise look?)
+		/** @todo srj -- evil hack here... this whole heat-vision thing is fucked.
+			don't want it on mines but no good way to do that. hack for now. */
+		if (self->isKindOf(KINDOF_MINE))
+		{
+			// special case for mines
+			draw->setEffectiveOpacity( 0.0f, 0.0f );
+		}
+		else if( m_disguiseTransitionFrames )
+		{
+			m_disguiseTransitionFrames--;
+			Real factor;
+			if( m_transitioningToDisguise )
+			{
+				factor = 1.0f - ( (Real)m_disguiseTransitionFrames / (Real)data->m_disguiseTransitionFrames );
+			}
+			else
+			{
+				factor = 1.0f - ( (Real)m_disguiseTransitionFrames / (Real)data->m_disguiseRevealTransitionFrames );
+			}
+			if( factor >= 0.5f && !m_disguiseHalfpointReached )
+			{
+				//Switch models at the halfway point
+				changeVisualDisguise();
+				m_disguiseHalfpointReached = true;
+			}
+			//Opacity ranges from full to none at midpoint and full again at the end
+			Real opacity = fabs( 1.0f - (factor * 2.0f) );
+			Real overrideOpacity = opacity < 1.0f ? 0.0f : 1.0f;
+			draw->setEffectiveOpacity( opacity, overrideOpacity );
+			if( !m_disguiseTransitionFrames && !m_transitioningToDisguise )
+			{
+				//We're finished removing disguise so turn off stealth update.
+				m_enabled = false;
+				self->clearStatus( MAKE_OBJECT_STATUS_MASK( OBJECT_STATUS_STEALTHED ) );
+				self->clearStatus( MAKE_OBJECT_STATUS_MASK( OBJECT_STATUS_DETECTED ) );
+				return calcSleepTime();
+			}
+		}
+		else
+		{
+			draw->setEffectiveOpacity( 0.5f + ( Sin( m_pulsePhase ) * 0.5f ) );
+			// between one half and full opacity
+			m_pulsePhase += m_pulsePhaseRate;
+		}
+	}
+
+/// @todo srj -- do we need to do this EVERY frame?
+	Real revealDistance = getRevealDistanceFromTarget();
+	if( revealDistance > 0.0f )
+	{
+		AIUpdateInterface *ai = self->getAI();
+		if( ai )
+		{
+			Object *target = ai->getCurrentVictim();
+			if( target )
+			{
+				Real distSqrd = ThePartitionManager->getDistanceSquared( self, target, FROM_CENTER_2D );
+				if( distSqrd <= revealDistance * revealDistance )
+				{
+					//We're close enough to reveal ourselves
+					markAsDetected();
+					return calcSleepTime();
+				}
+			}
+		}
+	}
+
+	//Deal with temporary stealth.
+	if( m_framesGranted > 0 )
+	{
+		m_framesGranted--;
+
+		//If the last AI command given was by the player... then LOSE the stealth now!
+		AIUpdateInterface *ai = self->getAI();
+		if( ai )
+		{
+			if( ai->getLastCommandSource() == CMD_FROM_PLAYER )
+			{
+				//No exploits :)
+				receiveGrant( FALSE );
+			}
+		}
+		if( m_framesGranted == 0 )
+		{
+			//Disable it now that it has officially expired.
+			receiveGrant( FALSE );
+		}
+	}
+
+	if( allowedToStealth( stealthOwner ) )
+	{
+		// If I can stealth, don't attempt to Stealth until the timer is zero.
+		if( m_stealthAllowedFrame > now )
+		{
+			return calcSleepTime();
+		}
+
+		// If we haven't stealthed yet( still destealthed ), play stealthOn here
+		//if ( ( self->getStatusBits() && OBJECT_STATUS_STEALTHED ) == 0 )
+		if( !self->getStatusBits().test( OBJECT_STATUS_STEALTHED ) )
+		{
+			AudioEventRTS soundEvent = *self->getTemplate()->getSoundStealthOn();
+			soundEvent.setObjectID(self->getID());
+			TheAudio->addAudioEvent( &soundEvent );
+		}
+
+		// The timer is zero, so if we aren't stealthed, do so now!
+		self->setStatus( MAKE_OBJECT_STATUS_MASK( OBJECT_STATUS_STEALTHED ) );
+	}
+	else
+	{
+		m_stealthAllowedFrame = now + stealthDelay;
+		
+		// if you are destealthing on your own free will, play sound for all to hear
+		if( self->getStatusBits().test( OBJECT_STATUS_STEALTHED ) )
+		{
+			AudioEventRTS soundEvent = *self->getTemplate()->getSoundStealthOn();
+			soundEvent.setObjectID(self->getID());
+			TheAudio->addAudioEvent( &soundEvent );
+		}
+
+		self->clearStatus( MAKE_OBJECT_STATUS_MASK( OBJECT_STATUS_STEALTHED ) );
+		
+		hintDetectableWhileUnstealthed();
+	}
+
+	Bool detectedStatusChangedThisFrame = FALSE;
+	if (m_detectionExpiresFrame > now)
+	{
+		// if this is the first time being detected, play stealth off sound
+		if( !self->getStatusBits().test( OBJECT_STATUS_DETECTED ) )
+		{
+			detectedStatusChangedThisFrame = TRUE;
+			AudioEventRTS soundEvent = *self->getTemplate()->getSoundStealthOff();
+			soundEvent.setObjectID(self->getID());
+			TheAudio->addAudioEvent( &soundEvent );
+		}
+
+		self->setStatus( MAKE_OBJECT_STATUS_MASK( OBJECT_STATUS_DETECTED ) );
+	}
+	else
+	{
+		// if this is the first time your clearing the detected status, play the stealth on sound
+		if( self->getStatusBits().test( OBJECT_STATUS_DETECTED ) )
+		{
+			detectedStatusChangedThisFrame = TRUE;
+			//Only play sound effect if the selected object is controllable.
+			if( self->isLocallyControlled() )
+			{
+				AudioEventRTS soundEvent = *self->getTemplate()->getSoundStealthOn();
+				soundEvent.setObjectID(self->getID());
+				TheAudio->addAudioEvent( &soundEvent );
+			}
+		}
+
+		self->clearStatus( MAKE_OBJECT_STATUS_MASK( OBJECT_STATUS_DETECTED ) );
+	}
+
+	if ( detectedStatusChangedThisFrame )
+	{
+		//do the trick where we tell our container to recals his apparent controlling player
+		//since I may have just become either detected or undetected
+		if ( self->isContained() )
+		{
+			Object *container = self->getContainedBy();
+			if ( container )
+			{
+				ContainModuleInterface *contain = container->getContain();
+				if( contain && contain->isGarrisonable() )
+				{
+					contain->recalcApparentControllingPlayer();
+				}
+			}
+		}
+
+	}
+
+
+
+	// the look is for whoever the screen is drawn for: this machine's player, or the one a watcher
+	// follows with his fog on, so a stealthed enemy he has not found is not on the screen either
+	if (draw)
+	{
+		const Player *viewer = ThePlayerList->getNthPlayer( TheObserverCamera.getShroudPlayerIndex() );
+		StealthLookType stealthLook = calcStealthedStatusForPlayer( self, viewer );
+		draw->setStealthLook( stealthLook );
+	}
+
+	return calcSleepTime();
+}
+
+//-------------------------------------------------------------------------------------------------
+void setWakeupIfInRange( Object *obj, void *userData)
+{
+	Object *victim = (Object *)userData;
+	AIUpdateInterface *ai = obj->getAI();
+	if (!ai) {
+		return;
+	}
+
+	Real vision = obj->getVisionRange();
+
+	Coord3D srcpos = *obj->getPosition();
+	Coord3D dstpos = *victim->getPosition();
+
+	srcpos.sub(&dstpos);
+	if (srcpos.length() > vision)
+		return;
+
+	ai->wakeUpAndAttemptToTarget();
+
+//	if( obj->isKindOf( KINDOF_SELECTABLE ) && ( obj->isAbleToAttack() || !obj->isKindOf( KINDOF_STRUCTURE ) )) {
+//		Drawable *draw = obj->getDrawable();
+//		if( draw ) {
+//			draw->setEmoticon( "Emoticon_Alarm", 5000 );
+//		}
+//	}
+}
+
+
+//-------------------------------------------------------------------------------------------------
+void StealthUpdate::markAsDetected(UnsignedInt numFrames, std::vector< RevealVictim > *wakeLater)
+{
+	Object *self = getObject();
+	Object *stealthOwner = calcStealthOwner();
+
+	// our own rules unless a rider's stealth module overrides them below
+	UnsignedInt stealthDelay = getStealthUpdateModuleData()->m_stealthDelay;
+	UnsignedInt orderIdlesToAttack = getStealthUpdateModuleData()->m_orderIdleEnemiesToAttackMeUponReveal;
+	if( self == stealthOwner )
+	{
+		const StealthUpdateModuleData *data = getStealthUpdateModuleData();
+		//Use the standard module data information (because we stealth ourself)
+		stealthDelay = data->m_stealthDelay;
+		orderIdlesToAttack = data->m_orderIdleEnemiesToAttackMeUponReveal;
+	}
+	else
+	{
+		//Extract the rules from the rider's stealthupdate module data instead
+		//of our own, because the rider determines if the container can stealth or not.
+    const StealthUpdate *stealthUpdate = stealthOwner->getStealth();
+		if( stealthUpdate )
+		{
+			stealthDelay = stealthUpdate->getStealthDelay();
+			orderIdlesToAttack = stealthUpdate->getOrderIdleEnemiesToAttackMeUponReveal();
+		}
+	}
+
+
+	Player *thisPlayer = self->getControllingPlayer();
+
+	//If we are disguised, remove the disguise permanently!
+	if( isDisguised() )
+	{
+		disguiseAsObject( NULL );
+	}
+
+	UnsignedInt now = TheGameLogic->getFrame();
+	// (G115, rules generation 26) revealed while still detected: its enemies were woken when it was first revealed
+	const Bool stillDetected = m_detectionExpiresFrame > now;
+	if( !numFrames )
+	{
+		//Kris:
+		//If numFrames is zero (the default value), use the stealth delay specified in the ini file.
+		m_detectionExpiresFrame = now + stealthDelay;
+	}
+	else if ( m_detectionExpiresFrame < now + numFrames )
+	{
+		m_detectionExpiresFrame = now + numFrames;
+	}
+
+	/* (G115, rules generation 26) A firing Stinger Site revealed its soldiers every frame, and a detector reveals what it
+		 sees every scan: each time every enemy unit that saw it was told to look for a target at once, by a walk of every
+		 object of every enemy player.  Now only when it is newly revealed; the rest find it at their own next look. */
+	if( orderIdlesToAttack && stillDetected && TheGameLogic->getRulesGeneration() >= RULES_GENERATION_G115 )
+		orderIdlesToAttack = 0;
+
+	if( orderIdlesToAttack )
+	{
+		// (G53) a caller revealing several at once wakes their enemies afterwards, in one walk for them all
+		// (wakeEnemiesOfRevealed); nothing in between reads what the wake sets
+		if( wakeLater )
+		{
+			RevealVictim victim;
+			victim.object = self;
+			victim.player = thisPlayer;
+			wakeLater->push_back( victim );
+			return;
+		}
+
+		// This can't be a partitionmanager thing, because we need to know which objects can see
+		// us. Therefore, walk the play list, and for each player that considers us an enemy, 
+		// check if any of their units can see us.
+
+		Int numPlayers = ThePlayerList->getPlayerCount();
+		for (Int n = 0; n < numPlayers; ++n)
+		{
+
+			Player *player = ThePlayerList->getNthPlayer(n);
+			if (!player)
+				continue;
+
+			if (player->getRelationship(thisPlayer->getDefaultTeam()) != ENEMIES)
+				continue;
+
+			player->iterateObjects(setWakeupIfInRange, self);
+		}
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
+namespace
+{
+	/// (G53) the revealed objects one enemy player's units are woken for
+	struct RevealWake
+	{
+		const Object *const *victims;
+		Int count;
+	};
+
+	/// (G53) setWakeupIfInRange for several revealed objects at once: a unit is woken when it sees any of them (the
+	/// same test, each in turn), and the wake is the same whichever it sees and however many
+	void setWakeupIfInRangeOfAny( Object *obj, void *userData )
+	{
+		const RevealWake *wake = (const RevealWake *)userData;
+		AIUpdateInterface *ai = obj->getAI();
+		if (!ai) {
+			return;
+		}
+
+		Real vision = obj->getVisionRange();
+
+		for (Int v = 0; v < wake->count; ++v)
+		{
+			Coord3D srcpos = *obj->getPosition();
+			Coord3D dstpos = *wake->victims[ v ]->getPosition();
+
+			srcpos.sub(&dstpos);
+			if (srcpos.length() > vision)
+				continue;
+
+			ai->wakeUpAndAttemptToTarget();
+			return;
+		}
+	}
+
+	/* (G54b) The players' walks of wakeEnemiesOfRevealed on the logic's helpers, a player an item.  Each walk
+		 reads its own player's units and the victims, and writes only its own units' two wake fields (the next
+		 mood check, now, and its random offset), which nothing in the walks reads: so a walk touches nothing
+		 another reads or writes, and the units come out woken the same whichever walk ran first. */
+	struct RevealWakeFork
+	{
+		std::vector< Player * >				players;			///< the players to walk, in order
+		std::vector< Int >						firstVictim;	///< where each one's victims start in victims
+		std::vector< Int >						victimCount;
+		std::vector< const Object * >	victims;			///< every player's victims, back to back
+	};
+	RevealWakeFork theRevealWakeFork;		///< the logic thread's, kept for its capacity
+
+	void wakePlayerForReveal( Int index, void *context )
+	{
+		const RevealWakeFork &fork = *(const RevealWakeFork *)context;
+		RevealWake wake;
+		wake.victims = &fork.victims[ fork.firstVictim[ index ] ];
+		wake.count = fork.victimCount[ index ];
+		fork.players[ index ]->iterateObjects( setWakeupIfInRangeOfAny, &wake );
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
+/** 2026-12-14 (G53): what markAsDetected's walk did for each of these revealed objects in turn - every
+	* player that is the enemy of a victim's player has each of its units that sees that victim woken to look for a
+	* target - with one walk of each such player's objects for all the victims it is an enemy of.  On a 48-player
+	* map a firing stinger site revealed its three soldiers every frame, and each walked the eight thousand objects
+	* of the enemy players. */
+//-------------------------------------------------------------------------------------------------
+void StealthUpdate::wakeEnemiesOfRevealed( const std::vector< RevealVictim > &victims )
+{
+	if( victims.empty() )
+		return;
+
+	/* (G54b) In a big game the walks go to the logic's helpers, a player each (wakePlayerForReveal): the victims
+		 each enemy player is woken for are worked out here first, in the same order, then the walks run. */
+	// (G54c) a big game by its players alone: GameLogic::getObjectCount walks every object to count them,
+	// which here cost more than the walks it was to choose for
+	Int numPlayers = ThePlayerList->getPlayerCount();
+	if( numPlayers >= 8 && LogicThread::t_isLogicThread
+		&& !LogicJobs::isWorkerThread() && LogicJobs::isEnabled() && LogicJobs::workerCount() > 0 )
+	{
+		RevealWakeFork &fork = theRevealWakeFork;
+		fork.players.clear();
+		fork.firstVictim.clear();
+		fork.victimCount.clear();
+		fork.victims.clear();
+		for (Int n = 0; n < numPlayers; ++n)
+		{
+			Player *player = ThePlayerList->getNthPlayer(n);
+			if (!player)
+				continue;
+			const Int first = (Int)fork.victims.size();
+			for (size_t v = 0; v < victims.size(); ++v)
+			{
+				if (player->getRelationship(victims[ v ].player->getDefaultTeam()) == ENEMIES)
+					fork.victims.push_back( victims[ v ].object );
+			}
+			if ((Int)fork.victims.size() == first)
+				continue;
+			fork.players.push_back( player );
+			fork.firstVictim.push_back( first );
+			fork.victimCount.push_back( (Int)fork.victims.size() - first );
+		}
+		if( !fork.players.empty() )
+			LogicJobs::parallel_for( (Int)fork.players.size(), 1, wakePlayerForReveal, &fork );
+		return;
+	}
+
+	std::vector< const Object * > seen;
+	seen.reserve( victims.size() );
+	for (Int n = 0; n < numPlayers; ++n)
+	{
+		Player *player = ThePlayerList->getNthPlayer(n);
+		if (!player)
+			continue;
+
+		seen.clear();
+		for (size_t v = 0; v < victims.size(); ++v)
+		{
+			if (player->getRelationship(victims[ v ].player->getDefaultTeam()) == ENEMIES)
+				seen.push_back( victims[ v ].object );
+		}
+		if (seen.empty())
+			continue;
+
+		RevealWake wake;
+		wake.victims = &seen[ 0 ];
+		wake.count = (Int)seen.size();
+		player->iterateObjects(setWakeupIfInRangeOfAny, &wake);
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
+void StealthUpdate::keepDetected( UnsignedInt numFrames )
+{
+	const UnsignedInt expires = TheGameLogic->getFrame() + numFrames;
+	if( m_detectionExpiresFrame < expires )
+		m_detectionExpiresFrame = expires;
+}
+
+//-------------------------------------------------------------------------------------------------
+void StealthUpdate::disguiseAsObject( const Object *target )
+{
+	Object *self = getObject();
+	const StealthUpdateModuleData *data = getStealthUpdateModuleData();
+	if( target && target->getControllingPlayer() )
+	{
+    StealthUpdate* stealth = target->getStealth();
+		if( stealth && stealth->getDisguisedTemplate() )
+		{
+			m_disguiseAsTemplate				= stealth->getDisguisedTemplate();
+			m_disguiseAsPlayerIndex			= stealth->getDisguisedPlayerIndex();
+		}
+		else
+		{
+			m_disguiseAsTemplate				= target->getTemplate();
+			m_disguiseAsPlayerIndex			= target->getControllingPlayer()->getPlayerIndex();
+		}
+		
+		m_enabled										= true;
+		m_transitioningToDisguise		= true; //Means we are gaining disguise over time.
+		m_disguiseTransitionFrames	= data->m_disguiseTransitionFrames;
+		m_disguiseHalfpointReached  = false;
+
+		//Wake up so I can process!
+		setWakeFrame( getObject(), UPDATE_SLEEP_NONE );
+
+	}
+	else if( m_disguised )
+	{
+		m_disguiseAsTemplate				= NULL;
+		m_disguiseAsPlayerIndex			= 0;
+		m_disguiseTransitionFrames	= data->m_disguiseRevealTransitionFrames;
+		m_transitioningToDisguise		= false; //Means we are losing the disguise over time.
+		m_disguiseHalfpointReached  = false;
+	}
+
+	Drawable *draw = self->getDrawable();
+	if( draw && LogicThread::isSelectedForTick( draw ) )
+	{
+		TheControlBar->markUIDirty();
+	}
+	
+}
+
+//-------------------------------------------------------------------------------------------------
+void StealthUpdate::changeVisualDisguise()
+{
+	Object *self = getObject();
+	const StealthUpdateModuleData *data = getStealthUpdateModuleData();
+
+	Drawable *draw = self->getDrawable();
+	// We need to maintain our selection across the un/disguise, so pull selected out here.
+	Bool selected = LogicThread::isSelectedForTick( draw );
+
+	if( m_disguiseAsTemplate )
+	{
+		Player *player = ThePlayerList->getNthPlayer( m_disguiseAsPlayerIndex );
+
+		ModelConditionFlags flags = draw->getModelConditionFlags();
+		
+		//Get rid of the old instance!
+		TheGameClient->destroyDrawable( draw );
+
+		draw = TheThingFactory->newDrawable( m_disguiseAsTemplate );
+		if( draw )
+		{
+			TheGameLogic->bindObjectAndDrawable(self, draw);
+			draw->setPosition( self->getPosition() );
+			draw->setOrientation( self->getOrientation() );
+			draw->setModelConditionFlags( flags );
+			draw->updateDrawable();
+			self->getPhysics()->resetDynamicPhysics();
+			if( selected )
+			{
+				TheInGameUI->selectDrawable( draw );
+			}
+			Player *clientPlayer = ThePlayerList->getLocalPlayer();
+			if( self->getControllingPlayer()->getRelationship( clientPlayer->getDefaultTeam() ) != ALLIES && clientPlayer->isPlayerActive() )
+			{
+				//Neutrals and enemies will see this disguised unit as the team it's disguised as.
+				if (TheGlobalData->m_timeOfDay == TIME_OF_DAY_NIGHT)
+					draw->setIndicatorColor( player->getPlayerNightColor() );
+				else
+					draw->setIndicatorColor( player->getPlayerColor() );
+			}
+			else
+			{
+				//If it's on our team or our ally's team, then show it's true colors.
+				if (TheGlobalData->m_timeOfDay == TIME_OF_DAY_NIGHT)
+					draw->setIndicatorColor( self->getNightIndicatorColor() );
+				else
+					draw->setIndicatorColor( self->getIndicatorColor() );
+			}
+		}
+
+		//Play a disguise sound!
+		AudioEventRTS sound = *self->getTemplate()->getPerUnitSound( "DisguiseStarted" );
+		sound.setObjectID( self->getID() );
+		TheAudio->addAudioEvent( &sound );
+
+		FXList::doFXPos( data->m_disguiseFX, self->getPosition() );
+
+		m_disguised = true;
+		self->setStatus( MAKE_OBJECT_STATUS_MASK( OBJECT_STATUS_DISGUISED ) );
+		self->setModelConditionState( MODELCONDITION_DISGUISED );
+
+		//33) Did the player ever build a "disguisable" unit and never used the disguise ability?
+		self->getControllingPlayer()->getAcademyStats()->recordVehicleDisguised();
+	}
+	else if( m_disguiseAsPlayerIndex != -1 )
+	{
+		m_disguiseAsPlayerIndex = -1;
+		ModelConditionFlags flags = draw->getModelConditionFlags();
+		
+		//Get rid of the old instance!
+		TheGameClient->destroyDrawable( draw );
+
+		const ThingTemplate *tTemplate = self->getTemplate();
+
+		draw = TheThingFactory->newDrawable( tTemplate );	// the old one was just freed
+		if( draw )
+		{
+			TheGameLogic->bindObjectAndDrawable(self, draw);
+			draw->setPosition( self->getPosition() );
+			draw->setOrientation( self->getOrientation() );
+			draw->setModelConditionFlags( flags );
+			draw->updateDrawable();
+			self->getPhysics()->resetDynamicPhysics();
+			if (TheGlobalData->m_timeOfDay == TIME_OF_DAY_NIGHT)
+				draw->setIndicatorColor( self->getNightIndicatorColor() );
+			else
+				draw->setIndicatorColor( self->getIndicatorColor() );
+			if( selected )
+			{
+				TheInGameUI->selectDrawable( draw );
+			}
+
+			//UGH!
+			//A concrete example is the bomb truck. Different payloads are displayed based on which upgrades have been
+			//made. When the bomb truck disguises as something else, these subobjects are lost because the vector is
+			//stored in W3DDrawModule. When we revert back to the original bomb truck, we call this function to 
+			//recalculate those upgraded subobjects.
+			self->forceRefreshSubObjectUpgradeStatus();
+		}
+
+		Bool successfulReveal = false;
+		AIUpdateInterface *ai = self->getAI();
+		if( ai )
+		{
+			Object *currTarget = ai->getCurrentVictim();
+			if( currTarget )
+			{
+				successfulReveal = true;
+			}
+		}
+
+		//Play a reveal sound!
+		AudioEventRTS sound;
+		if( successfulReveal )
+		{
+			sound = *self->getTemplate()->getPerUnitSound( "DisguiseRevealedSuccess" );
+		}
+		else
+		{
+			sound = *self->getTemplate()->getPerUnitSound( "DisguiseRevealedFailure" );
+		}
+		sound.setObjectID( self->getID() );
+		TheAudio->addAudioEvent( &sound );
+
+		FXList::doFXPos( data->m_disguiseRevealFX, self->getPosition() );
+		m_disguised = false;
+		self->clearStatus( MAKE_OBJECT_STATUS_MASK( OBJECT_STATUS_DISGUISED ) );
+		self->clearModelConditionState( MODELCONDITION_DISGUISED );
+	}
+
+	//Reset the radar (determines color on add)
+	TheRadar->removeObject( self );
+	TheRadar->addObject( self );
+
+	// couldn't possibly need to restore a disguise now :)
+	m_xferRestoreDisguise = FALSE;
+
+}
+
+// ------------------------------------------------------------------------------------------------
+/** CRC */
+// ------------------------------------------------------------------------------------------------
+void StealthUpdate::crc( Xfer *xfer )
+{
+
+	// extend base class
+	UpdateModule::crc( xfer );
+
+}  // end crc
+
+// ------------------------------------------------------------------------------------------------
+/** Xfer method
+	* Version Info:
+	* 1: Initial version */
+// ------------------------------------------------------------------------------------------------
+void StealthUpdate::xfer( Xfer *xfer )
+{
+
+	// version
+	XferVersion currentVersion = 3;	// 3: 2026-11-20: when the next black market check rolls
+	XferVersion version = currentVersion;
+	xfer->xferVersion( &version, currentVersion );
+
+	// extend base class
+	UpdateModule::xfer( xfer );
+
+	// stealth allowed frame
+	xfer->xferUnsignedInt( &m_stealthAllowedFrame );
+
+	// detection expires frame
+	xfer->xferUnsignedInt( &m_detectionExpiresFrame );
+
+	// enabled
+	xfer->xferBool( &m_enabled );
+
+	// pulse phase rate
+	xfer->xferReal( &m_pulsePhaseRate );
+
+	// pulse phase
+	{
+		// 2026-11-22 (v136): the shimmer's phase is drawn from the client's random numbers and only
+		// sets how see-through the drawable is; the replay's own comparisons (never a save) leave it out
+		extern thread_local Bool TheQuietObjectXfer;
+		Real pulsePhase = m_pulsePhase;
+		if( TheQuietObjectXfer && xfer->getXferMode() != XFER_LOAD )
+			pulsePhase = 0.0f;
+		xfer->noteClientBytes( sizeof( pulsePhase ) );		// 2026-12-02: the client's, noted as such (Xfer.h)
+		xfer->xferReal( &pulsePhase );
+		if( xfer->getXferMode() == XFER_LOAD )
+			m_pulsePhase = pulsePhase;
+	}
+
+	// disguise as player index
+	xfer->xferInt( &m_disguiseAsPlayerIndex );
+
+	// disguise as template
+	AsciiString name = m_disguiseAsTemplate ? m_disguiseAsTemplate->getName() : AsciiString::TheEmptyString;
+	xfer->xferAsciiString( &name );
+	if( xfer->getXferMode() == XFER_LOAD )
+	{
+
+		m_disguiseAsTemplate = NULL;
+		if( name.isEmpty() == FALSE )
+		{
+
+			m_disguiseAsTemplate = TheThingFactory->findTemplate( name );
+			if( m_disguiseAsTemplate == NULL )
+			{
+
+				DEBUG_CRASH(( "StealthUpdate::xfer - Unknown template '%s'\n", name.str() ));
+				throw SC_INVALID_DATA;
+
+			}  // end if
+
+		}  // end if
+
+	}  // end if
+
+	// disguise transition frames
+	xfer->xferUnsignedInt( &m_disguiseTransitionFrames );
+
+	// disguise halfpoint reached
+	xfer->xferBool( &m_disguiseHalfpointReached );
+
+	// transitioning to disguise
+	xfer->xferBool( &m_transitioningToDisguise );
+
+	// disguised
+	xfer->xferBool( &m_disguised );
+
+	if( version >= 2 )
+	{
+		xfer->xferUnsignedInt( &m_framesGranted );
+	}
+
+	// 2026-11-20: when the next black market check rolls, so a replay that jumps to a saved moment plays on exactly as the match did
+	if( version >= 3 )
+	{
+		xfer->xferUnsignedInt( &m_nextBlackMarketCheckFrame );
+	}
+
+}  // end xfer
+
+// ------------------------------------------------------------------------------------------------
+/** Load post process */
+// ------------------------------------------------------------------------------------------------
+void StealthUpdate::loadPostProcess( void )
+{
+
+	// extend base class
+	UpdateModule::loadPostProcess();
+
+	//
+	// we will need to restore our disguise when the game is ready to run ... NOTE that we
+	// cannot restore it here because if we called changeVisualDisguise() it would
+	// destroy our drawable and create new stuff.  The destruction of a drawable during
+	// a load is *very* bad ... it has a snapshot instance in the game state, other things
+	// may be pointing at it etc.
+	//
+	if( isDisguised() )
+		m_xferRestoreDisguise = TRUE;
+
+}  // end loadPostProcess

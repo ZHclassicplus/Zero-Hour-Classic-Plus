@@ -1,0 +1,1230 @@
+/*
+**	Command & Conquer Generals Zero Hour(tm)
+**	Copyright 2025 Electronic Arts Inc.
+**
+**	This program is free software: you can redistribute it and/or modify
+**	it under the terms of the GNU General Public License as published by
+**	the Free Software Foundation, either version 3 of the License, or
+**	(at your option) any later version.
+**
+**	This program is distributed in the hope that it will be useful,
+**	but WITHOUT ANY WARRANTY; without even the implied warranty of
+**	MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+**	GNU General Public License for more details.
+**
+**	You should have received a copy of the GNU General Public License
+**	along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+// Modified 2025-2026 by Olcay Seygan for Zero Hour Reforged; see the git history.
+// Modified for Zero Hour Classic +, December 2026, by Criteria with Claude (AI by Anthropic)
+
+////////////////////////////////////////////////////////////////////////////////
+//																																						//
+//  (c) 2001-2003 Electronic Arts Inc.																				//
+//																																						//
+////////////////////////////////////////////////////////////////////////////////
+
+
+// FILE: AIGuard.cpp 
+/*---------------------------------------------------------------------------*/
+/* EA Pacific                                                                */
+/* Confidential Information	                                                 */
+/* Copyright (C) 2001 - All Rights Reserved                                  */
+/* DO NOT DISTRIBUTE                                                         */
+/*---------------------------------------------------------------------------*/
+/* Project:    RTS3                                                          */
+/* File name:  AIGuard.cpp                                                   */
+/* Created:    John K. McDonald, Jr., 3/29/2002                              */
+/* Desc:       // Set up guard states for AI                                 */
+/* Revision History:                                                         */
+/*		3/29/2002 : Initial creation                                           */
+/*---------------------------------------------------------------------------*/
+#include "PreRTS.h"	// This must go first in EVERY cpp file int the GameEngine
+
+#include "Common/PerfTimer.h"
+#include "Common/Player.h"
+#include "Common/Team.h"
+#include "Common/Xfer.h"
+#include "Common/ThingTemplate.h"
+#include "GameLogic/AI.h"
+#include "GameLogic/AIPathfind.h"
+#include "GameLogic/AIGuard.h"
+#include "GameLogic/Module/AIUpdate.h"
+#include "GameLogic/Module/BodyModule.h"
+#include "GameLogic/Module/CollideModule.h"
+#include "GameLogic/Object.h"
+#include "GameLogic/PartitionManager.h"
+#include "GameLogic/PolygonTrigger.h"
+
+Bool AIUpdate_keptPathRules( void );		// (G106) AIUpdate.cpp: rules generation 17's kept paths
+
+const Real CLOSE_ENOUGH = (25.0f);
+
+#ifdef _INTERNAL
+// for occasional debugging...
+//#pragma optimize("", off)
+//#pragma MESSAGE("************************************** WARNING, optimization disabled for debugging purposes")
+#endif
+
+static Bool hasAttackedMeAndICanReturnFire( State *thisState, void* /*userData*/ )
+{
+	Object *obj = thisState->getMachineOwner();
+	BodyModuleInterface *bmi = obj ? obj->getBodyModule() : NULL;
+
+	if (!(obj && bmi)) {
+		return FALSE;
+	}
+
+	if (bmi->getClearableLastAttacker() == INVALID_ID) {
+		return FALSE;
+	}
+
+	// K. It appears we have a valid aggressor. Find it, and determine if we can attack it, etc.
+	Object *target = TheGameLogic->findObjectByID(bmi->getClearableLastAttacker());
+	bmi->clearLastAttacker();
+
+	// We use the clearable last attacker because we should continue attacking the guy. But if he 
+	// stops attacking us, then we want our timer to kick us off of him and make us go attack 
+	// other units instead.
+	
+
+	if (!target) {
+		return FALSE;
+	}
+
+	if (obj->getRelationship(target) != ENEMIES) {
+		return FALSE;
+	}
+
+	// This is a quick test on the target. It will be duplicated in getAbleToAttackSpecificObject, 
+	// but the payoff is worth the duplication.
+	if (target->isEffectivelyDead()) {
+		return FALSE;
+	}
+
+	//@todo: Get this out of here. Move it into the declaration of calling this function, or figure
+	// out some way to call it less often.
+
+	if (!obj->isAbleToAttack()) {
+		return FALSE;
+	}
+
+	CanAttackResult result = obj->getAbleToAttackSpecificObject(ATTACK_NEW_TARGET, target, CMD_FROM_AI);
+	if( result == ATTACKRESULT_POSSIBLE || result == ATTACKRESULT_POSSIBLE_AFTER_MOVING )
+	{
+		return TRUE;
+	}
+	return FALSE;
+}
+
+//-- ExitConditions -------------------------------------------------------------------------------
+/**
+ * This returns true if the conditions specified have been met, false otherwise.
+ */
+Bool ExitConditions::shouldExit(const StateMachine* machine) const
+{
+	if (!machine->getGoalObject()) 
+	{
+		if (m_conditionsToConsider & ATTACK_ExitIfNoUnitFound) 
+		{
+			return true;
+		}
+		else
+		{
+			return false;
+		}
+	}
+
+	if (m_conditionsToConsider & ATTACK_ExitIfExpiredDuration) 
+	{
+		if (TheGameLogic->getFrame() >= m_attackGiveUpFrame)
+		{
+			return true;
+		} 
+	}
+	
+	if (m_conditionsToConsider & ATTACK_ExitIfOutsideRadius) 
+	{
+		Coord3D deltaAggressor;
+		Coord3D objPos = *machine->getGoalObject()->getPosition();
+		deltaAggressor.x = objPos.x - m_center.x;
+		deltaAggressor.y = objPos.y - m_center.y;
+//	deltaAggressor.z = objPos.z - m_center.z;
+		deltaAggressor.z = 0; // BGC - when we search for a target we don't account for Z, so why should we here?
+													// changing this fixed a crash where a GLARebelInfantry would be in GuardReturnState, find
+													// a target that is within range, then not be able to attack because its actually out of range.
+													// then it would look for a new target, get the same one, and proceed in an infinite recursive
+													// loop that eventually blew the stack.
+
+		if (deltaAggressor.lengthSqr() > m_radiusSqr) 
+		{
+			return true;
+		} 
+	}
+
+	return false;
+}
+
+
+//-- AIGuardMachine -------------------------------------------------------------------------------
+//--------------------------------------------------------------------------------------
+AIGuardMachine::AIGuardMachine( Object *owner ) : 
+	StateMachine(owner, "AIGuardMachine"),
+	m_targetToGuard(INVALID_ID),
+	m_areaToGuard(NULL),
+	m_nemesisToAttack(INVALID_ID),
+	m_guardMode(GUARDMODE_NORMAL),
+	m_logLastScanFrame(0),
+	m_logLastPick(INVALID_ID)
+{
+	m_positionToGuard.zero();
+	
+	static const StateConditionInfo attackAggressors[] =
+	{
+		StateConditionInfo(hasAttackedMeAndICanReturnFire, AI_GUARD_ATTACK_AGGRESSOR, NULL),
+		StateConditionInfo(NULL, NULL, NULL)	// keep last
+	};
+
+	// order matters: first state is the default state.
+// srj sez: I made "return" the start state, so that if ordered to guard a position
+// that isn't the unit's current position, it moves to that position first.
+	//Kris: Except that guard return is more like an attack move, and will acquire targets while moving there.
+	//This breaks deployAI units because they have to completely unpack before realizing that there is a target in range.
+	//So I'm making AI_GUARD_INNER the first state.
+	// No attackAggressors condition on these two: while the unit is moving (inner sweep, or the
+	// walk back to its post) that condition fought the movement itself, so a guarding unit under
+	// fire stuttered between driving and shooting instead of doing either.
+	defineState( AI_GUARD_INNER,						newInstance(AIGuardInnerState)( this ), AI_GUARD_OUTER, AI_GUARD_OUTER );
+	defineState( AI_GUARD_RETURN,						newInstance(AIGuardReturnState)( this ), AI_GUARD_IDLE, AI_GUARD_INNER );
+	defineState( AI_GUARD_IDLE,							newInstance(AIGuardIdleState)( this ), AI_GUARD_INNER, AI_GUARD_RETURN, attackAggressors );
+	defineState( AI_GUARD_OUTER,						newInstance(AIGuardOuterState)( this ), AI_GUARD_GET_CRATE, AI_GUARD_GET_CRATE );
+	defineState( AI_GUARD_GET_CRATE,				newInstance(AIGuardPickUpCrateState)( this ), AI_GUARD_RETURN, AI_GUARD_RETURN );
+	defineState( AI_GUARD_ATTACK_AGGRESSOR, newInstance(AIGuardAttackAggressorState)( this ), AI_GUARD_INNER, AI_GUARD_INNER );
+}
+
+//--------------------------------------------------------------------------------------
+AIGuardMachine::~AIGuardMachine()
+{
+}
+
+//--------------------------------------------------------------------------------------
+/*static*/ Real AIGuardMachine::getStdGuardRange(const Object* obj)
+{
+	Real visionRange = TheAI->getAdjustedVisionRangeForObject(obj, 
+		AI_VISIONFACTOR_OWNERTYPE | AI_VISIONFACTOR_MOOD | AI_VISIONFACTOR_GUARDINNER);
+
+	return visionRange;
+}
+
+//--------------------------------------------------------------------------------------
+/*static*/ Real AIGuardMachine::getGuardRange(const Object* obj)
+{
+	// The standard range is the unit's own vision, so a mixed group used to guard a different
+	// circle per unit type.  A player's order carries one radius for the whole group.
+	const Real radius = obj->getAI()->getGuardRadius();
+	return radius > 0.0f ? radius : getStdGuardRange(obj);
+}
+
+//--------------------------------------------------------------------------------------
+/* (G110) A long-range unit on guard (a Quad Cannon, Jarmen Kell) spent 3-6 ms on one scan, the same unit every 1-25
+	 frames in a late 56-AI match.  A GUARD SCAN line for a scan of 2 ms or more, or one that picks again what the same
+	 guard picked 30 frames ago or less: the range, the time, how many candidates, the pick, the last pick.  Logging only. */
+#ifdef DEBUG_LOGGING
+static void noteGuardScan( const Object *owner, Real range, Int64 startTicks, Int candidates, const Object *target,
+	UnsignedInt &lastFrame, ObjectID &lastPick )
+{
+	const UnsignedInt now = TheGameLogic->getFrame();
+	const Int64 freq = Clock_Ticks_Per_Second();
+	const Real ms = freq > 0 ? (Real)( (double)( Clock_Ticks() - startTicks ) * 1000.0 / (double)freq ) : 0.0f;
+	const ObjectID pick = target ? target->getID() : INVALID_ID;
+	const Bool again = pick != INVALID_ID && pick == lastPick && now - lastFrame <= 30;
+	if( ms >= 2.0f || again )
+	{
+		static Int s_lines = 0;
+		if( ++s_lines <= 3000 )
+		{
+			const Real dist = target ? sqrtf( ThePartitionManager->getDistanceSquared( owner, target, FROM_BOUNDINGSPHERE_2D ) ) : 0.0f;
+			DEBUG_LOG(( "GUARD SCAN frame %u: '%s' %u (player %d) range %.0f, %.2f ms, %d candidates, picks '%s' %u at %.0f%s (last scan %u frames ago, picked %u)\n",
+				now, owner->getTemplate()->getName().str(), (UnsignedInt)owner->getID(),
+				owner->getControllingPlayer() ? owner->getControllingPlayer()->getPlayerIndex() : -1, range, ms, candidates,
+				target ? target->getTemplate()->getName().str() : "<none>", (UnsignedInt)pick, dist, again ? ", THE SAME AGAIN" : "",
+				lastFrame ? now - lastFrame : 0u, (UnsignedInt)lastPick ));
+		}
+	}
+	lastFrame = now;
+	lastPick = pick;
+}
+#endif
+
+Bool AIGuardMachine::lookForInnerTarget(void)
+{
+	Object* owner = getOwner();
+	if (!owner->isAbleToAttack())
+	{
+		return false;	// my, that was easy
+	}
+
+	// Check if team auto targets same victim.
+	Object *teamVictim = NULL;
+	if (owner->getTeam()->getPrototype()->getTemplateInfo()->m_attackCommonTarget) 
+	{
+		teamVictim = owner->getTeam()->getTeamTargetObject();
+		if (teamVictim) 
+		{
+			setNemesisID(teamVictim->getID());
+			return true;	// Transitions to AIGuardInnerState.
+		}
+	}
+
+	// (G150) looked for before this tick began, or now
+	Object *target = NULL;
+	if (owner->getAI() == NULL || !owner->getAI()->takeTargetLook(AIUpdateInterface::TARGET_LOOK_STATE, target))
+		target = findInnerTarget();
+	if (target)
+	{
+		setNemesisID(target->getID());	
+		return true;	// Transitions to AIGuardInnerState.
+	}
+	return false;
+}
+
+// ------------------------------------------------------------------------------------------------
+/** (G150) see State::lookForTargetAhead.  The builders' and hijackers' guards look on the tick itself. */
+// ------------------------------------------------------------------------------------------------
+void AIGuardMachine::lookForInnerTargetAhead( UnsignedInt next )
+{
+	Object *owner = getOwner();
+	if (owner->isEffectivelyDead() || !owner->isAbleToAttack() || owner->getTemplate()->isEnterGuard() || owner->getAI() == NULL)
+		return;
+	owner->getAI()->keepTargetLook(AIUpdateInterface::TARGET_LOOK_STATE, next, findInnerTarget());
+}
+
+// ------------------------------------------------------------------------------------------------
+Object *AIGuardMachine::findInnerTarget(void)
+{
+	Object* owner = getOwner();
+#ifdef DEBUG_LOGGING
+	const Int64 logScanStart = Clock_Ticks();
+	Int logCandidates = -1;
+#endif
+
+	Object* targetToGuard = findTargetToGuardByID();
+	Coord3D pos = targetToGuard ? *targetToGuard->getPosition() : *getPositionToGuard();
+
+	const PolygonTrigger*								area = getAreaToGuard();
+	PartitionFilterRelationship					f1(owner, PartitionFilterRelationship::ALLOW_ENEMIES);
+	PartitionFilterPossibleToAttack			f2(ATTACK_NEW_TARGET, owner, CMD_FROM_AI);
+	PartitionFilterSameMapStatus				filterMapStatus(owner);
+	PartitionFilterPolygonTrigger				f3(area);
+	PartitionFilterIsFlying							f4;
+	PartitionFilterRelationship					f5(owner, PartitionFilterRelationship::ALLOW_NEUTRAL);
+	PartitionFilterPossibleToEnter			f6(owner, CMD_FROM_AI);
+	PartitionFilterPossibleToHijack			f7(owner, CMD_FROM_AI);
+	PartitionFilterFreeOfFog						filterFogged(owner->getControllingPlayer()->getPlayerIndex());
+
+	PartitionFilter *filters[16];
+	Int count = 0;
+	// with f1 in the list only enemy players' cells can hold an answer
+	PlayerMaskType searchPlayers = PLAYERMASK_ALL;
+
+	// Enter Guard state
+	if (owner->getTemplate()->isEnterGuard())
+	{
+		filters[count++] = &f6;
+
+		// Hijack Guard state
+		if (owner->getTemplate()->isHijackGuard())
+		{
+			filters[count++] = &f1;
+			filters[count++] = &f7;
+			searchPlayers = owner->getTeam()->getEnemyPlayerMask();
+		}
+		else
+		{
+			filters[count++] = &f5;
+		}
+	}
+	// Attack Guard state
+	else
+	{
+		filters[count++] = &f1;
+		filters[count++] = &f2;
+		searchPlayers = owner->getTeam()->getEnemyPlayerMask();
+	}
+
+	filters[count++] = &filterMapStatus;
+	// A guard used to lock onto enemies standing in fog, which every other auto-target refuses
+	// (getNextMoodTarget's UNFOGGED). It picks from what its player can see now.
+	// Aircraft keep EA's rule: a guarding plane flies to the post and circles it, so it sees only
+	// its own sight radius of a circle that can be 800 wide, and an enemy at the edge was never
+	// taken. It reveals whatever it flies at anyway.
+	if (!owner->isKindOf(KINDOF_AIRCRAFT))
+		filters[count++] = &filterFogged;
+
+	Real visionRange = AIGuardMachine::getGuardRange(owner);
+
+	if (area) 
+	{
+		UnsignedInt checkFrame = TheGameLogic->getFrameObjectsChangedTriggerAreas()+TheAI->getAiData()->m_guardEnemyScanRate;
+		if (TheGameLogic->getFrame()>checkFrame) {
+			return NULL; 
+		}
+		filters[count++] = &f3;
+		visionRange = area->getRadius();
+		area->getCenterPoint(&pos);
+	}
+
+	if (getGuardMode() == GUARDMODE_GUARD_FLYING_UNITS_ONLY) 
+	{
+		// only consider flying targets
+		filters[count++] = &f4;
+	}
+
+	// (G109, rules generation 20) the target its last attack path found no firing spot for is passed over for ten seconds
+	// (G113, rules generation 24) and the older ones still running, up to sixteen (getUnreachableVictims)
+	ObjectID unreachable[ PartitionFilterRejectObjectIDs::MAX_IDS ];
+	const Int unreachableCount = owner->getAI() ? owner->getAI()->getUnreachableVictims( unreachable, PartitionFilterRejectObjectIDs::MAX_IDS ) : 0;
+	PartitionFilterRejectObjectIDs filterUnreachable( unreachable, unreachableCount );
+	if (unreachableCount > 0)
+	{
+		filters[count++] = &filterUnreachable;
+		extern Int TheUnreachableStats[ 6 ];
+		++TheUnreachableStats[ 1 ];
+		if (unreachableCount > 1)
+			++TheUnreachableStats[ 5 ];
+	}
+
+	filters[count++] = NULL;
+
+	PartitionManager::QueryAsker queryAsker(owner);		// (G134) a guard's search round its post is the guard's
+//	SimpleObjectIterator* iter = ThePartitionManager->iterateObjectsInRange(
+//					&pos, visionRange, FROM_CENTER_2D, filters, ITER_SORTED_NEAR_TO_FAR);
+//	MemoryPoolObjectHolder hold(iter);
+//	Object* target = iter->first();
+//
+// srj sez: the above code is stupid and slow. since we only want the closest object,
+// just ask for that; the above has to find ALL objects in range, but we ignore all 
+// but the first (closest).
+//
+	Object* target = NULL;
+	if (owner->isKindOf(KINDOF_AIRCRAFT) && !owner->getTemplate()->isEnterGuard())
+	{
+		// A plane's one bomb went on the nearest thing in the circle, usually a soldier, and it flew home
+		// to rearm with the factory beside him standing: buildings first, then vehicles, then infantry.
+		SimpleObjectIterator* iter = ThePartitionManager->iterateObjectsInRange(&pos, visionRange, FROM_CENTER_2D, filters, ITER_FASTEST);
+		MemoryPoolObjectHolder hold(iter);
+		Int bestClass = 0;
+		Real bestDistSqr = 0.0f;
+		Real distSqr;
+		for (Object* other = iter->firstWithNumeric(&distSqr); other; other = iter->nextWithNumeric(&distSqr))
+		{
+			Int otherClass = aiGuardAirTargetClass(other->isKindOf(KINDOF_STRUCTURE), other->isKindOf(KINDOF_VEHICLE), other->isKindOf(KINDOF_INFANTRY));
+			if (target == NULL || aiGuardAirTargetBeats(otherClass, distSqr, other->getID(), bestClass, bestDistSqr, target->getID()))
+			{
+				target = other;
+				bestClass = otherClass;
+				bestDistSqr = distSqr;
+			}
+		}
+		if (target)
+			DEBUG_LOG(("GUARD AIR: frame %d '%s' %d picks '%s' %d, class %d\n", TheGameLogic->getFrame(),
+				owner->getTemplate()->getName().str(), owner->getID(), target->getTemplate()->getName().str(), target->getID(), bestClass));
+	}
+	else if (!owner->getTemplate()->isEnterGuard())
+	{
+		// what its weapons kill best in the circle, the way every other unit picks its own target:
+		// gathered from enemy cells with the cheap filters, and the attack and fog questions asked
+		// only of a candidate that would take the lead (as findClosestEnemy does)
+		PartitionFilter* gather[8];
+		Int g = 0;
+		gather[g++] = &f1;
+		gather[g++] = &filterMapStatus;
+		if (area)
+			gather[g++] = &f3;
+		if (getGuardMode() == GUARDMODE_GUARD_FLYING_UNITS_ONLY)
+			gather[g++] = &f4;
+		gather[g] = NULL;
+		PartitionFilter* late[] = { &f2, &filterFogged, NULL, NULL };
+		if (unreachableCount > 0)
+			late[2] = &filterUnreachable;		// (G109; G113: every target passed over now)
+		SimpleObjectIterator* iter = ThePartitionManager->iterateObjectsInRange(&pos, visionRange, FROM_CENTER_2D, gather, ITER_FASTEST, searchPlayers);
+		MemoryPoolObjectHolder hold(iter);
+#ifdef DEBUG_LOGGING
+		target = TheAI->pickBestTarget(owner, iter, late, &logCandidates);
+#else
+		target = TheAI->pickBestTarget(owner, iter, late);
+#endif
+	}
+	else
+		target = ThePartitionManager->getClosestObject(&pos, visionRange, FROM_CENTER_2D, filters, NULL, NULL, searchPlayers);
+#ifdef DEBUG_LOGGING
+	noteGuardScan( owner, visionRange, logScanStart, logCandidates, target, m_logLastScanFrame, m_logLastPick );
+#endif
+	return target;
+}
+
+// ------------------------------------------------------------------------------------------------
+/** CRC */
+// ------------------------------------------------------------------------------------------------
+void AIGuardMachine::crc( Xfer *xfer )
+{
+}  // end crc
+
+// ------------------------------------------------------------------------------------------------
+/** Xfer Method */
+// ------------------------------------------------------------------------------------------------
+void AIGuardMachine::xfer( Xfer *xfer )
+{
+  // version
+  XferVersion currentVersion = 3;	// 3: 2026-11-20: m_guardMode
+  XferVersion version = currentVersion;
+  xfer->xferVersion( &version, currentVersion );
+
+	if (version>=2) {
+		StateMachine::xfer(xfer);	// Forgot this in initial implementation.  jba.
+	}
+
+	xfer->xferObjectID(&m_targetToGuard);
+	xfer->xferObjectID(&m_nemesisToAttack);
+	xfer->xferCoord3D(&m_positionToGuard);
+
+	AsciiString triggerName;
+	if (m_areaToGuard) triggerName = m_areaToGuard->getTriggerName();
+	xfer->xferAsciiString(&triggerName);
+	if (xfer->getXferMode() == XFER_LOAD)
+	{
+		if (triggerName.isNotEmpty()) {
+			m_areaToGuard = TheTerrainLogic->getTriggerAreaByName(triggerName);
+		}
+	} 
+
+	// 2026-11-20: normal, without pursuit or flying units only.  AIGuardState::onEnter hands it
+	// over when the guard starts; a load builds the machine fresh, so every guard came back a normal one
+	// and chased and picked targets that a guard without pursuit or an anti-air guard leaves alone.
+	if (version >= 3)
+	{
+		Int guardMode = (Int)m_guardMode;
+		xfer->xferInt(&guardMode);
+		m_guardMode = (GuardMode)guardMode;
+
+		/* Where the unit being guarded stood when the idle state last looked.  The idle state keeps it from
+			 one wait to the next, but a machine saves only the state it is in, and a load builds every state
+			 new: loaded as nowhere, the first look after a load found the guardee "moved" and sent the guard
+			 back to it.  Saved here, with the machine, whichever state it is in. */
+		AIGuardIdleState *idle = (AIGuardIdleState *)internalGetState( AI_GUARD_IDLE );
+		Coord3D guardeePos;
+		guardeePos.zero();
+		if (idle)
+			guardeePos = *idle->friend_getGuardeePos();
+		xfer->xferCoord3D(&guardeePos);
+		if (idle && xfer->getXferMode() == XFER_LOAD)
+			*idle->friend_getGuardeePos() = guardeePos;
+	}
+
+}  // end xfer
+
+// ------------------------------------------------------------------------------------------------
+/** Load post process */
+// ------------------------------------------------------------------------------------------------
+void AIGuardMachine::loadPostProcess( void )
+{
+}  // end loadPostProcess
+
+//-- AIGuardInnerState ----------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------
+/** CRC */
+// ------------------------------------------------------------------------------------------------
+void AIGuardInnerState::crc( Xfer *xfer )
+{
+}  // end crc
+
+// ------------------------------------------------------------------------------------------------
+/** Xfer Method */
+// ------------------------------------------------------------------------------------------------
+void AIGuardInnerState::xfer( Xfer *xfer )
+{
+  // version
+  // 2: 2026-11-20: the attack or entry under way and its exit conditions, which a load used to start over
+  XferVersion currentVersion = 2;
+  XferVersion version = currentVersion;
+  xfer->xferVersion( &version, currentVersion );
+
+	if( version >= 2 )
+	{
+		xfer->xferInt( &m_exitConditions.m_conditionsToConsider );
+		xfer->xferCoord3D( &m_exitConditions.m_center );
+		xfer->xferReal( &m_exitConditions.m_radiusSqr );
+		xfer->xferUnsignedInt( &m_exitConditions.m_attackGiveUpFrame );
+		AIGuard_xferAttackState( xfer, getMachine(), m_attackState, FALSE, &m_exitConditions );
+		AIGuard_xferEnterState( xfer, getMachine(), m_enterState );
+		if( xfer->getXferMode() == XFER_LOAD )
+			m_subStateLoaded = TRUE;
+	}
+}  // end xfer
+
+// ------------------------------------------------------------------------------------------------
+/** Load post process */
+// ------------------------------------------------------------------------------------------------
+void AIGuardInnerState::loadPostProcess( void )
+{
+	// 2026-11-20: a save that holds the attack under way goes on with it; an older one starts it over
+	if( m_subStateLoaded )
+	{
+		m_subStateLoaded = FALSE;
+		return;
+	}
+	onEnter();
+}  // end loadPostProcess
+
+//--------------------------------------------------------------------------------------
+StateReturnType AIGuardInnerState::onEnter( void )
+{
+	// See if we try to enter the target
+	if (getMachineOwner()->getTemplate()->isEnterGuard())
+	{
+		Object* nemesis = TheGameLogic->findObjectByID(getGuardMachine()->getNemesisID()) ;
+		if (nemesis == NULL) 
+		{
+			DEBUG_LOG_DEV(("Unexpected NULL nemesis in AIGuardInnerState.\n"));
+			return STATE_SUCCESS;
+		}
+		m_enterState = newInstance(AIEnterState)(getMachine());
+
+		m_enterState->getMachine()->setGoalObject(nemesis);
+
+		StateReturnType returnVal = m_enterState->onEnter();
+		if (returnVal == STATE_CONTINUE) {
+			return STATE_CONTINUE;
+		}
+	}
+	// Or try to destroy the target
+	else
+	{
+		Object* targetToGuard = getGuardMachine()->findTargetToGuardByID();
+		Coord3D pos = targetToGuard ? *targetToGuard->getPosition() : *getGuardMachine()->getPositionToGuard();
+		Object* nemesis = TheGameLogic->findObjectByID(getGuardMachine()->getNemesisID()) ;
+		if (nemesis == NULL) 
+		{
+			DEBUG_LOG_DEV(("Unexpected NULL nemesis in AIGuardInnerState.\n"));
+			return STATE_SUCCESS;
+		}
+		m_exitConditions.m_center = pos;
+		m_exitConditions.m_radiusSqr = sqr(AIGuardMachine::getGuardRange(getMachineOwner()));
+		m_exitConditions.m_conditionsToConsider = (ExitConditions::ATTACK_ExitIfOutsideRadius | 
+																								ExitConditions::ATTACK_ExitIfNoUnitFound);
+
+		m_attackState = newInstance(AIAttackState)(getMachine(), false, true, false, &m_exitConditions);
+
+		m_attackState->getMachine()->setGoalObject(nemesis);
+
+		StateReturnType returnVal = m_attackState->onEnter();
+		if (returnVal == STATE_CONTINUE) {
+			return STATE_CONTINUE;
+		}
+	}
+
+	// if we had no one to attack, we were successful, so go to the next state.
+	return STATE_SUCCESS;
+}
+
+//--------------------------------------------------------------------------------------
+StateReturnType AIGuardInnerState::update( void )
+{
+	if (m_attackState)
+	{
+		// if the position has moved (IE we're guarding an object), move with it.
+		Object* targetToGuard = getGuardMachine()->findTargetToGuardByID();
+		if (targetToGuard) 
+		{
+			m_exitConditions.m_center = *targetToGuard->getPosition();
+		}
+		
+		return m_attackState->update();
+	}
+	else if (m_enterState)
+	{
+		return m_enterState->update();
+	}
+
+	return STATE_SUCCESS;
+}
+
+//--------------------------------------------------------------------------------------
+void AIGuardInnerState::onExit( StateExitType status )
+{
+	Object *obj = getMachineOwner();
+	if (m_attackState) 
+	{
+		m_attackState->onExit(status);
+		m_attackState->deleteInstance();
+		m_attackState = NULL;
+	}
+	else if (m_enterState)
+	{
+		m_enterState->onExit(status);
+		m_enterState->deleteInstance();
+		m_enterState = NULL;
+	}
+	
+	if (obj->getTeam()) 
+	{
+		obj->getTeam()->setTeamTargetObject(NULL); // clear the target.
+	}
+}
+
+//-- AIGuardOuterState ----------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------
+/** CRC */
+// ------------------------------------------------------------------------------------------------
+void AIGuardOuterState::crc( Xfer *xfer )
+{
+}  // end crc
+
+// ------------------------------------------------------------------------------------------------
+/** Xfer Method */
+// ------------------------------------------------------------------------------------------------
+void AIGuardOuterState::xfer( Xfer *xfer )
+{
+  // version
+  // 2: 2026-11-20: the attack under way and its exit conditions, which a load used to start over
+  XferVersion currentVersion = 2;
+  XferVersion version = currentVersion;
+  xfer->xferVersion( &version, currentVersion );
+
+	if( version >= 2 )
+	{
+		xfer->xferInt( &m_exitConditions.m_conditionsToConsider );
+		xfer->xferCoord3D( &m_exitConditions.m_center );
+		xfer->xferReal( &m_exitConditions.m_radiusSqr );
+		xfer->xferUnsignedInt( &m_exitConditions.m_attackGiveUpFrame );
+		AIGuard_xferAttackState( xfer, getMachine(), m_attackState, FALSE, &m_exitConditions );
+		if( xfer->getXferMode() == XFER_LOAD )
+			m_subStateLoaded = TRUE;
+	}
+}  // end xfer
+
+// ------------------------------------------------------------------------------------------------
+/** Load post process */
+// ------------------------------------------------------------------------------------------------
+void AIGuardOuterState::loadPostProcess( void )
+{
+	// 2026-11-20: a save that holds the attack under way goes on with it; an older one starts it over
+	if( m_subStateLoaded )
+	{
+		m_subStateLoaded = FALSE;
+		return;
+	}
+	onEnter();
+}  // end loadPostProcess
+
+//--------------------------------------------------------------------------------------
+StateReturnType AIGuardOuterState::onEnter( void )
+{
+	if (getGuardMachine()->getGuardMode() == GUARDMODE_GUARD_WITHOUT_PURSUIT)
+	{
+		// "patrol" mode does not follow targets outside the guard area.
+		return STATE_SUCCESS;
+	}
+
+	Object* targetToGuard = getGuardMachine()->findTargetToGuardByID();
+	Coord3D pos = targetToGuard ? *targetToGuard->getPosition() : *getGuardMachine()->getPositionToGuard();
+
+	Object* nemesis = TheGameLogic->findObjectByID(getGuardMachine()->getNemesisID()) ;
+	if (nemesis == NULL) 
+	{
+		DEBUG_LOG_DEV(("Unexpected NULL nemesis in AIGuardInnerState.\n"));
+		return STATE_SUCCESS;
+	}
+	Object *obj = getMachineOwner();
+
+	Real range = TheAI->getAdjustedVisionRangeForObject(obj, AI_VISIONFACTOR_OWNERTYPE | AI_VISIONFACTOR_MOOD);
+	// the chase leash never ends inside the circle the player drew
+	if (range < obj->getAI()->getGuardRadius())
+		range = obj->getAI()->getGuardRadius();
+
+	const PolygonTrigger *area = getGuardMachine()->getAreaToGuard();
+	if (area) 
+	{
+		if (range < area->getRadius()) 
+			range = area->getRadius();
+		area->getCenterPoint(&pos);
+	}
+	m_exitConditions.m_center = pos;
+	m_exitConditions.m_radiusSqr = sqr(range);
+	m_exitConditions.m_attackGiveUpFrame = TheGameLogic->getFrame() + TheAI->getAiData()->m_guardChaseUnitFrames;
+	m_exitConditions.m_conditionsToConsider = (ExitConditions::ATTACK_ExitIfExpiredDuration | 
+																								ExitConditions::ATTACK_ExitIfOutsideRadius | 
+																								ExitConditions::ATTACK_ExitIfNoUnitFound);
+
+	m_attackState = newInstance(AIAttackState)(getMachine(), false, true, false, &m_exitConditions);
+	m_attackState->getMachine()->setGoalObject(nemesis);
+
+	StateReturnType returnVal = m_attackState->onEnter();
+	if (returnVal == STATE_CONTINUE) {
+		return STATE_CONTINUE;
+	}
+
+	// if we had no one to attack, we were successful, so go to the next state.
+	return STATE_SUCCESS;
+}
+
+//--------------------------------------------------------------------------------------
+StateReturnType AIGuardOuterState::update( void )
+{
+	if (m_attackState==NULL) return STATE_SUCCESS;
+
+	// if the position has moved (IE we're guarding an object), move with it.
+	Object* targetToGuard = getGuardMachine()->findTargetToGuardByID();
+	if (targetToGuard) 
+	{
+		m_exitConditions.m_center = *targetToGuard->getPosition();
+	}
+
+	Object* goalObj = m_attackState->getMachineGoalObject();
+	if (goalObj) 
+	{
+		Coord3D deltaAggr;
+		deltaAggr.x = m_exitConditions.m_center.x - goalObj->getPosition()->x;
+		deltaAggr.y = m_exitConditions.m_center.y - goalObj->getPosition()->y;
+		deltaAggr.z = m_exitConditions.m_center.z - goalObj->getPosition()->z;
+		Real visionSqr = sqr(AIGuardMachine::getGuardRange(getMachineOwner()));
+		if (deltaAggr.lengthSqr() <= visionSqr) 
+		{
+			// reset the counter
+			m_exitConditions.m_attackGiveUpFrame = TheGameLogic->getFrame() + TheAI->getAiData()->m_guardChaseUnitFrames;
+		}
+	}
+	
+	return m_attackState->update();
+}
+
+//--------------------------------------------------------------------------------------
+void AIGuardOuterState::onExit( StateExitType status )
+{
+	if (m_attackState) 
+	{
+		m_attackState->onExit(status);
+		m_attackState->deleteInstance();
+		m_attackState = NULL;
+	}
+}
+
+//-- AIGuardReturnState ----------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------
+/** CRC */
+// ------------------------------------------------------------------------------------------------
+void AIGuardReturnState::crc( Xfer *xfer )
+{
+}  // end crc
+
+// ------------------------------------------------------------------------------------------------
+/** Xfer Method */
+// ------------------------------------------------------------------------------------------------
+void AIGuardReturnState::xfer( Xfer *xfer )
+{
+  // version
+  XferVersion currentVersion = 3;	// 2: 2026-11-20: whether the guard stayed at its post  3: the walk back itself
+  XferVersion version = currentVersion;
+  xfer->xferVersion( &version, currentVersion );
+	
+	xfer->xferUnsignedInt(&m_nextReturnScanTime);
+
+	// 2026-11-20: whether the guard stayed at its post, so a replay that jumps to a saved moment plays on exactly as the match did
+	if( version >= 2 )
+	{
+		xfer->xferBool( &m_stayedAtPost );
+	}
+
+	// 2026-11-20: the walk back to the post, which EA left out
+	if( version >= 3 )
+		AIInternalMoveToState::xfer( xfer );
+
+}  // end xfer
+
+// ------------------------------------------------------------------------------------------------
+/** Load post process */
+// ------------------------------------------------------------------------------------------------
+void AIGuardReturnState::loadPostProcess( void )
+{
+}  // end loadPostProcess
+
+
+//--------------------------------------------------------------------------------------
+/** (G110) diagnostics: a guard sent back with neither an area nor a living unit to guard - to a guarded unit that is
+	gone, or, its order's kind lost (AIUpdate.cpp noteGuardOrderKept), to a spot it never had: the map's corner. */
+extern Bool AIUpdate_guardOrderRules( void );
+extern Bool AIUpdate_rules22( void );
+extern Int TheGuardStats[ 4 ];
+static void noteGuardReturnWithout( const Object *owner, ObjectID guarded, const Coord3D *goal )
+{
+	const Bool corner = goal->x == 0.0f && goal->y == 0.0f;
+	if (corner)
+		++TheGuardStats[ 1 ];
+	if (guarded != INVALID_ID)
+		++TheGuardStats[ 2 ];
+#ifdef DEBUG_LOGGING
+	static Int s_lines = 0;
+	if (corner && s_lines < 300)
+	{
+		++s_lines;
+		DEBUG_LOG(( "GUARD RETURN TO THE CORNER frame %u: '%s' %u goes back to (0,0): %s\n", TheGameLogic->getFrame(),
+			owner->getTemplate()->getName().str(), (UnsignedInt)owner->getID(),
+			guarded != INVALID_ID ? "the unit it guarded is gone" : "no spot, unit or area to guard (the order's kind lost)" ));
+	}
+#endif
+}
+//--------------------------------------------------------------------------------------
+StateReturnType AIGuardReturnState::onEnter( void )
+{
+	UnsignedInt now = TheGameLogic->getFrame();
+	m_nextReturnScanTime = now + GameLogicRandomValue(0, TheAI->getAiData()->m_guardEnemyReturnScanRate);
+	m_leftForTarget = FALSE;		// (G106)
+
+// no, no, no, don't do this in onEnter, unless you like really slow maps. (srj)
+//	if (getGuardMachine()->lookForInnerTarget()) 
+//		return STATE_FAILURE; // early termination because we found a target.
+
+	Object* targetToGuard = getGuardMachine()->findTargetToGuardByID();
+	// (G110, rules generation 21) where the guarded unit stands, kept for when it is gone: the guard then guards the place
+	// it last stood instead of the spot the guard machine never had, the map's corner (0,0)
+	if (targetToGuard != NULL && AIUpdate_guardOrderRules())
+		getGuardMachine()->setTargetPositionToGuard( targetToGuard->getPosition() );
+	m_goalPosition = targetToGuard ? *targetToGuard->getPosition() : *getGuardMachine()->getPositionToGuard();
+
+	const PolygonTrigger *area = getGuardMachine()->getAreaToGuard();
+	if (area) 
+	{
+		area->getCenterPoint(&m_goalPosition);
+		// (G111, rules generation 22) a guard of an area that stands in the area is home already: EA walked it back to the
+		// area's middle after every fight, and where the middle could not be reached (start spot 7's base on Hotstepper v3)
+		// it asked for the way there again and again, 16 ms a search
+		if (AIUpdate_rules22())
+		{
+			const Coord3D *at = getMachineOwner()->getPosition();
+			ICoord3D cell;
+			cell.x = REAL_TO_INT_FLOOR( at->x );
+			cell.y = REAL_TO_INT_FLOOR( at->y );
+			cell.z = REAL_TO_INT_FLOOR( at->z );
+			if (area->pointInTrigger( cell ))
+			{
+				++TheGuardStats[ 3 ];
+				m_stayedAtPost = TRUE;
+				return STATE_SUCCESS;
+			}
+		}
+	}
+	else if (targetToGuard == NULL)
+	{
+		noteGuardReturnWithout( getMachineOwner(), getGuardMachine()->getTargetToGuardID(), &m_goalPosition );		// (G110) diagnostics
+	}
+	AIUpdateInterface *ai = getMachineOwner()->getAIUpdateInterface(); 
+	if (ai && ai->isDoingGroundMovement()) 
+	{
+		TheAI->pathfinder()->adjustDestination(getMachineOwner(), ai->getLocomotorSet(), &m_goalPosition);
+	}
+
+	// A deployed unit (Nuke Cannon, Sentry Drone) that is still standing at its post has nothing
+	// to return to. Asking for a path anyway made DeployStyleAIUpdate pack it up after every kill,
+	// drive nowhere, then unpack again on guard idle.
+	const Coord3D *pos = getMachineOwner()->getPosition();
+	Real dx = m_goalPosition.x - pos->x;
+	Real dy = m_goalPosition.y - pos->y;
+	m_stayedAtPost = getMachineOwner()->testStatus(OBJECT_STATUS_DEPLOYED) && dx*dx + dy*dy <= 4*PATHFIND_CELL_SIZE_F*PATHFIND_CELL_SIZE_F;
+	if (m_stayedAtPost)
+	{
+		return STATE_SUCCESS;
+	}
+
+	setAdjustsDestination(true);
+	return AIInternalMoveToState::onEnter();
+}
+
+//--------------------------------------------------------------------------------------
+StateReturnType AIGuardReturnState::update( void )
+{
+	UnsignedInt now = TheGameLogic->getFrame();
+	if (now >= m_nextReturnScanTime)
+	{
+		m_nextReturnScanTime = now + TheAI->getAiData()->m_guardEnemyReturnScanRate;
+		if (getGuardMachine()->lookForInnerTarget()) 
+		{
+			m_leftForTarget = TRUE;		// (G106) see onExit
+			return STATE_FAILURE; // early termination because we found a target.
+		}
+	}
+
+	// Just let the return movement finish.
+	return AIInternalMoveToState::update();
+}
+
+//--------------------------------------------------------------------------------------
+void AIGuardReturnState::onExit( StateExitType status )
+{
+	if (m_stayedAtPost)
+		return;
+	/* (G106, rules generation 17) A target turned up on the walk back: the walk is interrupted, not over, and the
+		 guard comes back to it once the target is dealt with - in a 64-player Hotstepper match Tunnel Defenders
+		 went from this walk to a target they could not get at and back, every 6-25 frames, and every time asked for their
+		 whole way back again, 16-19 ms a search.  The path is kept, and walked on when the walk back asks for the same
+		 spot from where it stopped (AIUpdateInterface::keepPathForResume). */
+	if (m_leftForTarget && AIUpdate_keptPathRules())
+	{
+		AIUpdateInterface *ai = getMachineOwner()->getAI();
+		if (ai)
+			ai->keepPathForResume( getMachineOwner()->getPosition(), TheGameLogic->getFrame(), FALSE );
+	}
+	m_leftForTarget = FALSE;
+	AIInternalMoveToState::onExit( status );
+}
+
+//-- AIGuardIdleState ----------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------
+/** CRC */
+// ------------------------------------------------------------------------------------------------
+void AIGuardIdleState::crc( Xfer *xfer )
+{
+}  // end crc
+
+// ------------------------------------------------------------------------------------------------
+/** Xfer Method */
+// ------------------------------------------------------------------------------------------------
+void AIGuardIdleState::xfer( Xfer *xfer )
+{
+  // version
+  XferVersion currentVersion = 1;
+  XferVersion version = currentVersion;
+  xfer->xferVersion( &version, currentVersion );
+	
+	xfer->xferUnsignedInt(&m_nextEnemyScanTime);
+}  // end xfer
+
+// ------------------------------------------------------------------------------------------------
+/** Load post process */
+// ------------------------------------------------------------------------------------------------
+void AIGuardIdleState::loadPostProcess( void )
+{
+}  // end loadPostProcess
+
+//--------------------------------------------------------------------------------------
+StateReturnType AIGuardIdleState::onEnter( void )
+{
+	// first time thru, use a random amount so that everyone doesn't scan on the same frame,
+	// to avoid "spikes". 
+	UnsignedInt now = TheGameLogic->getFrame();
+	m_nextEnemyScanTime = now + GameLogicRandomValue(0, TheAI->getAiData()->m_guardEnemyScanRate);
+
+	return STATE_CONTINUE;
+}
+
+//--------------------------------------------------------------------------------------
+StateReturnType AIGuardIdleState::update( void )
+{
+	//DEBUG_LOG(("AIGuardIdleState frame %d: %08lx\n",TheGameLogic->getFrame(),getMachineOwner()));
+
+	UnsignedInt now = TheGameLogic->getFrame();
+	if (now < m_nextEnemyScanTime)
+		return STATE_SLEEP(m_nextEnemyScanTime - now);
+
+	m_nextEnemyScanTime = now + TheAI->getAiData()->m_guardEnemyScanRate;
+
+#ifdef STATE_MACHINE_DEBUG
+	//getMachine()->setDebugOutput(true);
+#endif
+	Object *owner = getMachineOwner();
+	AIUpdateInterface *ai = owner->getAIUpdateInterface();
+
+	// if anyone is in the inner area, return success.
+	if (getGuardMachine()->lookForInnerTarget())
+	{
+		return STATE_SUCCESS;	// Transitions to AIGuardInnerState.
+	}
+
+	// Check to see if we have created a crate we need to pick up. An enemy in the inner area
+	// comes first: the notice stays pending and the crate is fetched once the area is clear.
+	if (ai->getCrateID() != INVALID_ID)
+	{
+		getMachine()->setState(AI_GUARD_GET_CRATE);
+		return STATE_SLEEP(m_nextEnemyScanTime - now);
+	}
+
+	// See if the object we are guarding moved.
+	Object* targetToGuard = getGuardMachine()->findTargetToGuardByID();
+	if (targetToGuard) 
+	{
+		Coord3D pos = *targetToGuard->getPosition();
+		Real delta = m_guardeePos.x-pos.x;
+		if (delta*delta > 4*PATHFIND_CELL_SIZE_F*PATHFIND_CELL_SIZE_F) {
+			m_guardeePos = pos;
+			return STATE_FAILURE; // goes to AIGuardReturnState.
+		}
+		delta = m_guardeePos.y-pos.y;
+		if (delta*delta > 4*PATHFIND_CELL_SIZE_F*PATHFIND_CELL_SIZE_F) {
+			m_guardeePos = pos;
+			return STATE_FAILURE; // goes to AIGuardReturnState.
+		}
+	} 
+	return STATE_SLEEP(m_nextEnemyScanTime - now);
+}
+
+//--------------------------------------------------------------------------------------
+void AIGuardIdleState::onExit( StateExitType status )
+{
+	
+}
+
+//-- AIGuardPickUpCrateState ----------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+AIGuardPickUpCrateState::AIGuardPickUpCrateState( StateMachine *machine )	: AIPickUpCrateState(machine)
+{
+#ifdef STATE_MACHINE_DEBUG
+		setName("AIGuardPickUpCrateState");
+#endif	
+}
+//--------------------------------------------------------------------------------------
+StateReturnType AIGuardPickUpCrateState::onEnter( void )
+{
+	Object *owner = getMachineOwner();
+	AIUpdateInterface *ai = owner->getAIUpdateInterface();
+	
+	// Check to see if we have created a crate we need to pick up.
+	Object* crate = ai->checkForCrateToPickup();
+	if (crate)
+	{
+		getMachine()->setGoalObject(crate);
+		return AIPickUpCrateState::onEnter();
+	}
+
+	return STATE_SUCCESS; // no crate, so we're done.
+}
+
+//--------------------------------------------------------------------------------------
+StateReturnType AIGuardPickUpCrateState::update( void )
+{
+	return AIPickUpCrateState::update();
+}
+
+//--------------------------------------------------------------------------------------
+void AIGuardPickUpCrateState::onExit( StateExitType status )
+{
+	
+}
+
+//-- AIGuardAttackAggressorState ------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+AIGuardAttackAggressorState::AIGuardAttackAggressorState( StateMachine *machine ) : 
+	State( machine, "AIGuardAttackAggressorState" )
+{
+	m_attackState = NULL;
+	m_subStateLoaded = FALSE;
+}
+
+//-------------------------------------------------------------------------------------------------
+StateReturnType AIGuardAttackAggressorState::onEnter( void )
+{
+	Object *obj = getMachineOwner();
+	ObjectID nemID = INVALID_ID;
+
+	if (obj->getBodyModule() && obj->getBodyModule()->getLastDamageInfo()->in.m_sourceID) {
+		nemID = obj->getBodyModule()->getLastDamageInfo()->in.m_sourceID;
+		getGuardMachine()->setNemesisID(nemID);
+	}
+
+	Object *nemesis = TheGameLogic->findObjectByID(getGuardMachine()->getNemesisID());
+	if (nemesis == NULL) 
+	{
+		DEBUG_LOG(("Unexpected NULL nemesis in AIGuardAttackAggressorState.\n"));
+		return STATE_SUCCESS;
+	}
+
+	Object* targetToGuard = getGuardMachine()->findTargetToGuardByID();
+	Coord3D pos = targetToGuard ? *targetToGuard->getPosition() : *getGuardMachine()->getPositionToGuard();
+	//Don't allow guarding units to leave their guard radius!
+	m_exitConditions.m_center = pos;
+	m_exitConditions.m_radiusSqr = sqr(AIGuardMachine::getGuardRange(getMachineOwner()));
+	m_exitConditions.m_attackGiveUpFrame = TheGameLogic->getFrame() + TheAI->getAiData()->m_guardChaseUnitFrames;
+	m_exitConditions.m_conditionsToConsider = (ExitConditions::ATTACK_ExitIfExpiredDuration | 
+																						 ExitConditions::ATTACK_ExitIfNoUnitFound |
+																						 ExitConditions::ATTACK_ExitIfOutsideRadius );
+
+	m_attackState = newInstance(AIAttackState)(getMachine(), true, true, false, &m_exitConditions);
+	m_attackState->getMachine()->setGoalObject(nemesis);
+
+	StateReturnType returnVal = m_attackState->onEnter();
+	if (returnVal == STATE_CONTINUE) {
+		return STATE_CONTINUE;
+	}
+
+	// if we had no one to attack, we were successful, so go to the next state.
+	return STATE_SUCCESS;
+}
+
+//-------------------------------------------------------------------------------------------------
+StateReturnType AIGuardAttackAggressorState::update( void )
+{
+	if (m_attackState==NULL) return STATE_SUCCESS;
+	// if the position has moved (IE we're guarding an object), move with it.
+	Object* targetToGuard = getGuardMachine()->findTargetToGuardByID();
+	if (targetToGuard) 
+	{
+		m_exitConditions.m_center = *targetToGuard->getPosition();
+	}
+	
+	return m_attackState->update();
+}
+
+//-------------------------------------------------------------------------------------------------
+void AIGuardAttackAggressorState::onExit( StateExitType status )
+{
+	Object *obj = getMachineOwner();
+	if (m_attackState) 
+	{
+		m_attackState->onExit(status);
+		m_attackState->deleteInstance();
+		m_attackState = NULL;
+	}
+
+	if (obj->getTeam()) 
+	{
+		obj->getTeam()->setTeamTargetObject(NULL); // clear the target.
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
+void AIGuardAttackAggressorState::crc( Xfer *xfer )
+{
+
+}
+
+//-------------------------------------------------------------------------------------------------
+void AIGuardAttackAggressorState::xfer( Xfer *xfer )
+{
+  // version
+  // 2: 2026-11-20: the attack under way and its exit conditions, which a load used to start over
+  XferVersion currentVersion = 2;
+  XferVersion version = currentVersion;
+  xfer->xferVersion( &version, currentVersion );
+
+	if( version >= 2 )
+	{
+		xfer->xferInt( &m_exitConditions.m_conditionsToConsider );
+		xfer->xferCoord3D( &m_exitConditions.m_center );
+		xfer->xferReal( &m_exitConditions.m_radiusSqr );
+		xfer->xferUnsignedInt( &m_exitConditions.m_attackGiveUpFrame );
+		AIGuard_xferAttackState( xfer, getMachine(), m_attackState, TRUE, &m_exitConditions );
+		if( xfer->getXferMode() == XFER_LOAD )
+			m_subStateLoaded = TRUE;
+	}
+}  // end xfer
+
+//-------------------------------------------------------------------------------------------------
+void AIGuardAttackAggressorState::loadPostProcess( void )
+{
+	// 2026-11-20: a save that holds the attack under way goes on with it; an older one starts it over
+	if( m_subStateLoaded )
+	{
+		m_subStateLoaded = FALSE;
+		return;
+	}
+	onEnter();
+}  // end loadPostProcess
+

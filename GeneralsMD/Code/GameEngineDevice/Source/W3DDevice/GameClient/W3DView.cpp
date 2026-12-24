@@ -1,0 +1,6762 @@
+/*
+**	Command & Conquer Generals Zero Hour(tm)
+**	Copyright 2025 Electronic Arts Inc.
+**
+**	This program is free software: you can redistribute it and/or modify
+**	it under the terms of the GNU General Public License as published by
+**	the Free Software Foundation, either version 3 of the License, or
+**	(at your option) any later version.
+**
+**	This program is distributed in the hope that it will be useful,
+**	but WITHOUT ANY WARRANTY; without even the implied warranty of
+**	MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+**	GNU General Public License for more details.
+**
+**	You should have received a copy of the GNU General Public License
+**	along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+// Modified 2025-2026 by Olcay Seygan for Zero Hour Reforged; see the git history.
+// Modified 2026 by İlyas Akın for the macOS/Linux port; see NOTICE.md and the git history.
+// Modified for Zero Hour Classic +, December 2026, by Criteria with Claude (AI by Anthropic)
+
+////////////////////////////////////////////////////////////////////////////////
+//																																						//
+//  (c) 2001-2003 Electronic Arts Inc.																				//
+//																																						//
+////////////////////////////////////////////////////////////////////////////////
+
+// FILE: W3DView.cpp //////////////////////////////////////////////////////////////////////////////
+//
+// W3D implementation of the game view class.  This view allows us to have
+// a "window" into the game world that can change its width, height as 
+// well as camera positioning controls
+//
+// Author: Colin Day, April 2001
+//
+///////////////////////////////////////////////////////////////////////////////////////////////////
+
+// SYSTEM INCLUDES ////////////////////////////////////////////////////////////////////////////////
+#include <stdlib.h>
+#include "Lib/Clock.h"
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
+// USER INCLUDES //////////////////////////////////////////////////////////////////////////////////
+#include "Common/BuildAssistant.h"
+#include "Common/GameEngine.h"
+#include "Common/GlobalData.h"
+#include "Common/Radar.h"
+#include "Common/Module.h"
+#include "Common/RandomValue.h"
+#include "Common/ThingTemplate.h"
+#include "Common/ThingSort.h"
+#include "Common/PerfTimer.h"
+#include "Common/PlayerList.h"
+#include "Common/Player.h"
+
+#include "GameClient/Color.h"
+#include "GameClient/CameraBoundary.h"
+#include "GameClient/CinemaDirector.h"
+#include "GameClient/ObserverCamera.h"
+#include "GameClient/CommandXlat.h"
+#include "GameClient/Drawable.h"
+#include "GameClient/GameClient.h"
+#include "GameClient/GameConsole.h"
+#include "GameClient/GameWindowManager.h"
+#include "GameClient/Keyboard.h"
+#include "GameClient/Mouse.h"
+#include "GameClient/Image.h"
+#include "GameClient/InGameUI.h"
+#include "GameClient/Line2D.h"
+#include "GameClient/SelectionInfo.h"
+#include "GameClient/Shell.h"
+#include "GameClient/TerrainVisual.h"
+#include "GameClient/Water.h"
+
+#include "GameLogic/AI.h"			///< For AI debug (yes, I'm cheating for now)
+#include "GameLogic/AIPathfind.h"			///< For AI debug (yes, I'm cheating for now)
+#include "GameLogic/ExperienceTracker.h"
+#include "GameLogic/GameLogic.h"
+#include "GameLogic/Module/AIUpdate.h"
+#include "GameLogic/Module/BodyModule.h"
+#include "GameLogic/Module/ContainModule.h"
+#include "GameLogic/Module/OpenContain.h"
+#include "GameLogic/Object.h"
+#include "GameLogic/ScriptEngine.h"
+#include "GameClient/PlayerColorScheme.h"
+#include "GameLogic/TerrainLogic.h"									///< @todo This should be TerrainVisual (client side)
+#include "Common/FileSystem.h"
+#include "Common/file.h"
+#include "stringex.h"
+#include <math.h>
+#include <float.h>	// (G93b) _finite
+#include <string>
+#include <vector>
+#include <utility>
+#include "Common/AudioEventInfo.h"
+#include "Common/AudioHandleSpecialValues.h"
+
+#include "W3DDevice/Common/W3DConvert.h"
+#include "W3DDevice/GameClient/HeightMap.h"
+#include "W3DDevice/GameClient/W3DAssetManager.h"
+#include "W3DDevice/GameClient/W3DDisplay.h"
+#include "W3DDevice/GameClient/W3DInGameUI.h"
+#include "W3DDevice/GameClient/W3DScene.h"
+#include "GameClient/PictureClock.h"
+#include "W3DDevice/GameClient/W3DView.h"
+#include "W3DDevice/GameClient/W3DSmoothMotion.h"
+#include "d3dx9math.h"
+#include "W3DDevice/GameClient/W3DShaderManager.h"
+#include "W3DDevice/GameClient/Module/W3DModelDraw.h"
+#include "W3DDevice/GameClient/W3DCustomScene.h"
+
+#include "WW3D2/dx8renderer.h"
+#include "WW3D2/light.h"
+#include "WW3D2/camera.h"
+#include "WW3D2/coltype.h"
+#include "WW3D2/predlod.h"
+#include "WW3D2/animobj.h"
+#include "WW3D2/ww3d.h"
+#include "WW3D2/dx11runtime.h"
+#include "WW3D2/render2d.h"
+#if defined(_WIN32)
+#include "dx11post.h"	//DX11Post_Set_Warps; the library is not built off Windows
+#endif
+
+#include "W3DDevice/GameClient/camerashakesystem.h"
+
+#if defined(_WIN32)
+#include "WinMain.h"  /** @todo Remove this, it's only here because we
+													are using timeGetTime, but we can remove that
+													when we have our own timer */
+#endif
+#ifdef _INTERNAL
+// for occasional debugging...
+//#pragma optimize("", off)
+//#pragma MESSAGE("************************************** WARNING, optimization disabled for debugging purposes")
+#endif
+
+
+
+// one logic frame; GameClient::init sets it
+Int TheW3DFrameLengthInMsec = 1000/LOGICFRAMES_PER_SECOND;
+// The camera's steppers - the smoothing, the scripted moves counted in steps, the scroll - were tuned for
+// one step a retail logic frame and step on that cadence whatever the logic rate is.
+static const Int CAMERA_STEP_MSEC = 1000/RETAIL_LOGICFRAMES_PER_SECOND;
+static const Int MAX_REQUEST_CACHE_SIZE = 40;	// Any size larger than 10, or examine code below for changes. jkmcd.
+static const Real DRAWABLE_OVERSCAN = 75.0f;  ///< 3D world coords of how much to overscan in the 3D screen region
+
+/* A tick flushed after rendering can replace model poses with raw logic transforms. Recompose that
+	 new client state even when pause has frozen W3D's animation clock, retaining instance rocking and
+	 aircraft physics. Later -recordfps pictures still leave the models to smooth motion. */
+Bool W3DView::drawsDrawables( void )
+{
+	extern Bool W3DDisplay_clockRunsBetweenTicks( void );		// (G299)
+	return m_drawableUpdate.needsUpdate(TheGameClient->getFrame(), WW3D::Get_Frame_Time() != 0 && !W3DDisplay_clockRunsBetweenTicks(),
+		GameEngine_videoPicture());
+}
+
+/* The camera's own clock: the wall clock, and while a -video range records the time of the picture
+	 being drawn, which is what the footage shows however long the picture took to draw and save.  A
+	 scripted pan that freezes the logic keeps the wall clock: the picture's time stands still with the
+	 logic, and W3DDisplay::draw loops until the pan is done. */
+static Bool onPictureClock( View *view )
+{
+	return GameEngine_isVideoFrame() && !( view->isTimeFrozen() && !view->isCameraMovementFinished() );
+}
+
+static UnsignedInt cameraClockMilliseconds( View *view )
+{
+	return onPictureClock( view ) ? GameEngine_pictureMilliseconds() : Clock_Milliseconds();
+}
+
+/// (G297) the same in fractions, of the time the picture is made for: what eases a little on every picture goes by it
+static double cameraClockExact( View *view )
+{
+	return onPictureClock( view ) ? (double)GameEngine_pictureMilliseconds() : PictureClock::milliseconds();
+}
+static double s_zoomClockMs = 0.0;		///< (G297) up to when the zoom has settled
+static Bool cityCameraOn( void );			///< (G395) the menu's camera is down in the streets, or on its way
+
+
+
+
+
+
+//=================================================================================================
+inline Real minf(Real a, Real b) { if (a < b) return a; else return b; }
+inline Real maxf(Real a, Real b) { if (a > b) return a; else return b; }
+
+//-------------------------------------------------------------------------------------------------
+// Normalizes angle to +- PI.
+//-------------------------------------------------------------------------------------------------
+static void normAngle(Real &angle)
+{
+	if (angle < -10*PI) {
+		angle = 0;
+	}
+	if (angle > 10*PI) {
+		angle = 0;
+	}
+	while (angle < -PI) {
+		angle += 2*PI;
+	}
+	while (angle > PI) {
+		angle -= 2*PI;
+	}
+}
+
+#define TERRAIN_SAMPLE_SIZE 40.0f
+/* What W3DTerrainLogic::getGroundHeight answers, asked of the terrain object directly: the camera of a
+	 picture drawn beside a tick (LOGIC-THREAD.md phase 4) builds inside the overlap window, where the
+	 object reads the drawn map, and the logic accessor would count it as a read of logic's heights. */
+static Real cameraGroundHeight(Real x, Real y)
+{
+	return TheTerrainRenderObject ? TheTerrainRenderObject->getHeightMapHeight(x, y, NULL) : 0.0f;
+}
+
+static Real getHeightAroundPos(Real x, Real y)
+{
+	// terrain height + desired height offset == cameraOffset * actual zoom
+	Real terrainHeight = cameraGroundHeight(x, y);
+
+	// find best approximation of max terrain height we can see
+	Real terrainHeightMax = terrainHeight;
+	terrainHeightMax = max(terrainHeightMax, cameraGroundHeight(x+TERRAIN_SAMPLE_SIZE, y-TERRAIN_SAMPLE_SIZE));
+	terrainHeightMax = max(terrainHeightMax, cameraGroundHeight(x-TERRAIN_SAMPLE_SIZE, y-TERRAIN_SAMPLE_SIZE));
+	terrainHeightMax = max(terrainHeightMax, cameraGroundHeight(x+TERRAIN_SAMPLE_SIZE, y+TERRAIN_SAMPLE_SIZE));
+	terrainHeightMax = max(terrainHeightMax, cameraGroundHeight(x-TERRAIN_SAMPLE_SIZE, y+TERRAIN_SAMPLE_SIZE));
+
+	return terrainHeightMax;
+}
+
+
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+W3DView::W3DView()
+{
+	
+	m_3DCamera = NULL;
+	m_2DCamera = NULL;
+	m_groundLevel = 10.0;
+	m_cameraOffset.z = TheGlobalData->m_cameraHeight;
+	m_cameraOffset.y = -(m_cameraOffset.z / tan(TheGlobalData->m_cameraPitch * (PI / 180.0)));
+	m_cameraOffset.x = -(m_cameraOffset.y * tan(TheGlobalData->m_cameraYaw * (PI / 180.0)));
+
+	m_viewFilterMode = FM_VIEW_DEFAULT;
+	m_viewFilter = FT_VIEW_DEFAULT;
+	m_isWireFrameEnabled = m_nextWireFrameEnabled = FALSE;
+	m_shakeOffset.x = 0.0f;
+	m_shakeOffset.y = 0.0f;
+	m_shakeIntensity = 0.0f;
+	m_shakeKick = FALSE;
+	m_FXPitch = 1.0f;
+	m_freezeTimeForCameraMovement = false;
+	m_cameraHasMovedSinceRequest = true;
+	// Scripted pans may expand this region even while map constraints are disabled.
+	m_cameraConstraint.lo.x = m_cameraConstraint.lo.y = 0.0f;
+	m_cameraConstraint.hi.x = m_cameraConstraint.hi.y = 0.0f;
+	m_cameraConstraintValid = false;
+	m_locationRequests.clear();
+	m_locationRequests.reserve(MAX_REQUEST_CACHE_SIZE + 10);	// This prevents the vector from ever re-allocing
+
+	//Enhancements from CNC3 WST 4/15/2003. JSC Integrated 5/20/03.
+	m_CameraArrivedAtWaypointOnPathFlag = false;	// Scripts for polling camera reached targets
+	m_isCameraSlaved = false;						// This is for 3DSMax camera playback
+	m_useRealZoomCam = false;						// true;	//WST 10/18/2002
+	m_shakerAngles.X =0.0f;							// Proper camera shake generator & sources
+	m_shakerAngles.Y =0.0f;
+	m_shakerAngles.Z =0.0f;
+	m_distortionCount = 0;
+
+	m_recalcCamera = false;
+	m_isometricApplied = false;
+	m_zoomAnchorValid = false;
+	m_zoomAnchorTerrainHeight = 0.0f;
+	m_scrollWheelHeight = 0.0f;
+
+	m_freeCamera = FALSE;
+	m_freeCameraEye.Set( 0.0f, 0.0f, 0.0f );
+	m_freeCameraHeading = 0.0f;
+	m_freeCameraTilt = 0.0f;
+	m_freeCameraKeys = 0;
+	m_freeCameraLastStep = 0;
+	m_freeCameraMouse.x = m_freeCameraMouse.y = 0;
+	m_freeCameraMouseValid = FALSE;
+	m_freeCameraDirected = FALSE;
+
+	// (G30) the menu's camera
+	m_menuCamera = MENU_CAMERA_TOUR;
+	m_tourCameraDepth = 0;
+	m_returnFrom.Make_Identity();
+	m_returnStart = 0;
+	m_returnLength = 0;
+	m_tourLogNext = 0;
+	m_menuTakenAt.x = m_menuTakenAt.y = 0.0f;
+	m_menuTakenMs = 0;
+
+}  // end W3DView
+
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+W3DView::~W3DView()
+{
+
+	REF_PTR_RELEASE( m_2DCamera );
+	REF_PTR_RELEASE( m_3DCamera );
+
+}  // end ~W3DView
+
+//-------------------------------------------------------------------------------------------------
+/** Sets the height of the viewport, while maintaining original camera perspective. */
+//-------------------------------------------------------------------------------------------------
+void W3DView::setHeight(Int height)
+{
+	// extend View functionality
+	View::setHeight(height);
+
+	// the visible area just changed shape - showing or hiding the control bar comes through here
+	m_cameraConstraintValid = false;
+
+	Vector2 vMin,vMax;
+	m_3DCamera->Set_Aspect_Ratio((Real)getWidth()/(Real)height);
+ 	m_3DCamera->Get_Viewport(vMin,vMax);
+ 	vMax.Y=(Real)(m_originY+height)/(Real)TheDisplay->getHeight();
+ 	m_3DCamera->Set_Viewport(vMin,vMax);
+}
+
+//-------------------------------------------------------------------------------------------------
+// The horizontal field of view the perspective camera has at this view width; see setWidth.
+static Real perspectiveHorizontalFov( Int viewWidth )
+{
+	return (Real)viewWidth / (Real)TheDisplay->getWidth()
+		* ViewHorizontalFovForScreen( TheDisplay->getWidth(), TheDisplay->getHeight() );
+}
+
+//-------------------------------------------------------------------------------------------------
+// The world direction through a point of the camera's screen, -1 to 1 on both axes.  Un_Project
+// hands back the camera position plus this, and taking the position off again is what every
+// caller did.  15000 units out, where the isometric camera stands, a float keeps two decimals of
+// that position, and a direction one pixel wide came back rounded to ten pixels.
+static Vector3 viewDirectionThrough( const CameraClass& camera, Real logicalX, Real logicalY )
+{
+	Vector2 planeMin, planeMax;
+	camera.Get_View_Plane( planeMin, planeMax );
+	const Vector3 onViewPlane( planeMin.X + ( planeMax.X - planeMin.X ) * ( logicalX + 1.0f ) * 0.5f,
+		planeMin.Y + ( planeMax.Y - planeMin.Y ) * ( logicalY + 1.0f ) * 0.5f, -1.0f );
+	Vector3 direction;
+	Matrix3D::Rotate_Vector( camera.Get_Transform(), onViewPlane, &direction );
+	direction.Normalize();
+	return direction;
+}
+
+//-------------------------------------------------------------------------------------------------
+// How far the drawn terrain, border ring included, reaches from an eye: its box's furthest corner.
+// The box's top is the ground's, so a far plane set by it gets this much more for whatever stands
+// on the edge or flies beyond it.
+static const Real TERRAIN_REACH_MARGIN = 1000.0f;
+extern Real MMScenery_FarPlane( void );		// W3DDisplay.cpp, Mirror Madness mm26: how far the Arctic scenery needs a camera to see
+static Real drawnTerrainReach( const Vector3& eye, Real *lowestGround )
+{
+	Region3D extent;
+	TheTerrainRenderObject->getDrawnExtent( &extent );
+	Real farthest = 0.0f;
+	for (Int corner = 0; corner < 8; ++corner)
+	{
+		const Vector3 at( (corner & 1) ? extent.hi.x : extent.lo.x, (corner & 2) ? extent.hi.y : extent.lo.y,
+			(corner & 4) ? extent.hi.z : extent.lo.z );
+		farthest = WWMath::Max( farthest, (at - eye).Length() );
+	}
+	*lowestGround = extent.lo.z;
+	return farthest;
+}
+
+//-------------------------------------------------------------------------------------------------
+// The depth along the camera's sight of the furthest ground its frame can show.  Over flat ground
+// the deepest point under a rectangle of screen is under a corner, and ground higher than the
+// lowest is met nearer, so it is where the corner rays meet the lowest drawn ground.  A corner
+// that looks over the horizon, or meets that ground past the terrain's reach, can see the whole
+// terrain, and a distance is never less than a depth.  0 with no map loaded (the shell).
+static Real frameGroundDepth( const CameraClass& camera )
+{
+	if (TheTerrainRenderObject == NULL || TheTerrainRenderObject->getMap() == NULL)
+		return 0.0f;
+	const Vector3 eye = camera.Get_Position();
+	Real lowest;
+	const Real reach = drawnTerrainReach( eye, &lowest );
+	const Vector3 sight = -camera.Get_Transform().Get_Z_Vector();
+	const Real drop = eye.Z - lowest;
+	Real deepest = 0.0f;
+	for (Int corner = 0; corner < 4; ++corner)
+	{
+		const Vector3 ray = viewDirectionThrough( camera, (corner & 1) ? 1.0f : -1.0f, (corner & 2) ? 1.0f : -1.0f );
+		const Real down = -ray.Z;
+		if (down > 0.0f && drop < reach * down)
+			deepest = WWMath::Max( deepest, drop / down * Vector3::Dot_Product( ray, sight ) + MAP_XY_FACTOR );
+		else
+			return reach + TERRAIN_REACH_MARGIN;
+	}
+	return deepest;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Sets the width of the viewport, while maintaining original camera perspective. */
+//-------------------------------------------------------------------------------------------------
+void W3DView::setWidth(Int width)
+{
+	// extend View functionality
+	View::setWidth(width);
+
+	Vector2 vMin,vMax;
+	m_3DCamera->Set_Aspect_Ratio((Real)width/(Real)getHeight());
+ 	m_3DCamera->Get_Viewport(vMin,vMax);
+ 	vMax.X=(Real)(m_originX+width)/(Real)TheDisplay->getWidth();
+ 	m_3DCamera->Set_Viewport(vMin,vMax);
+
+	//we want to maintain the same scale, so we'll need to adjust the fov.
+	//default W3D fov for full-screen is 50 degrees, and a view narrower than the
+	//display gets that same angle scaled down by its share of the width, so the
+	//world keeps the same size per pixel however much of the screen it owns.
+	//
+	//What the whole screen covers is ViewHorizontalFovForScreen's business: 50
+	//degrees up to 16:9, and past that the cone opens sideways instead of the
+	//vertical one closing.  Retail's flat 50 pins the world scale to the screen's
+	//width, which on a 32:9 monitor is a 2.7x zoom over the same camera at 16:9 -
+	//the two screenshots do not overlay at any scale.  A previous attempt at this
+	//pinned the vertical cone to 4:3 and was reverted for opening the map's own
+	//edges; 16:9 is the shape the game is played at, so nothing below it moves,
+	//and the terrain is drawn whole - what the wider view reaches is the map
+	//boundary, not black.
+	m_3DCamera->Set_View_Plane(perspectiveHorizontalFov(width),-1);
+	// the isometric camera narrows the cone again in setCameraTransform
+	m_recalcCamera = true;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Sets location of top-left view corner on display */
+//-------------------------------------------------------------------------------------------------
+void W3DView::setOrigin( Int x, Int y)
+{
+	// extend View functionality
+	View::setOrigin(x,y);
+
+	Vector2 vMin,vMax;
+
+ 	m_3DCamera->Get_Viewport(vMin,vMax);
+ 	vMin.X=(Real)x/(Real)TheDisplay->getWidth();
+	vMin.Y=(Real)y/(Real)TheDisplay->getHeight();
+ 	m_3DCamera->Set_Viewport(vMin,vMax);
+
+	// bottom-right border was also moved my this call, so force an update of extents.
+	setWidth(m_width);
+	setHeight(m_height);
+}
+
+//-------------------------------------------------------------------------------------------------
+/** @todo This is inefficient. We should construct the matrix directly using vectors. */
+//-------------------------------------------------------------------------------------------------
+#define MIN_CAPPED_ZOOM (0.5f) //WST 10.19.2002. JSC integrated 5/20/03.
+// how far past the map's default max camera height the player may zoom out by hand.
+// only the manual zoom limit is stretched - the default/scripted views still use
+// m_maxHeightAboveGround, so a map still opens framed the way its author meant it to.
+// 2.9 puts the ceiling at 899 over GameData.ini's MaxCameraHeight of 310; it was 3.2 (992).
+// The wheel keeps EA's 10 unit step (View.cpp).
+#define ZOOM_OUT_LIMIT_FACTOR (2.9f)
+
+// 2026-11-20: the height a map's cutscene camera treats as "all the way out". EA wrote its
+// scripted cameras (reset camera, final zoom of a camera move) against a MaxCameraHeight of 310; with
+// GameData.ini's 3500 every intro played from the top of the sky. They now use this instead, the
+// same 1470 a match opens at, and never more than the map's own maximum. The wheel keeps 3500.
+static const Real SCRIPTED_CAMERA_MAX_HEIGHT = 1470.0f;
+// 2026-11-24 (day 2): the menu's map behind the menus, 30% closer than that (View.cpp opens it there)
+static const Real SHELL_CAMERA_MAX_HEIGHT = 1029.0f;
+static Real W3DView_scriptedMaxHeight( Real mapMaxHeight )
+{
+	const Real most = TheGameLogic != NULL && TheGameLogic->isInShellGame() ? SHELL_CAMERA_MAX_HEIGHT : SCRIPTED_CAMERA_MAX_HEIGHT;
+	return mapMaxHeight < most ? mapMaxHeight : most;
+}
+void W3DView::buildCameraTransform( Matrix3D *transform )
+{
+	Vector3 sourcePos, targetPos;
+
+	Real groundLevel = m_groundLevel; // 93.0f; 
+
+	Real zoom = getZoom();
+	Real angle = getAngle();
+	Real pitch = getPitch();
+	Coord3D pos = *getPosition();
+
+	// add in the camera shake, if any
+	pos.x += m_shakeOffset.x;
+	pos.y += m_shakeOffset.y;
+
+	if (TheGlobalData->m_useCameraConstraints && m_cameraConstraintValid)
+	{
+		pos = constrainCameraPosition(pos, m_cameraConstraint);
+	}
+
+	// set position of camera itself
+	if (m_useRealZoomCam) //WST 10/10/2002 Real Zoom using FOV
+	{
+		sourcePos.X = m_cameraOffset.x;
+		sourcePos.Y = m_cameraOffset.y;
+		sourcePos.Z = m_cameraOffset.z;
+		Real capped_zoom = zoom;
+		if (capped_zoom > 1.0f)
+		{
+			capped_zoom= 1.0f;
+		}
+		if (capped_zoom < MIN_CAPPED_ZOOM)
+		{
+			capped_zoom = MIN_CAPPED_ZOOM;
+		}
+		m_FOV = 50.0f * PI/180.0f * capped_zoom * capped_zoom;
+	}
+	else
+	{
+		sourcePos.X = m_cameraOffset.x*zoom;
+		sourcePos.Y = m_cameraOffset.y*zoom;
+		sourcePos.Z = m_cameraOffset.z*zoom;
+	}
+
+#ifdef NOT_IN_USE
+	if (TheGlobalData->m_isOffsetCameraZ && TheTerrainLogic)
+	{
+		sourcePos.Z += TheTerrainLogic->getGroundHeight(pos.x, pos.y);
+		if (m_prevSourcePosZ != SOURCEPOS_INVALID)
+		{
+			const Real MAX_SPZ_VARIATION = 0.05f;
+			Real spzMin = m_prevSourcePosZ*(1.0-MAX_SPZ_VARIATION);
+			Real spzMax			Coord3D center;
+ = m_prevSourcePosZ*(1.0+MAX_SPZ_VARIATION);
+			if (sourcePos.Z < spzMin) sourcePos.Z = spzMin;
+			if (sourcePos.Z > spzMax) sourcePos.Z = spzMax;
+		}
+		m_prevSourcePosZ = sourcePos.Z;
+	}
+#endif
+
+	// camera looking at origin
+	targetPos.X = 0;
+	targetPos.Y = 0;
+	targetPos.Z = 0;
+
+
+	Real factor = 1.0 - (groundLevel/sourcePos.Z );
+
+	// construct a matrix to rotate around the up vector by the given angle
+	Matrix3D angleTransform( Vector3( 0.0f, 0.0f, 1.0f ), angle );
+
+	// construct a matrix to rotate around the horizontal vector by the given angle
+	Matrix3D pitchTransform( Vector3( 1.0f, 0.0f, 0.0f ), pitch );
+
+	// rotate camera position (pitch, then angle)
+#ifdef ALLOW_TEMPORARIES
+	sourcePos = pitchTransform * sourcePos;
+	sourcePos = angleTransform * sourcePos;
+#else
+	pitchTransform.mulVector3(sourcePos);
+	angleTransform.mulVector3(sourcePos);
+#endif
+	sourcePos *= factor;
+
+	// translate to current XY position
+	sourcePos.X += pos.x;
+	sourcePos.Y += pos.y;
+	sourcePos.Z += groundLevel;
+	
+	targetPos.X += pos.x;
+	targetPos.Y += pos.y;
+	targetPos.Z += groundLevel;
+
+	// do m_FXPitch adjustment.
+	//WST Real height = sourcePos.Z - targetPos.Z;
+	//WST height *= m_FXPitch;
+	//WST targetPos.Z = sourcePos.Z - height;
+
+
+	// The following code moves camera down and pitch up when player zooms in.
+	// Use scripts to switch to useRealZoomCam
+	if (m_useRealZoomCam)
+	{	
+		Real pitch_adjust = 1.0f;
+
+		if (!TheDisplay->isLetterBoxed())
+		{
+			Real capped_zoom = zoom;
+			if (capped_zoom > 1.0f)
+			{
+				 capped_zoom= 1.0f;
+			}
+			if (capped_zoom < MIN_CAPPED_ZOOM)
+			{
+				capped_zoom = MIN_CAPPED_ZOOM;
+			}
+			sourcePos.Z = sourcePos.Z * ( 0.5f + capped_zoom * 0.5f); // move camera down physically
+			pitch_adjust = capped_zoom;	// adjust camera to pitch up
+		}
+		m_FXPitch = 1.0f * (0.25f + pitch_adjust*0.75f);
+	}
+
+
+	// do fxPitch adjustment
+	if (m_useRealZoomCam)
+	{
+		sourcePos.X = targetPos.X + ((sourcePos.X - targetPos.X) / m_FXPitch);
+		sourcePos.Y = targetPos.Y + ((sourcePos.Y - targetPos.Y) / m_FXPitch);
+	}
+	else
+	{
+		if (m_FXPitch <= 1.0f)
+		{
+			Real height = sourcePos.Z - targetPos.Z;
+			height *= m_FXPitch;
+			targetPos.Z = sourcePos.Z - height;
+		}
+		else
+		{
+			sourcePos.X = targetPos.X + ((sourcePos.X - targetPos.X) / m_FXPitch);
+			sourcePos.Y = targetPos.Y + ((sourcePos.Y - targetPos.Y) / m_FXPitch);
+		}
+	}
+
+	// Keep the eye above the ground.  Zoomed right in on a slope, or pitched up, the camera ends up
+	// inside the hill it is looking over and the near plane cuts the world open.  Lift both the eye
+	// and what it is looking at by the same amount, so the shot is the same shot, just above the
+	// dirt.  The height is sampled around the point rather than at it, so a bumpy slope does not
+	// make the camera jitter.
+	if( TheTerrainLogic )		// the view is built once before the terrain exists
+	{
+		const Real minAcceptableCameraHeight = getHeightAroundPos( sourcePos.X, sourcePos.Y ) + MAP_XY_FACTOR;
+		if( sourcePos.Z < minAcceptableCameraHeight )
+		{
+			const Real repositionZ = minAcceptableCameraHeight - sourcePos.Z;
+			sourcePos.Z += repositionZ;
+			targetPos.Z += repositionZ;
+		}
+	}
+
+	//m_3DCamera->Set_View_Plane(DEG_TO_RADF(50.0f));
+	//DEBUG_LOG(("zoom %f, SourceZ %f, posZ %f, groundLevel %f CamOffZ %f\n",
+	//			zoom, sourcePos.Z, pos.z, groundLevel,m_cameraOffset.z));
+
+	// build new camera transform
+	transform->Make_Identity();
+	transform->Look_At( sourcePos, targetPos, 0 );
+
+	//WST 11/12/2002 New camera shaker system
+	// This runs once per render frame (and again on every scrollBy), not once per 30Hz
+	// tick, so step the shaker by real elapsed time to keep shakes framerate-independent.
+	static UnsignedInt prevShakeTime = cameraClockMilliseconds( this );
+	UnsignedInt nowShakeTime = cameraClockMilliseconds( this );
+	Real shakeDt = (nowShakeTime - prevShakeTime) * 0.001f;
+	prevShakeTime = nowShakeTime;
+	if (shakeDt > 1.0f/30.0f)
+		shakeDt = 1.0f/30.0f;
+	CameraShakerSystem.Timestep(shakeDt);
+	CameraShakerSystem.Update_Camera_Shaker(sourcePos, &m_shakerAngles);
+	transform->Rotate_X(m_shakerAngles.X);
+	transform->Rotate_Y(m_shakerAngles.Y);
+	transform->Rotate_Z(m_shakerAngles.Z);
+
+	//if (m_shakerAngles.X >= 0.0f)
+	//{
+	//	DEBUG_LOG(("m_shakerAngles %f, %f, %f\n", m_shakerAngles.X, m_shakerAngles.Y, m_shakerAngles.Z));
+	//}
+
+	// (gth) check if the camera is being controlled by an animation
+	if (m_isCameraSlaved) {
+		// find object named m_cameraSlaveObjectName
+		Object * obj = TheScriptEngine->getUnitNamed(m_cameraSlaveObjectName);
+		
+		if (obj != NULL) {
+			// dig out the drawable
+			Drawable * draw = obj->getDrawable();
+			if (draw != NULL) {
+
+				// dig out the first draw module with an ObjectDrawInterface
+				for (DrawModule ** dm = draw->getDrawModules(); *dm; ++dm) {
+					const ObjectDrawInterface* di = (*dm)->getObjectDrawInterface();
+					if (di) {
+						Matrix3D tm;
+						di->clientOnly_getRenderObjBoneTransform(m_cameraSlaveObjectBoneName,&tm);
+
+						// Ok, slam it into the camera!
+						*transform = tm;
+
+						//--------------------------------------------------------------------
+						// WST 10.22.2002. Update the Listener positions used by audio system
+						//--------------------------------------------------------------------
+						Vector3 position = transform->Get_Translation();
+						m_pos.x = position.X; 
+						m_pos.y = position.Y; 
+						m_pos.z = position.Z; 
+						
+
+						//DEBUG_LOG(("mpos x%f, y%f, z%f\n", m_pos.x, m_pos.y, m_pos.z ));
+
+						break;
+					}
+				}
+
+			} else {
+				m_isCameraSlaved = false;
+			}
+		} else {
+			m_isCameraSlaved = false;
+		}
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
+/** The look point inside the constraint, built first if a zoom, a pitch or a move of the ground
+	* threw it away.  The draw does this every frame; the observer camera does it as soon as it has
+	* moved the view, to know where the draw will put it. */
+//-------------------------------------------------------------------------------------------------
+void W3DView::applyCameraConstraint( void )
+{
+	// the freecam owns the camera and is held to no constraint, as in setCameraTransform
+	if (m_freeCamera || !TheGlobalData->m_useCameraConstraints)
+		return;
+
+	if (!m_cameraConstraintValid)
+	{
+		Matrix3D cameraTransform;
+		buildCameraTransform(&cameraTransform);
+		m_3DCamera->Set_Transform( cameraTransform );
+		calcCameraConstraints();
+	}
+	DEBUG_ASSERTLOG(m_cameraConstraintValid,("*** cam constraints are not valid!!!\n"));
+
+	if (m_cameraConstraintValid)
+	{
+		Coord3D pos = constrainCameraPosition(*getPosition(), m_cameraConstraint);
+		setPosition(&pos);
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+void W3DView::calcCameraConstraints()
+{
+//	const Matrix3D& cameraTransform = m_3DCamera->Get_Transform();
+
+//	DEBUG_LOG(("*** rebuilding cam constraints\n"));
+
+	// (G30) the player flying the menu's camera may look at the whole map, its border too: the tour he took
+	// it from flies over all of it.  Its line of sight at 20 degrees meets the ground far ahead, off the
+	// map at times, so where it met it when he took the camera is inside too, and taking it moves nothing.
+	// No further: past the border there is only black (the first test had a quarter of the map more).
+	if (m_menuCamera == MENU_CAMERA_PLAYER && m_tourCameraDepth == 0 && TheTerrainLogic)
+	{
+		Region3D wholeMap;
+		TheTerrainLogic->getExtentIncludingBorder( &wholeMap );
+		m_cameraConstraint.lo.x = minf( wholeMap.lo.x, m_menuTakenAt.x );
+		m_cameraConstraint.lo.y = minf( wholeMap.lo.y, m_menuTakenAt.y );
+		m_cameraConstraint.hi.x = maxf( wholeMap.hi.x, m_menuTakenAt.x );
+		m_cameraConstraint.hi.y = maxf( wholeMap.hi.y, m_menuTakenAt.y );
+		m_cameraConstraintValid = true;
+		return;
+	}
+
+	// ok, now check to ensure that we can't see outside the map region,
+	// and twiddle the camera if needed
+	if (TheTerrainLogic)
+	{
+		Region3D mapRegion;
+		TheTerrainLogic->getExtent( &mapRegion );
+		if (TheGlobalData->m_cameraBoundaryMargin > 0)
+		{
+			// A fixed margin follows the map rather than shrinking with zoom or camera angle.
+			m_cameraConstraint = cameraBoundaryFromMap(mapRegion, (Real)TheGlobalData->m_cameraBoundaryMargin);
+			m_cameraConstraintValid = true;
+			return;
+		}
+		
+	/*
+		Note the following restrictions on camera constraints!
+
+		-- they assume that all maps are height 'm_groundLevel' at the edges.
+				(since you need to add some "buffer" around the edges of your map
+				anyway, this shouldn't be an issue.)
+
+		-- for angles/pitches other than zero, it may show boundaries.
+				since we currently plan the game to be restricted to this,
+				it shouldn't be an issue.
+
+	*/
+		Real maxEdgeZ = m_groundLevel;
+		Coord3D center;
+		ICoord2D screen;
+		Vector3 rayStart,rayEnd;
+
+		//Pick at the center
+		screen.x=0.5f*getWidth()+m_originX;
+		screen.y=0.5f*getHeight()+m_originY;
+		getPickRay(&screen,&rayStart,&rayEnd);
+		center.x = Vector3::Find_X_At_Z(maxEdgeZ, rayStart, rayEnd);
+		center.y = Vector3::Find_Y_At_Z(maxEdgeZ, rayStart, rayEnd);
+		center.z = maxEdgeZ;
+
+		// the near (bottom) screen edge may reach the map edge, like retail - the player can
+		// look at the map corners; the terrain is drawn whole so nothing past the edge is
+		// visible but the true map boundary
+		Coord3D bottom;
+		screen.y = m_originY+ 0.95f*getHeight();
+ 		getPickRay(&screen,&rayStart,&rayEnd);
+ 		bottom.x = Vector3::Find_X_At_Z(maxEdgeZ, rayStart, rayEnd);
+		bottom.y = Vector3::Find_Y_At_Z(maxEdgeZ, rayStart, rayEnd);
+		bottom.z = maxEdgeZ;
+		center.x -= bottom.x;
+		center.y -= bottom.y;
+
+		Real offset = center.length();
+
+		if (TheGlobalData->m_debugAI) {
+			offset = -1000; // push out the constraints so we can look at staging areas.
+		}
+
+		m_cameraConstraint.lo.x = mapRegion.lo.x + offset;
+		m_cameraConstraint.hi.x = mapRegion.hi.x - offset;
+		// this looks inverted, but is correct
+		m_cameraConstraint.lo.y = mapRegion.lo.y + offset;
+		m_cameraConstraint.hi.y = mapRegion.hi.y - offset;
+
+		// a map smaller than twice the offset cannot satisfy both sides - center on it
+		if (m_cameraConstraint.lo.x > m_cameraConstraint.hi.x)
+			m_cameraConstraint.lo.x = m_cameraConstraint.hi.x = 0.5f * (mapRegion.lo.x + mapRegion.hi.x);
+		if (m_cameraConstraint.lo.y > m_cameraConstraint.hi.y)
+			m_cameraConstraint.lo.y = m_cameraConstraint.hi.y = 0.5f * (mapRegion.lo.y + mapRegion.hi.y);
+
+		// Room past the framing limit, so a base built against the map's edge can be brought out from
+		// under the screen's edge and the control bar: the camera may go on by a share of the map's
+		// size on every side - 10% on a small map, 5% on a large one, whole percents between, and the
+		// distance itself rounded up to a whole number.  Small is a longer side of 3000 or less, large
+		// 5000 or more.  Nothing is drawn out there; it is the map's own edge that comes into view.
+		if (!TheGlobalData->m_debugAI)
+		{
+			const Real width = mapRegion.hi.x - mapRegion.lo.x;
+			const Real depth = mapRegion.hi.y - mapRegion.lo.y;
+			const Real longer = width > depth ? width : depth;
+			const Real SMALL_MAP = 3000.0f, LARGE_MAP = 5000.0f;
+			Int percent = 10;
+			if (longer >= LARGE_MAP)
+				percent = 5;
+			else if (longer > SMALL_MAP)
+				percent = (Int)ceilf(10.0f - 5.0f * (longer - SMALL_MAP) / (LARGE_MAP - SMALL_MAP));
+			const Real marginX = ceilf(width * (Real)percent / 100.0f);
+			const Real marginY = ceilf(depth * (Real)percent / 100.0f);
+			m_cameraConstraint.lo.x -= marginX;
+			m_cameraConstraint.hi.x += marginX;
+			m_cameraConstraint.lo.y -= marginY;
+			m_cameraConstraint.hi.y += marginY;
+		}
+		m_cameraConstraintValid = true;
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Returns a world-space ray originating at a given screen pixel position
+	and ending at the far clip plane for current camera.  Screen coordinates
+	assumed in absolute values relative to full display resolution.*/
+//-------------------------------------------------------------------------------------------------
+void W3DView::getPickRay(const ICoord2D *screen, Vector3 *rayStart, Vector3 *rayEnd)
+{
+	Real logX,logY;
+
+	//W3D Screen coordinates are -1 to 1, so we need to do some conversion:
+	PixelScreenToW3DLogicalScreen(screen->x - m_originX,screen->y - m_originY, &logX, &logY,getWidth(),getHeight());
+
+	*rayStart = m_3DCamera->Get_Position();	//get camera location
+	*rayEnd = viewDirectionThrough(*m_3DCamera, logX, logY);
+	*rayEnd *= m_3DCamera->Get_Depth();	//adjust length to reach far clip plane
+	*rayEnd += *rayStart;	//get point on far clip plane along ray from camera.
+}
+
+//-------------------------------------------------------------------------------------------------
+/** set the transform matrix of m_3DCamera, based on m_pos & m_angle */
+//-------------------------------------------------------------------------------------------------
+Bool W3DView::isDoingScriptedCamera( void ) const
+{
+	return m_doingRotateCamera || m_doingMoveCameraOnWaypointPath || m_doingPitchCamera
+		|| m_doingZoomCamera || m_doingScriptedCameraLock;
+}
+
+//-------------------------------------------------------------------------------------------------
+// Every user camera action takes the view away from whatever the script was doing with it.  This
+// used to be five assignments copied into each setter, and the copies had drifted: lookAt left a
+// scripted pitch and zoom running, and setPitch left the waypoint-arrival flag set.
+void W3DView::stopDoingScriptedCamera( void )
+{
+	m_doingMoveCameraOnWaypointPath = false;
+	m_CameraArrivedAtWaypointOnPathFlag = false;
+	m_doingRotateCamera = false;
+	m_doingPitchCamera = false;
+	m_doingZoomCamera = false;
+	m_doingScriptedCameraLock = false;
+}
+
+//-------------------------------------------------------------------------------------------------
+// The isometric camera's frame, fitted to what the perspective camera sees.  The perspective
+// frame's four corners, the middles of its four edges and its centre are cast onto a flat plane at
+// the view's ground level, and the isometric frame is the one that puts those nine points closest to the same places on
+// its own screen, measured in world units.  An orthographic frame is a rectangle on the view plane
+// and the perspective one lands on the ground as a trapezoid, so the corners cannot all meet: the
+// fit leaves the perspective frame a little more at the far corners and the isometric one the
+// same amount more at the near corners, and neither camera reaches further than the other.  The
+// heading is the player's; the fit picks the look-at point, the width and the elevation.  The
+// plane is flat on purpose: cast onto the terrain, a hill passing under the frame changed the
+// width and the elevation, and the picture jumped in and out while the player panned over it.
+class IsometricFrameFit
+{
+public:
+	enum { POINT_COUNT = 9 };
+
+	IsometricFrameFit( const Matrix3D& perspective, Real groundLevel, Real tanHalfWidth, Real heightOverWidth )
+		: m_heightOverWidth( heightOverWidth )
+	{
+		// a corner ray at the horizon would reach no ground at all
+		const Real shallowestRay = DEG_TO_RADF( 5.0f );
+
+		const Vector3 eye = perspective.Get_Translation();
+		const Vector3 forward = -perspective.Get_Z_Vector();	// a W3D camera looks down its -Z
+		const Vector3 up = perspective.Get_Y_Vector();
+		const Vector3 right = perspective.Get_X_Vector();
+		m_right = Vector3( right.X, right.Y, 0.0f );
+		m_right.Normalize();
+		m_ahead = Vector3( forward.X, forward.Y, 0.0f );
+		m_ahead.Normalize();
+
+		Int point = 0;
+		for( Int row = -1; row <= 1; ++row )
+		{
+			for( Int column = -1; column <= 1; ++column )
+			{
+				Vector3 direction = forward + right * ( column * tanHalfWidth )
+					+ up * ( row * tanHalfWidth * heightOverWidth );
+				direction.Normalize();
+				if( direction.Z > -sin( shallowestRay ) )
+				{
+					Vector3 flat( direction.X, direction.Y, 0.0f );
+					flat.Normalize();
+					direction = flat * cos( shallowestRay ) + Vector3( 0.0f, 0.0f, -sin( shallowestRay ) );
+				}
+				const Vector3 ground = eye + direction * ( ( groundLevel - eye.Z ) / direction.Z );
+				m_screenX[ point ] = (Real)column;
+				m_screenY[ point ] = (Real)row;
+				m_acrossScreen[ point ] = Vector3::Dot_Product( ground, m_right );
+				m_along[ point ] = Vector3::Dot_Product( ground, m_ahead );
+				m_height[ point ] = ground.Z;
+				m_ground[ point ] = ground;
+				++point;
+			}
+		}
+
+		const Real goldenSection = 0.618034f;
+		const Int searchSteps = 40;
+		Real low = DEG_TO_RADF( 15.0f );
+		Real high = DEG_TO_RADF( 75.0f );
+		for( Int step = 0; step < searchSteps; ++step )
+		{
+			const Real lower = high - ( high - low ) * goldenSection;
+			const Real upper = low + ( high - low ) * goldenSection;
+			if( errorAt( lower ) < errorAt( upper ) )
+				high = upper;
+			else
+				low = lower;
+		}
+		m_elevation = ( low + high ) * 0.5f;
+		errorAt( m_elevation );
+	}
+
+	Real getHalfWidth( void ) const { return m_halfWidth; }
+
+	/// the line of sight, pointing into the screen
+	Vector3 getSight( void ) const { return m_ahead * cos( m_elevation ) + Vector3( 0.0f, 0.0f, -sin( m_elevation ) ); }
+
+	/// the middle of the fitted frame, halfway through the fitted points along the line of sight
+	Vector3 getTarget( void ) const
+	{
+		const Vector3 sight = getSight();
+		Real alongSight = 0.0f;
+		for( Int point = 0; point < POINT_COUNT; ++point )
+			alongSight += Vector3::Dot_Product( m_ground[ point ], sight );
+		alongSight /= POINT_COUNT;
+		return m_right * m_acrossCentre + screenUp() * m_upCentre + sight * alongSight;
+	}
+
+	/// how far the fitted points lie in front of and behind the target along the line of sight
+	Real getDepthSpread( void ) const
+	{
+		const Vector3 sight = getSight();
+		const Real centre = Vector3::Dot_Product( getTarget(), sight );
+		Real spread = 0.0f;
+		for( Int point = 0; point < POINT_COUNT; ++point )
+			spread = max( spread, (Real)fabs( Vector3::Dot_Product( m_ground[ point ], sight ) - centre ) );
+		return spread;
+	}
+
+private:
+	Vector3 screenUp( void ) const { return m_ahead * sin( m_elevation ) + Vector3( 0.0f, 0.0f, cos( m_elevation ) ); }
+
+	/** The summed squared distance, in world units on the view plane, between where the nine
+		* points land and where they belong at this elevation, with the look-at point and the width
+		* that are best for it.  Both of those have a closed form once the elevation is fixed,
+		* because the screen positions are symmetric about the middle. */
+	Real errorAt( Real elevation )
+	{
+		const Real sinElevation = sin( elevation );
+		const Real cosElevation = cos( elevation );
+		Real upOnViewPlane[ POINT_COUNT ];
+		m_acrossCentre = 0.0f;
+		m_upCentre = 0.0f;
+		for( Int point = 0; point < POINT_COUNT; ++point )
+		{
+			upOnViewPlane[ point ] = m_along[ point ] * sinElevation + m_height[ point ] * cosElevation;
+			m_acrossCentre += m_acrossScreen[ point ];
+			m_upCentre += upOnViewPlane[ point ];
+		}
+		m_acrossCentre /= POINT_COUNT;
+		m_upCentre /= POINT_COUNT;
+
+		Real numerator = 0.0f;
+		Real denominator = 0.0f;
+		for( Int point = 0; point < POINT_COUNT; ++point )
+		{
+			const Real screenUpInWidths = m_screenY[ point ] * m_heightOverWidth;
+			numerator += m_screenX[ point ] * ( m_acrossScreen[ point ] - m_acrossCentre )
+				+ screenUpInWidths * ( upOnViewPlane[ point ] - m_upCentre );
+			denominator += m_screenX[ point ] * m_screenX[ point ] + screenUpInWidths * screenUpInWidths;
+		}
+		m_halfWidth = numerator / denominator;
+
+		Real error = 0.0f;
+		for( Int point = 0; point < POINT_COUNT; ++point )
+		{
+			const Real acrossMiss = m_acrossScreen[ point ] - m_acrossCentre - m_screenX[ point ] * m_halfWidth;
+			const Real upMiss = upOnViewPlane[ point ] - m_upCentre - m_screenY[ point ] * m_heightOverWidth * m_halfWidth;
+			error += acrossMiss * acrossMiss + upMiss * upMiss;
+		}
+		return error;
+	}
+
+	Real m_heightOverWidth;
+	Vector3 m_right;
+	Vector3 m_ahead;
+	Vector3 m_ground[ POINT_COUNT ];
+	Real m_screenX[ POINT_COUNT ];
+	Real m_screenY[ POINT_COUNT ];
+	Real m_acrossScreen[ POINT_COUNT ];
+	Real m_along[ POINT_COUNT ];
+	Real m_height[ POINT_COUNT ];
+	Real m_elevation;
+	Real m_halfWidth;
+	Real m_acrossCentre;
+	Real m_upCentre;
+};
+
+//-------------------------------------------------------------------------------------------------
+// The isometric camera is the player's.  A cinematic is shot for the perspective lens: the scripts
+// drop the eye to ten units off the ground and tilt it up at a rocket or the skyline (m_FXPitch
+// runs from -1.5 to 52 in USA01's intro), and there is no ground in that frame for
+// IsometricFrameFit to fit.  Its elevation search then sits on one end of its range or the other,
+// so each shot came out as a view from above of somewhere else, jumping as the pitch changed, and
+// a shallow one looked past the edge of the map into white.  So the letterbox, which a scripted
+// cinematic puts up, hands the camera back to perspective until it comes down.
+Bool W3DView::wantsIsometric( void ) const
+{
+	return TheGlobalData->m_isometricCamera && !(TheDisplay && TheDisplay->isLetterBoxed());
+}
+
+//-------------------------------------------------------------------------------------------------
+void W3DView::setCameraTransform( void )
+{
+	aimCamera();
+	if (m_freeCamera)
+		return;
+
+	if (TheTerrainRenderObject)
+	{
+		RefRenderObjListIterator *it = W3DDisplay::m_3DScene->createLightsIterator();
+		TheTerrainRenderObject->updateCenter(m_3DCamera, it);
+		if (it)
+		{
+		 W3DDisplay::m_3DScene->destroyLightsIterator(it);
+		 it = NULL;
+		}
+	}
+
+	// tell the radar its view box is stale, whatever it was that moved - it used to work that out
+	// itself by comparing the zoom and the angle, so panning left the box behind
+	if (TheRadar)
+		TheRadar->notifyViewChanged();
+}
+
+//-------------------------------------------------------------------------------------------------
+/** The camera itself, built from the location now.  The observer camera aims the view at a pane's
+	* place and asks it where things land before the draw does this for real. */
+//-------------------------------------------------------------------------------------------------
+void W3DView::aimCamera( void )
+{
+	m_cameraHasMovedSinceRequest = true;
+	if (m_freeCamera)
+	{
+		// every setter that dirties the player's camera ends here, and none of them owns the view now
+		setFreeCameraTransform();
+		return;
+	}
+	Matrix3D cameraTransform( 1 );
+	
+	Real nearZ, farZ;
+	// m_3DCamera->Get_Clip_Planes(nearZ, farZ);
+	// Set the near to MAP_XY_FACTOR.  Improves zbuffer resolution.
+	nearZ = MAP_XY_FACTOR;
+
+	// 1200 was a number, not a distance: at the stock ceiling and pitch the far plane already cuts
+	// the terrain the game means to draw, and this fork zooms further out than the stock game did.
+	// Take the distance the terrain is actually drawn over instead, and open it with the height -
+	// at twice the height you see twice as far.  That is a floor: once the camera is built, the far
+	// plane is opened to the ground the frame's corners reach, below.
+	static const Real VIEW_DEFAULT_MAX_HEIGHT_ABOVE_TERRAIN = 310.0f;
+	farZ = (WorldHeightMap::NORMAL_DRAW_WIDTH * 1.08f) * MAP_XY_FACTOR;
+	const Real heightMultiplier = m_heightAboveGround / VIEW_DEFAULT_MAX_HEIGHT_ABOVE_TERRAIN;
+	if (heightMultiplier > 1.0f)
+		farZ *= heightMultiplier;
+
+	if (m_useRealZoomCam)	//WST 10.19.2002
+	{
+		if (m_FXPitch<0.95f)
+		{
+			farZ = farZ / m_FXPitch; //Extend far Z when we pitch up for RealZoomCam
+		}
+	}
+	else
+	{
+		if ((TheGlobalData && TheGlobalData->m_drawEntireTerrain) || m_FXPitch<0.95f)
+		{	//need to extend far clip plane so entire terrain can be visible
+			farZ *= 10.0f;
+		}
+	}
+
+	m_3DCamera->Set_Clip_Planes(nearZ, farZ);
+	applyCameraConstraint();
+
+#if defined(_DEBUG) || defined(_INTERNAL)
+	m_3DCamera->Set_View_Plane( m_FOV, -1 );
+#endif
+
+	// rebuild it (even if we just did it due to camera constraints)
+	buildCameraTransform( &cameraTransform );
+
+	// The isometric camera: a 4 degree cone from far away is near enough orthographic that a tank
+	// is drawn the same size at the top of the screen as at the bottom.  It is not a real
+	// orthographic projection because CameraClass::Update_Frustum always builds a perspective
+	// culling frustum.  IsometricFrameFit decides where it looks from, so that it sees the ground
+	// the perspective camera would, on any screen shape.  Rotating and zooming work as they always
+	// did, because the perspective camera they move is still built first.
+	const Bool wasIsometric = m_isometricApplied;
+	m_isometricApplied = wantsIsometric();
+	const Real perspectiveFov = perspectiveHorizontalFov(getWidth());
+	if (m_isometricApplied)
+	{
+		const Real isometricFov = DEG_TO_RADF(4.0f);
+		// the tallest thing standing on the frame's ground, above and below the depth it spans
+		const Real depthMargin = 1000.0f;
+
+		const IsometricFrameFit fit(cameraTransform, m_groundLevel, tan(perspectiveFov * 0.5f), (Real)getHeight() / (Real)getWidth());
+		const Vector3 target = fit.getTarget();
+		const Real distance = fit.getHalfWidth() / tan(isometricFov * 0.5f);
+		const Real depthSpread = fit.getDepthSpread();
+		cameraTransform.Make_Identity();
+		cameraTransform.Look_At(target - fit.getSight() * distance, target, 0);
+		m_3DCamera->Set_View_Plane(isometricFov, -1);
+		m_3DCamera->Set_Clip_Planes(distance - depthSpread - depthMargin, distance + depthSpread + depthMargin);
+	}
+	else if (wasIsometric)
+	{
+		m_3DCamera->Set_View_Plane(perspectiveFov, -1);
+	}
+
+	m_3DCamera->Set_Transform( cameraTransform );
+
+	// Never short of the ground the frame shows: the height above says how far the player asked to
+	// be, not where this camera stands or how it is tilted.
+	if (!m_isometricApplied)
+	{
+		const Real reach = frameGroundDepth(*m_3DCamera);
+		if (reach > farZ)
+			m_3DCamera->Set_Clip_Planes(nearZ, reach);
+		farZ = WWMath::Max(farZ, reach);
+		// Mirror Madness mm26: out to the Arctic sky round the open sea, and the ocean and the ice under it
+		const Real sceneryFar = MMScenery_FarPlane();
+		if (sceneryFar > farZ)
+			m_3DCamera->Set_Clip_Planes(nearZ, sceneryFar);
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
+// The freecam.  A map cell is ten units, so a 300 cell map is 3000 across and the plain speed
+// crosses it in seven and a half seconds; Shift is four times that.
+static const Real FREECAM_SPEED = 400.0f;									///< world units a second
+static const Real FREECAM_FAST = 4.0f;
+static const Real FREECAM_TURN_PER_PIXEL = 0.0025f;				///< radians of heading or tilt per pixel of mouse
+// Look_At has no up straight up or straight down; half a degree short of either is the only limit
+static const Real FREECAM_STEEPEST = DEG_TO_RADF( 89.5f );
+
+static Real freeCameraTilt( Real tilt )
+{
+	return WWMath::Clamp( tilt, -FREECAM_STEEPEST, FREECAM_STEEPEST );
+}
+
+static Vector3 freeCameraForward( Real heading, Real tilt )
+{
+	const Real level = cos( tilt );
+	return Vector3( level * cos( heading ), level * sin( heading ), sin( tilt ) );
+}
+
+//-------------------------------------------------------------------------------------------------
+void W3DView::setFreeCamera( Bool on )
+{
+	if (on == m_freeCamera)
+		return;
+
+	if (on)
+	{
+		// take off from where the player's camera is, looking where it looks (a W3D camera looks down -Z)
+		const Matrix3D &transform = m_3DCamera->Get_Transform();
+		const Vector3 forward = -transform.Get_Z_Vector();
+		m_freeCameraEye = transform.Get_Translation();
+		m_freeCameraHeading = atan2( forward.Y, forward.X );
+		m_freeCameraTilt = freeCameraTilt( asin( WWMath::Clamp( forward.Z, -1.0f, 1.0f ) ) );
+	}
+	else
+	{
+		if (TheMouse)
+			TheMouse->setVisibility( TRUE );
+		m_freeCameraDirected = FALSE;
+	}
+
+	m_freeCamera = on;
+	m_freeCameraKeys = 0;
+	m_freeCameraMouseValid = FALSE;
+	m_freeCameraLastStep = Clock_Milliseconds();
+	// leaving, the player's camera is rebuilt from its look point, which never moved
+	setCameraTransform();
+}
+
+//-------------------------------------------------------------------------------------------------
+void W3DView::setFreeCameraPose( const Coord3D *eye, Real heading, Real tilt )
+{
+	m_freeCameraEye.Set( eye->x, eye->y, eye->z );
+	m_freeCameraHeading = heading;
+	m_freeCameraTilt = freeCameraTilt( tilt );
+	if (m_freeCamera)
+		setFreeCameraTransform();
+}
+
+//-------------------------------------------------------------------------------------------------
+void W3DView::getFreeCameraPose( Coord3D *eye, Real *heading, Real *tilt ) const
+{
+	eye->set( m_freeCameraEye.X, m_freeCameraEye.Y, m_freeCameraEye.Z );
+	*heading = m_freeCameraHeading;
+	*tilt = m_freeCameraTilt;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** One render frame of flight.  The mouse turns the view with no button held: the pointer is put
+	* back in the middle of the view after every step, so it never stops at a screen edge, and it is
+	* hidden.  Only Win32Mouse can move the pointer so far, so on SDL the mouse does not turn the
+	* freecam yet (ponytail: SdlMouse::warpCursor through SDL_WarpMouseInWindow would add it).
+	* While the console is open the pointer and the keys are the console's. */
+//-------------------------------------------------------------------------------------------------
+void W3DView::stepFreeCamera( void )
+{
+	const UnsignedInt now = Clock_Milliseconds();
+	Real seconds = (Real)(now - m_freeCameraLastStep) * 0.001f;
+	m_freeCameraLastStep = now;
+	// (mm27) a director flies it: the pointer is left where it is (hidden, as in a film), nothing here moves it
+	if (m_freeCameraDirected)
+	{
+		m_freeCameraMouseValid = FALSE;
+		if (TheMouse && TheMouse->getVisibility())
+			TheMouse->setVisibility( FALSE );
+		return;
+	}
+	if (seconds > 0.1f)
+		seconds = 0.1f;	// a hitch is not a reason to jump across the map
+
+	const Bool consoleOpen = TheGameConsole && TheGameConsole->isOpen();
+	if (TheMouse && !consoleOpen)
+	{
+		const ICoord2D pos = TheMouse->getMouseStatus()->pos;
+		if (m_freeCameraMouseValid)
+		{
+			m_freeCameraHeading -= (Real)(pos.x - m_freeCameraMouse.x) * FREECAM_TURN_PER_PIXEL;
+			m_freeCameraTilt = freeCameraTilt( m_freeCameraTilt - (Real)(pos.y - m_freeCameraMouse.y) * FREECAM_TURN_PER_PIXEL );
+			m_freeCameraHeading = WWMath::Wrap( m_freeCameraHeading, (Real)-PI, (Real)PI );
+		}
+		ICoord2D middle;
+		middle.x = m_originX + m_width / 2;
+		middle.y = m_originY + m_height / 2;
+		// a step that could not put the pointer back turns nothing next time either: the pointer is
+		// another window's while ours is not in front, and whatever it did there is not a turn
+		m_freeCameraMouse = middle;
+		m_freeCameraMouseValid = TheMouse->warpCursor( middle.x, middle.y );
+		if (TheMouse->getVisibility())
+			TheMouse->setVisibility( FALSE );
+	}
+	else
+	{
+		m_freeCameraMouseValid = FALSE;
+		if (TheMouse && !TheMouse->getVisibility())
+			TheMouse->setVisibility( TRUE );
+	}
+
+	const Vector3 forward = freeCameraForward( m_freeCameraHeading, m_freeCameraTilt );
+	const Vector3 right( sin( m_freeCameraHeading ), -cos( m_freeCameraHeading ), 0.0f );
+	const Vector3 up( 0.0f, 0.0f, 1.0f );
+	Vector3 move( 0.0f, 0.0f, 0.0f );
+	const UnsignedInt keys = consoleOpen ? 0 : m_freeCameraKeys;
+	if (keys & FREECAM_FORWARD)	move += forward;
+	if (keys & FREECAM_BACK)			move -= forward;
+	if (keys & FREECAM_RIGHT)		move += right;
+	if (keys & FREECAM_LEFT)			move -= right;
+	if (keys & FREECAM_UP)				move += up;
+	if (keys & FREECAM_DOWN)			move -= up;
+	const Real speed = FREECAM_SPEED * ((TheKeyboard && TheKeyboard->isShift()) ? FREECAM_FAST : 1.0f);
+	m_freeCameraEye += move * (speed * seconds);
+}
+
+//-------------------------------------------------------------------------------------------------
+/** The freecam's camera.  The far plane reaches the furthest corner of the map from wherever the
+	* eye is, so the whole map draws to its edges: every terrain, tree, water, particle and shadow
+	* cull in the renderer is a test against this frustum, and the terrain itself is the whole map
+	* on every map.  The perspective lens is the player's, never the isometric one. */
+//-------------------------------------------------------------------------------------------------
+void W3DView::setFreeCameraTransform( void )
+{
+	Matrix3D transform( 1 );
+	transform.Look_At( m_freeCameraEye, m_freeCameraEye + freeCameraForward( m_freeCameraHeading, m_freeCameraTilt ), 0.0f );
+
+	Real farthest = 0.0f;
+	Real lowest;
+	if (TheTerrainRenderObject)
+		farthest = drawnTerrainReach( m_freeCameraEye, &lowest );
+	m_3DCamera->Set_Clip_Planes( MAP_XY_FACTOR, WWMath::Max( farthest + TERRAIN_REACH_MARGIN, MMScenery_FarPlane() ) );		// (mm26 scenery)
+	m_3DCamera->Set_View_Plane( perspectiveHorizontalFov( getWidth() ), -1 );
+	m_isometricApplied = false;
+	m_3DCamera->Set_Transform( transform );
+
+	if (TheTerrainRenderObject)
+	{
+		RefRenderObjListIterator *it = W3DDisplay::m_3DScene->createLightsIterator();
+		TheTerrainRenderObject->updateCenter( m_3DCamera, it );
+		if (it)
+			W3DDisplay::m_3DScene->destroyLightsIterator( it );
+	}
+	if (TheRadar)
+		TheRadar->notifyViewChanged();
+}
+
+//-------------------------------------------------------------------------------------------------
+// (G30, 2026-12-11) The menu's camera.  A button on the main menu, "Take control of the
+// camera": the player flies the camera over the shell map as in a match, and the map's own tour goes on
+// on its own timeline; "Give control back to the camera" and the camera goes to where the tour is at that
+// moment and follows it from there.  Never flatter than the player's own 20 degrees.
+//
+// The tour is the map's scripts: their camera calls (moves along waypoints, zooms, pitches) start from
+// wherever the camera is when they are made, so they cannot be given the player's camera.  So the view
+// keeps two cameras.  The pose the view's members hold is the player's, which the mouse, the keys, the
+// picture and the sounds use as they always do; the tour's whole pose, its moves under way included,
+// waits in m_tourPose.  It is swapped in for the tour's own business only: every camera call of the
+// scripts and every answer they read (TourCameraScope, from LogicThread.cpp and ScriptActions.cpp), and
+// its moves' step each frame (stepTourUnderneath).  Giving it back swaps it in for good, and the picture
+// glides from the player's camera to it over a second or two.
+//-------------------------------------------------------------------------------------------------
+extern Real LookAt_clampPlayerPitch( Real pitch );		// LookAtXlat.cpp: the player's 20 to 60 degrees
+
+#define W3DVIEW_POSE_SWAP( type, name ) { type held = name; name = pose.name; pose.name = held; }
+void W3DView::swapPose( CameraPose &pose )
+{
+	W3DVIEW_CAMERA_POSE( W3DVIEW_POSE_SWAP )
+}
+#undef W3DVIEW_POSE_SWAP
+
+#define W3DVIEW_POSE_SAVE( type, name ) pose.name = name;
+void W3DView::savePose( CameraPose &pose ) const
+{
+	W3DVIEW_CAMERA_POSE( W3DVIEW_POSE_SAVE )
+}
+#undef W3DVIEW_POSE_SAVE
+
+//-------------------------------------------------------------------------------------------------
+void W3DView::beginTourCamera( void )
+{
+	if (m_menuCamera != MENU_CAMERA_PLAYER && m_tourCameraDepth == 0)
+		return;
+	if (m_tourCameraDepth++ == 0)
+		swapPose( m_tourPose );
+}
+
+//-------------------------------------------------------------------------------------------------
+void W3DView::endTourCamera( void )
+{
+	if (m_tourCameraDepth == 0)
+		return;
+	if (--m_tourCameraDepth == 0)
+		swapPose( m_tourPose );
+}
+
+//-------------------------------------------------------------------------------------------------
+/** The player's camera starts on the picture on the screen, so taking control moves nothing.  The tour
+	* tilts with m_FXPitch (PITCH_CAMERA 0.475 is its 20 degrees), the player with the pitch the mouse and
+	* the keys turn; the same eye looking the same way, in the player's terms: m_FXPitch 1, the pitch held to
+	* the player's 20 to 60 degrees, the look point where the line of sight meets the view's ground level,
+	* and the zoom that puts the eye that far from it (buildCameraTransform: |offset| x (zoom - ground /
+	* offset.z)).  Nothing of the tour's is left in it: no move, no lock, no frozen time. */
+//-------------------------------------------------------------------------------------------------
+void W3DView::playerPoseFromCamera( void )
+{
+	const Real DEGREES = PI / 180.0f;
+	const Matrix3D transform = m_3DCamera->Get_Transform();
+	Vector3 eye = transform.Get_Translation();
+	Vector3 look = -transform.Get_Z_Vector();	// a W3D camera looks down its -Z
+	look.Normalize();
+	/* (G395) From down in a street he would have a camera with its nose on the asphalt: he gets it over the roofs of the place he was in, looking
+		 the same way. */
+	if (cityCameraOn() && TheTerrainLogic)
+	{
+		const Real OVER_THE_ROOFS = 320.0f;
+		m_groundLevel = TheTerrainLogic->getGroundHeight( eye.X, eye.Y );
+		eye.Z = maxf( eye.Z, m_groundLevel + OVER_THE_ROOFS );
+		const Real level = (Real)sqrt( look.X * look.X + look.Y * look.Y );
+		look.Z = minf( look.Z, -0.6f * maxf( level, 0.1f ) );
+		look.Normalize();
+	}
+
+	// the heading: the default camera looks along -m_cameraOffset, turned by m_angle
+	const Real baseHeading = atan2( -m_cameraOffset.y, -m_cameraOffset.x );
+	Real heading = atan2( look.Y, look.X ) - baseHeading;
+	normAngle( heading );
+
+	// the tilt: CameraPitch minus the pitch is how far below the horizon the camera looks
+	const Real below = asin( WWMath::Clamp( -look.Z, -1.0f, 1.0f ) );
+	const Real pitch = LookAt_clampPlayerPitch( TheGlobalData->m_cameraPitch * DEGREES - below );
+
+	// the ground it looks at, at the view's ground level
+	const Real ground = m_groundLevel;
+	Real along = look.Z < -0.01f ? ( eye.Z - ground ) / -look.Z : 0.0f;
+	if (along < MAP_XY_FACTOR)
+		along = MAP_XY_FACTOR;
+	const Vector3 target = eye + look * along;
+
+	stopDoingScriptedCamera();
+	m_cameraLock = INVALID_ID;
+	m_cameraLockDrawable = NULL;
+	m_lockType = LOCK_FOLLOW;
+	m_lockDist = 0.0f;
+	m_snapImmediate = FALSE;
+	m_freezeTimeForCameraMovement = false;
+	m_timeMultiplier = 1;
+	m_isCameraSlaved = false;
+	m_useRealZoomCam = false;
+	m_okToAdjustHeight = TRUE;
+
+	m_pos.x = target.X;
+	m_pos.y = target.Y;
+	m_pos.z = 0.0f;
+	m_menuTakenAt.x = target.X;
+	m_menuTakenAt.y = target.Y;
+	m_angle = heading;
+	m_pitchAngle = pitch;
+	m_FXPitch = 1.0f;
+	const Real offsetLength = sqrt( sqr( m_cameraOffset.x ) + sqr( m_cameraOffset.y ) + sqr( m_cameraOffset.z ) );
+	if (offsetLength > 0.0f && m_cameraOffset.z > 0.0f)
+		m_zoom = along / offsetLength + ground / m_cameraOffset.z;
+	// a click of the middle button puts the camera back on its default tilt, which is the player's too
+	m_defaultPitchAngle = LookAt_clampPlayerPitch( m_defaultPitchAngle );
+
+	// held at the height it is at; the wheel may go back up to it
+	m_terrainHeightUnderCamera = getHeightAroundPos( m_pos.x, m_pos.y );
+	m_currentHeightAboveGround = m_cameraOffset.z * m_zoom - m_terrainHeightUnderCamera;
+	m_heightAboveGround = m_currentHeightAboveGround;
+	if (m_zoomLimited && m_heightAboveGround > m_maxHeightAboveGround * ZOOM_OUT_LIMIT_FACTOR)
+		m_maxHeightAboveGround = m_heightAboveGround / ZOOM_OUT_LIMIT_FACTOR;
+	m_zoomAnchorValid = false;
+	m_scrollAmount.x = m_scrollAmount.y = 0.0f;
+	m_scrollWheelHeight = 0.0f;
+	m_cameraConstraintValid = false;		// the whole map now (calcCameraConstraints)
+	m_recalcCamera = true;
+
+	DEBUG_LOG(( "MENU CAMERA: the player takes it at %.0f,%.0f,%.0f looking %.1f degrees down, heading %.1f; "
+		"pose %.0f,%.0f angle %.1f pitch %.1f zoom %.3f height %.0f\n", eye.X, eye.Y, eye.Z, below / DEGREES,
+		atan2( look.Y, look.X ) / DEGREES, m_pos.x, m_pos.y, m_angle / DEGREES, m_pitchAngle / DEGREES, m_zoom,
+		m_heightAboveGround ));
+}
+
+//-------------------------------------------------------------------------------------------------
+void W3DView::setMenuCameraPlayer( Bool player )
+{
+	// never from inside one of the tour's own calls, nor under the console's freecam
+	if (m_tourCameraDepth > 0 || m_freeCamera || m_3DCamera == NULL)
+		return;
+
+	if (player)
+	{
+		if (m_menuCamera == MENU_CAMERA_PLAYER)
+			return;
+		// the tour keeps all it has, its moves under way included, and flies on in m_tourPose; the player
+		// starts on the picture on the screen, the glide back's included
+		savePose( m_tourPose );
+		playerPoseFromCamera();
+		m_menuCamera = MENU_CAMERA_PLAYER;
+		m_tourLogNext = 0;
+		m_menuTakenMs = Clock_Milliseconds();
+		return;
+	}
+
+	if (m_menuCamera != MENU_CAMERA_PLAYER)
+		return;
+	// the tour has the view again, where it is now; the picture glides there from the player's
+	m_returnFrom = m_3DCamera->Get_Transform();
+	swapPose( m_tourPose );
+	m_menuCamera = MENU_CAMERA_RETURNING;
+	m_returnStart = Clock_Milliseconds();
+	m_returnLength = 0;		// the first frame of the glide sets it, from how far it has to go
+	m_recalcCamera = true;
+	DEBUG_LOG(( "MENU CAMERA: given back to the tour at %.0f,%.0f angle %.1f zoom %.3f fx %.3f\n",
+		m_pos.x, m_pos.y, m_angle * 180.0f / PI, m_zoom, m_FXPitch ));
+}
+
+//-------------------------------------------------------------------------------------------------
+void W3DView::dropMenuCamera( void )
+{
+	if (m_menuCamera != MENU_CAMERA_TOUR)
+		DEBUG_LOG(( "MENU CAMERA: dropped (%s)\n", m_menuCamera == MENU_CAMERA_PLAYER ? "the player had it" : "on the way back" ));
+	m_menuCamera = MENU_CAMERA_TOUR;
+	m_tourCameraDepth = 0;
+}
+
+//-------------------------------------------------------------------------------------------------
+//=================================================================================================
+// (G75) The menu's tour on smooth curves.  2026-12-17: the expanded tour was 56 separate script
+// moves - stop, turn, go - and it followed the airliner's take-off with twenty 1-second moves, each with a
+// new speed, zoom and heading, the zoom stepping 30 times a second under a 240 Hz picture: nothing ran on
+// smoothly, and the lettering on the airliner could hardly be read.  Now there are as few keyframes as
+// possible, with curves worked out between them.  A map's folder may hold TourCamera.txt; while the menu shows
+// that map and its "SMS Camera Mode" counter is 2 (the expanded tour), the camera is these curves, worked
+// out for every picture, and the map's own camera script calls change nothing:
+//   key t x y angle zoom      a pose the camera passes: seconds into the loop, the ground point it looks
+//                             at, its heading in degrees (the view's angle) and its zoom
+//   path: a centripetal Catmull-Rom curve through the key points, closed round the loop, walked by its
+//     true length (Gauss-Legendre and Newton), so the speed along it has no steps
+//   timing: a monotone cubic (Fritsch-Butland) of the length walked against time - the camera never backs
+//     up along its path, its speed has no jumps, and at a key where the path turns back on itself it
+//     comes to rest for that instant; heading, zoom and the height of the ground under it the same way
+//   follow t0 t1 in out thing bone right forward lift
+//                             between t0 and t1 the camera locks onto the bone of the drawable made from
+//                             thing (blended in over "in" seconds, out over "out"): the ground point that
+//                             puts the bone in the middle of the picture, moved by right/forward, with the
+//                             bone's climb counted "lift" times
+//   smooth w                  a critically damped follower of rate w (1/s) over all of it: acceleration
+//                             without a jump anywhere, the airliner's 30 frames a second included
+//   loop s, pitch fx          the loop's length and the camera's tilt (FXPitch)
+// The time is the logic's, read between ticks (frame + the tick's fraction), so the set pieces the
+// scripts run keep their places in the loop.
+//=================================================================================================
+namespace
+{
+	struct TourKey { Real t, x, y, angle, zoom; };
+	struct TourCurve
+	{
+		Bool read;								///< the map's folder was looked in
+		AsciiString map;						///< for this map
+		Bool valid;								///< keys to fly
+		Bool prepared;							///< lengths, slopes and ground worked out (needs the terrain)
+		Real loop, pitch, omega;
+		std::vector<TourKey> keys;
+		std::vector<double> A, G, S, Z;			///< heading unwrapped (radians), ground under each key, length walked at each, zoom
+		std::vector<Bool> stop;
+		std::vector< std::vector<double> > tab;	///< per piece: length walked at TAB+1 points
+		double total, deltaA;
+		std::vector<double> dS, dA, dZ, dG;		///< the monotone cubics' slopes at the keys
+		Bool follow;
+		Real fT0, fT1, fIn, fOut, fRight, fForward, fLift;
+		AsciiString fThing, fBone;
+		DrawableID planeID;
+		Real planeZ0;
+		Bool planeZ0Set;
+		Bool damped;
+		double dx[5], dv[5], dprev[5];
+		double lastT;							///< in double: a float at 300 s is 30 us coarse, 0.7% of a 240 Hz picture, and the follower shook with it
+		UnsignedInt logNext;
+		Int followLogged;
+		Int64 logTicks, lastTicks;				///< (G75b) the log's own count of pictures and their longest gap
+		UnsignedInt lastFrame;						///< (G75b) the logic's frame last picture: back to 0 = a map started over
+		Int logPictures;
+		double logLongestMs;
+	};
+	TourCurve s_tour;
+	const Int TOUR_TAB = 32;
+	const double GL_X[5] = { -0.9061798459386640, -0.5384693101056831, 0.0, 0.5384693101056831, 0.9061798459386640 };
+	const double GL_W[5] = { 0.2369268850561891, 0.4786286704993665, 0.5688888888888889, 0.4786286704993665, 0.2369268850561891 };
+
+	double tourNorm( double a )
+	{
+		a = fmod( a + PI, 2.0 * PI );
+		if( a < 0.0 )
+			a += 2.0 * PI;
+		return a - PI;
+	}
+
+	/// the four points round piece i, closed round the loop
+	void tourQuad( Int i, double p[4][2] )
+	{
+		const Int n = (Int)s_tour.keys.size();
+		for( Int k = 0; k < 4; ++k )
+		{
+			const TourKey &key = s_tour.keys[ ( i - 1 + k + n ) % n ];
+			p[k][0] = key.x;
+			p[k][1] = key.y;
+		}
+	}
+
+	/// centripetal Catmull-Rom (Barry-Goldman) between p[1] and p[2], u in 0..1
+	void tourPoint( double p[4][2], double u, double out[2] )
+	{
+		double t[4];
+		t[0] = 0.0;
+		for( Int k = 1; k < 4; ++k )
+		{
+			double d = sqrt( ( p[k][0] - p[k-1][0] ) * ( p[k][0] - p[k-1][0] ) + ( p[k][1] - p[k-1][1] ) * ( p[k][1] - p[k-1][1] ) );
+			if( d < 1e-3 ) d = 1e-3;
+			t[k] = t[k-1] + sqrt( d );
+		}
+		const double tt = t[1] + ( t[2] - t[1] ) * u;
+		double a1[2], a2[2], a3[2], b1[2], b2[2];
+		for( Int c = 0; c < 2; ++c )
+		{
+			a1[c] = ( ( t[1] - tt ) * p[0][c] + ( tt - t[0] ) * p[1][c] ) / ( t[1] - t[0] );
+			a2[c] = ( ( t[2] - tt ) * p[1][c] + ( tt - t[1] ) * p[2][c] ) / ( t[2] - t[1] );
+			a3[c] = ( ( t[3] - tt ) * p[2][c] + ( tt - t[2] ) * p[3][c] ) / ( t[3] - t[2] );
+			b1[c] = ( ( t[2] - tt ) * a1[c] + ( tt - t[0] ) * a2[c] ) / ( t[2] - t[0] );
+			b2[c] = ( ( t[3] - tt ) * a2[c] + ( tt - t[1] ) * a3[c] ) / ( t[3] - t[1] );
+			out[c] = ( ( t[2] - tt ) * b1[c] + ( tt - t[1] ) * b2[c] ) / ( t[2] - t[1] );
+		}
+	}
+
+	/// how fast the piece's point moves with u
+	double tourPointSpeed( double p[4][2], double u )
+	{
+		const double e = 1e-4;
+		const double u0 = u - e < 0.0 ? 0.0 : u - e;
+		const double u1 = u + e > 1.0 ? 1.0 : u + e;
+		double a[2], b[2];
+		tourPoint( p, u0, a );
+		tourPoint( p, u1, b );
+		return sqrt( ( b[0] - a[0] ) * ( b[0] - a[0] ) + ( b[1] - a[1] ) * ( b[1] - a[1] ) ) / ( u1 - u0 );
+	}
+
+	/// the length of a piece between u0 and u1
+	double tourArc( double p[4][2], double u0, double u1 )
+	{
+		const double m = 0.5 * ( u0 + u1 ), r = 0.5 * ( u1 - u0 );
+		double sum = 0.0;
+		for( Int k = 0; k < 5; ++k )
+			sum += GL_W[k] * tourPointSpeed( p, m + r * GL_X[k] );
+		return sum * r;
+	}
+
+	/// slopes of a closed monotone cubic through (t, v), v going on by delta each loop
+	void tourSlopes( const std::vector<double> &v, double delta, const std::vector<Bool> *zero, std::vector<double> &d )
+	{
+		const Int n = (Int)s_tour.keys.size();
+		std::vector<double> h( n ), m( n );
+		for( Int i = 0; i < n; ++i )
+		{
+			const double t0 = s_tour.keys[i].t;
+			const double t1 = i + 1 < n ? s_tour.keys[i+1].t : s_tour.keys[0].t + s_tour.loop;
+			const double v1 = i + 1 < n ? v[i+1] : v[0] + delta;
+			h[i] = t1 - t0;
+			m[i] = ( v1 - v[i] ) / h[i];
+		}
+		d.assign( n, 0.0 );
+		for( Int i = 0; i < n; ++i )
+		{
+			const Int p = ( i - 1 + n ) % n;
+			if( ( zero && (*zero)[i] ) || m[p] * m[i] <= 0.0 )
+				continue;
+			const double w1 = 2.0 * h[i] + h[p], w2 = h[i] + 2.0 * h[p];
+			d[i] = ( w1 + w2 ) / ( w1 / m[p] + w2 / m[i] );
+		}
+	}
+
+	/// the key piece holding t (0 <= t < loop) and how far into it
+	Int tourPiece( double t, double &into, double &h )
+	{
+		const Int n = (Int)s_tour.keys.size();
+		if( t < s_tour.keys[0].t )
+			t += s_tour.loop;
+		Int i = n - 1;
+		Int lo = 0, hi = n - 1;
+		while( lo < hi )
+		{
+			const Int mid = ( lo + hi + 1 ) / 2;
+			if( s_tour.keys[mid].t <= t ) lo = mid; else hi = mid - 1;
+		}
+		i = lo;
+		const double t0 = s_tour.keys[i].t;
+		const double t1 = i + 1 < n ? s_tour.keys[i+1].t : s_tour.keys[0].t + s_tour.loop;
+		h = t1 - t0;
+		into = ( t - t0 ) / h;
+		return i;
+	}
+
+	double tourCubic( Int i, double u, double h, const std::vector<double> &v, double delta, const std::vector<double> &d )
+	{
+		const Int n = (Int)s_tour.keys.size();		// S has one more (the whole length at its end)
+		const double v0 = v[i], v1 = i + 1 < n ? v[i+1] : v[0] + delta;
+		const double d0 = d[i], d1 = d[ ( i + 1 ) % n ];
+		const double u2 = u * u, u3 = u2 * u;
+		return ( 2*u3 - 3*u2 + 1 ) * v0 + ( u3 - 2*u2 + u ) * h * d0 + ( -2*u3 + 3*u2 ) * v1 + ( u3 - u2 ) * h * d1;
+	}
+
+	/// the point that far along the closed path
+	void tourPointAt( double dist, double out[2] )
+	{
+		const Int n = (Int)s_tour.keys.size();
+		dist = fmod( dist, s_tour.total );
+		if( dist < 0.0 )
+			dist += s_tour.total;
+		Int lo = 0, hi = n - 1;
+		while( lo < hi )
+		{
+			const Int mid = ( lo + hi + 1 ) / 2;
+			if( s_tour.S[mid] <= dist ) lo = mid; else hi = mid - 1;
+		}
+		const Int i = lo;
+		const double local = dist - s_tour.S[i];
+		const std::vector<double> &cum = s_tour.tab[i];
+		Int a = 0, b = TOUR_TAB;
+		while( b - a > 1 )
+		{
+			const Int m = ( a + b ) / 2;
+			if( cum[m] <= local ) a = m; else b = m;
+		}
+		double p[4][2];
+		tourQuad( i, p );
+		const double ua = (double)a / TOUR_TAB, ub = (double)b / TOUR_TAB;
+		const double span = cum[b] - cum[a];
+		double u = ua + ( ub - ua ) * ( span > 1e-9 ? ( local - cum[a] ) / span : 0.0 );
+		for( Int it = 0; it < 4; ++it )
+		{
+			const double f = cum[a] + tourArc( p, ua, u ) - local;
+			const double s = tourPointSpeed( p, u );
+			if( s < 1e-6 )
+				break;
+			u -= f / s;
+			if( u < ua ) u = ua;
+			if( u > ub ) u = ub;
+		}
+		tourPoint( p, u, out );
+	}
+
+	/* (G395, 2026-12-23) The tour down in the streets.  TourCamera.txt's camera looks at a point of the ground from high up, tilted twenty degrees
+		 down, and can do no other.  A map's folder may hold TourCity.txt as well: for a part of the loop the camera is a path of its own that
+		 may stand anywhere and look anywhere - between houses, on a pavement, a yard behind a car.
+			 loop s                  the seconds after which the animations it films are all where they were
+			 from t0 t1 in out       those seconds of them the camera is this path, eased out of the tour over "in" seconds and back into it over "out"
+			 step s                  the seconds from one eye line to the next; the first is at t0
+			 eye x y z heading pitch roll lens near shake
+			                         a control point of a uniform cubic B-spline: no step in the speed or the acceleration of anything.  Where the
+			                         camera is; its heading (0 north, 90 west, on and on past 360), its pitch over the horizon and its roll (+ leans
+			                         left) in degrees; the lens from the picture's top to its bottom in degrees; how near something may come to it;
+			                         and how much the hand trembles, in degrees
+			 knock t strength turn   something shoots past: a jolt that swings out in half a second, `turn` 1 thrown to the left, -1 to the right
+			 clock s at round thing ...   (G406) the loops of these things (TourClock, below)
+		 The seconds are the animations' own (W3DDisplay_menuClock), so a car is where the path was laid for it, to a hair. */
+	enum { CITY_X, CITY_Y, CITY_Z, CITY_HEADING, CITY_PITCH, CITY_ROLL, CITY_LENS, CITY_NEAR, CITY_SHAKE, CITY_COLUMNS };
+	struct CityKnock { Real t, strength, turn; };
+	struct CityCamera
+	{
+		Bool valid;
+		Real loop, t0, t1, in, out, step;
+		std::vector<Real> rows;					///< CITY_COLUMNS each
+		std::vector<CityKnock> knocks;
+		Bool on;												///< the picture is this camera's, or on its way between it and the tour
+		Bool lens;											///< the view's lens is not its own
+		Bool told;
+	};
+	CityCamera s_city;
+
+	/* (G406, 2026-12-23) The tour's round and its cast.  An airliner's flight, a chase, a castaway at his fire are loops of two, three and six
+		 minutes, and the tour was one round of six minutes laid over them.  A round that is shorter, or begins elsewhere, meets every one of
+		 them at another moment each time it comes by: the runway empty, the chase two streets on.  So TourCity.txt may say
+			 clock s at round thing ...
+		 the loops of these things stand at their second s when the menu opens, and at second `at` of every round, while the camera is where
+		 none of them can be seen, they go back by the round's length: each is where the round wants it, every time.  While the player has the
+		 camera they are left to run on - he may be looking at them - and are put right the moment he gives it back. */
+	struct TourClock
+	{
+		double second, at, round;
+		std::vector<AsciiString> things;
+		std::vector<DrawableID> found;
+		Int gone;									///< rounds taken off them so far
+		Bool set;
+	};
+	std::vector<TourClock> s_clocks;
+
+	void clockParse( const std::string &line )
+	{
+		TourClock clock;
+		clock.gone = 0;
+		clock.set = FALSE;
+		size_t at = 0;
+		Int words = 0;
+		while( at < line.size() )
+		{
+			const size_t from = line.find_first_not_of( " \t\r", at );
+			if( from == std::string::npos )
+				break;
+			size_t to = line.find_first_of( " \t\r", from );
+			if( to == std::string::npos )
+				to = line.size();
+			const std::string word = line.substr( from, to - from );
+			at = to;
+			if( words == 1 )
+				clock.second = atof( word.c_str() );
+			else if( words == 2 )
+				clock.at = atof( word.c_str() );
+			else if( words == 3 )
+				clock.round = atof( word.c_str() );
+			else if( words > 3 )
+				clock.things.push_back( AsciiString( word.c_str() ) );
+			++words;
+		}
+		if( words > 4 && clock.round > 1.0 )
+			s_clocks.push_back( clock );
+		else
+			DEBUG_LOG(( "TOUR CLOCK: not understood: %s\n", line.c_str() ));
+	}
+
+	/// a picture's look at them, before anything of it is posed: now is the animations' second
+	void clocksKeep( double now, Bool playerHasIt )
+	{
+		for( size_t i = 0; i < s_clocks.size(); ++i )
+		{
+			TourClock &clock = s_clocks[ i ];
+			const Int gone = (Int)floor( ( now - clock.at ) / clock.round ) + 1;
+			if( clock.set && ( gone == clock.gone || playerHasIt ) )
+				continue;
+			if( !clock.set )
+			{
+				clock.found.clear();
+				for( Drawable *d = TheGameClient->firstDrawable(); d != NULL; d = d->getNextDrawable() )
+					for( size_t k = 0; k < clock.things.size(); ++k )
+						if( d->getTemplate()->getName().compareNoCase( clock.things[ k ] ) == 0 )
+						{
+							clock.found.push_back( d->getID() );
+							break;
+						}
+			}
+			const double second = clock.second + now - clock.round * gone;
+			Int loops = 0;
+			for( size_t k = 0; k < clock.found.size(); ++k )
+			{
+				Drawable *draw = TheGameClient->findDrawableByID( clock.found[ k ] );
+				for( DrawModule **dm = draw != NULL ? draw->getDrawModulesNonDirty() : NULL; dm != NULL && *dm != NULL; ++dm )
+				{
+					ObjectDrawInterface *di = ( *dm )->getObjectDrawInterface();
+					RenderObjClass *robj = di != NULL ? ( (W3DModelDraw *)di )->getRenderObject() : NULL;
+					if( robj != NULL && robj->Class_ID() == RenderObjClass::CLASSID_HLOD && ( (Animatable3DObjClass *)robj )->Set_Loop_Second( second ) )
+						++loops;
+				}
+			}
+			DEBUG_LOG(( "TOUR CLOCK: %s and %d more: %d loops to second %.2f of theirs, at %.2f s\n", clock.things[ 0 ].str(), (Int)clock.things.size() - 1, loops,
+				second, now ));
+			clock.gone = gone;
+			clock.set = TRUE;
+		}
+	}
+
+	Bool cityParse( const char *path )
+	{
+		s_clocks.clear();
+		s_city.loop = 360.0f;
+		s_city.t0 = s_city.t1 = s_city.in = s_city.out = 0.0f;
+		s_city.step = 0.05f;
+		s_city.rows.clear();
+		s_city.knocks.clear();
+		s_city.on = s_city.told = FALSE;
+		File *file = TheFileSystem != NULL ? TheFileSystem->openFile( path, File::READ | File::BINARY ) : NULL;
+		if( file == NULL )
+			return FALSE;
+		const Int size = file->size();
+		std::string text;
+		if( size > 0 && size < 1024 * 1024 )
+		{
+			text.resize( size );
+			if( file->read( &text[0], size ) != size )
+				text.clear();
+		}
+		file->close();
+		size_t at = 0;
+		while( at < text.size() )
+		{
+			size_t end = text.find( '\n', at );
+			if( end == std::string::npos )
+				end = text.size();
+			std::string line = text.substr( at, end - at );
+			at = end + 1;
+			const size_t cut = line.find_first_of( "#;" );
+			if( cut != std::string::npos )
+				line.resize( cut );
+			char word[32] = { 0 };
+			if( sscanf( line.c_str(), "%31s", word ) != 1 )
+				continue;
+			Real v[ CITY_COLUMNS ];
+			if( strcmp( word, "eye" ) == 0 )
+			{
+				if( sscanf( line.c_str(), "%*s %f %f %f %f %f %f %f %f %f", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7], &v[8] ) == CITY_COLUMNS )
+					s_city.rows.insert( s_city.rows.end(), v, v + CITY_COLUMNS );
+			}
+			else if( strcmp( word, "loop" ) == 0 )
+				sscanf( line.c_str(), "%*s %f", &s_city.loop );
+			else if( strcmp( word, "step" ) == 0 )
+				sscanf( line.c_str(), "%*s %f", &s_city.step );
+			else if( strcmp( word, "from" ) == 0 )
+				sscanf( line.c_str(), "%*s %f %f %f %f", &s_city.t0, &s_city.t1, &s_city.in, &s_city.out );
+			else if( strcmp( word, "knock" ) == 0 )
+			{
+				CityKnock knock;
+				if( sscanf( line.c_str(), "%*s %f %f %f", &knock.t, &knock.strength, &knock.turn ) == 3 )
+					s_city.knocks.push_back( knock );
+			}
+			else if( strcmp( word, "clock" ) == 0 )
+				clockParse( line );
+		}
+		const Int rows = (Int)( s_city.rows.size() / CITY_COLUMNS );
+		const Bool ok = rows >= 4 && s_city.step > 0.001f && s_city.loop > 1.0f && s_city.t0 >= 0.0f && s_city.t1 > s_city.t0 && s_city.t1 <= s_city.loop
+			&& s_city.in > 0.01f && s_city.out > 0.01f && s_city.t0 + ( rows - 1 ) * s_city.step >= s_city.t1 - 0.001f;
+		DEBUG_LOG(( "TOUR CITY: %s: %d lines, %.2f to %.2f of every %.0f s, %d knocks%s\n", path, rows, s_city.t0, s_city.t1, s_city.loop,
+			(Int)s_city.knocks.size(), ok ? "" : " - not a path, left out" ));
+		return ok;
+	}
+
+	/* (G396, 2026-12-23) The tour's sounds.  A map's folder may hold TourSounds.txt:
+			 camera event t                 what the camera hears, once, from second t of the tour on.  It was mixed for the tour's camera, so it is not begun
+			                                while the player has the camera, and he cuts it off when he takes it
+			 place event x y z t0 t1        at a place of the map, z over the ground, from second t0 of the tour to t1 (a loop); t1 0: once, to its own end;
+			                                both 0: all the time
+			 bone event thing bone t0 t1    the same, carried by a bone of the drawable made from thing
+		 The events are the map's own (its map.ini).  A loop out of the microphone's reach is dropped by the mixer: it is asked for again every
+		 half second. */
+	struct TourSound
+	{
+		enum { CAMERA, PLACE, BONE } kind;
+		AsciiString event, thing, bone;
+		Coord3D at;
+		Real t0, t1;
+		AudioHandle handle;
+		DrawableID carrier;
+		UnsignedInt askAgain;
+	};
+	std::vector<TourSound> s_sounds;
+	double s_soundsAt = -1.0;
+
+	void soundsRead( const char *path )
+	{
+		s_sounds.clear();
+		s_soundsAt = -1.0;
+		File *file = TheFileSystem != NULL ? TheFileSystem->openFile( path, File::READ | File::BINARY ) : NULL;
+		if( file == NULL )
+			return;
+		const Int size = file->size();
+		std::string text;
+		if( size > 0 && size < 256 * 1024 )
+		{
+			text.resize( size );
+			if( file->read( &text[0], size ) != size )
+				text.clear();
+		}
+		file->close();
+		size_t at = 0;
+		while( at < text.size() )
+		{
+			size_t end = text.find( '\n', at );
+			if( end == std::string::npos )
+				end = text.size();
+			std::string line = text.substr( at, end - at );
+			at = end + 1;
+			const size_t cut = line.find_first_of( "#;" );
+			if( cut != std::string::npos )
+				line.resize( cut );
+			char word[ 32 ] = { 0 }, event[ 64 ] = { 0 }, a[ 64 ] = { 0 }, b[ 64 ] = { 0 };
+			if( sscanf( line.c_str(), "%31s %63s", word, event ) != 2 )
+				continue;
+			TourSound s;
+			s.event = event;
+			s.at.zero();
+			s.t0 = s.t1 = 0.0f;
+			s.handle = AHSV_NoSound;
+			s.carrier = INVALID_DRAWABLE_ID;
+			s.askAgain = 0;
+			Bool ok = FALSE;
+			if( strcmp( word, "camera" ) == 0 )
+			{
+				s.kind = TourSound::CAMERA;
+				ok = sscanf( line.c_str(), "%*s %*s %f", &s.t0 ) == 1;
+			}
+			else if( strcmp( word, "place" ) == 0 )
+			{
+				s.kind = TourSound::PLACE;
+				ok = sscanf( line.c_str(), "%*s %*s %f %f %f %f %f", &s.at.x, &s.at.y, &s.at.z, &s.t0, &s.t1 ) == 5;
+			}
+			else if( strcmp( word, "bone" ) == 0 )
+			{
+				s.kind = TourSound::BONE;
+				ok = sscanf( line.c_str(), "%*s %*s %63s %63s %f %f", a, b, &s.t0, &s.t1 ) == 4;
+				s.thing = a;
+				s.bone = b;
+			}
+			if( ok )
+				s_sounds.push_back( s );
+			else
+				DEBUG_LOG(( "TOUR SOUNDS: not understood: %s\n", line.c_str() ));
+		}
+		DEBUG_LOG(( "TOUR SOUNDS: %s: %d\n", path, (Int)s_sounds.size() ));
+	}
+
+	Bool soundCarrier( TourSound &s )
+	{
+		Drawable *draw = s.carrier != INVALID_DRAWABLE_ID ? TheGameClient->findDrawableByID( s.carrier ) : NULL;
+		if( draw == NULL || draw->getTemplate()->getName().compareNoCase( s.thing ) != 0 )
+		{
+			draw = NULL;
+			for( Drawable *d = TheGameClient->firstDrawable(); d != NULL && draw == NULL; d = d->getNextDrawable() )
+				if( d->getTemplate()->getName().compareNoCase( s.thing ) == 0 )
+					draw = d;
+			s.carrier = draw != NULL ? draw->getID() : INVALID_DRAWABLE_ID;
+		}
+		Matrix3D bone( 1 );
+		if( draw == NULL || !draw->getCurrentWorldspaceClientBonePositions( s.bone.str(), bone ) )
+			return FALSE;
+		s.at.set( bone.Get_Translation().X, bone.Get_Translation().Y, bone.Get_Translation().Z );
+		return TRUE;
+	}
+
+	/// a picture's look at them: t the tour's second, playerHasIt while the player flies the camera
+	void soundsPlay( double t, Bool playerHasIt )
+	{
+		const double before = s_soundsAt;
+		s_soundsAt = t;
+		if( TheAudio == NULL || s_sounds.empty() )
+			return;
+		const UnsignedInt now = Clock_Milliseconds();
+		for( size_t i = 0; i < s_sounds.size(); ++i )
+		{
+			TourSound &s = s_sounds[ i ];
+			const Bool once = s.kind == TourSound::CAMERA || ( s.t0 > 0.0f && s.t1 <= 0.0f );
+			const Bool begins = before >= 0.0 && before < s.t0 && t >= s.t0 && t - before < 1.0;
+			const Bool within = s.t0 <= 0.0f && s.t1 <= 0.0f ? TRUE : ( s.t1 > s.t0 ? t >= s.t0 && t < s.t1 : t >= s.t0 || t < s.t1 );
+			if( s.kind == TourSound::CAMERA && playerHasIt && s.handle != AHSV_NoSound )
+			{
+				TheAudio->killAudioEventImmediately( s.handle );
+				s.handle = AHSV_NoSound;
+			}
+			if( s.kind == TourSound::BONE && ( s.handle != AHSV_NoSound || begins || ( !once && within ) ) && !soundCarrier( s ) )
+				continue;
+			Coord3D at = s.at;
+			if( s.kind == TourSound::PLACE && TheTerrainLogic != NULL )
+				at.z += TheTerrainLogic->getGroundHeight( at.x, at.y );
+			if( once )
+			{
+				if( begins && !( s.kind == TourSound::CAMERA && playerHasIt ) )
+				{
+					AudioEventRTS event( s.event );
+					if( s.kind != TourSound::CAMERA )
+						event.setPosition( &at );
+					s.handle = TheAudio->addAudioEvent( &event );
+					DEBUG_LOG(( "TOUR SOUNDS: %s at %.2f s\n", s.event.str(), t ));
+				}
+			}
+			else if( within && now >= s.askAgain )
+			{
+				s.askAgain = now + 500;
+				if( s.handle == AHSV_NoSound || !TheAudio->isCurrentlyPlaying( s.handle ) )
+				{
+					AudioEventRTS event( s.event );
+					event.setPosition( &at );
+					s.handle = TheAudio->addAudioEvent( &event );
+				}
+			}
+			else if( !within && s.handle != AHSV_NoSound )
+			{
+				TheAudio->removeAudioEvent( s.handle );
+				s.handle = AHSV_NoSound;
+			}
+			if( s.kind == TourSound::BONE && s.handle != AHSV_NoSound )
+				TheAudio->moveAudioEvent( s.handle, &s.at );
+		}
+		static const Bool s_told = getenv( "ZH_REPLAY_AUTOTEST" ) != NULL;		// a test's log says every five seconds what is heard
+		static UnsignedInt s_tellAt = 0;
+		if( s_told && now >= s_tellAt )
+		{
+			s_tellAt = now + 5000;
+			AsciiString heard;
+			for( size_t i = 0; i < s_sounds.size(); ++i )
+				if( s_sounds[ i ].handle != AHSV_NoSound && TheAudio->isCurrentlyPlaying( s_sounds[ i ].handle ) )
+				{
+					heard.concat( " " );
+					heard.concat( s_sounds[ i ].event );
+				}
+			DEBUG_LOG(( "TOUR SOUNDS: at %.1f s playing:%s\n", t, heard.isEmpty() ? " none" : heard.str() ));
+		}
+	}
+
+	/// the path at a second of it, the hand's tremble and the jolts in it
+	void cityPose( double t, double pose[ CITY_COLUMNS ] )
+	{
+		const Int n = (Int)( s_city.rows.size() / CITY_COLUMNS );
+		double at = ( t - s_city.t0 ) / s_city.step;
+		if( at < 0.0 ) at = 0.0;
+		if( at > n - 1.0 ) at = n - 1.0;
+		Int i = (Int)at;
+		if( i > n - 2 ) i = n - 2;
+		const double u = at - i, v = 1.0 - u, u2 = u * u, u3 = u2 * u;
+		const double share[ 4 ] = { v * v * v / 6.0, ( 3.0 * u3 - 6.0 * u2 + 4.0 ) / 6.0, ( 3.0 * ( u + u2 - u3 ) + 1.0 ) / 6.0, u3 / 6.0 };
+		for( Int c = 0; c < CITY_COLUMNS; ++c )
+		{
+			pose[ c ] = 0.0;
+			for( Int k = 0; k < 4; ++k )
+			{
+				Int row = i - 1 + k;
+				if( row < 0 ) row = 0;
+				if( row > n - 1 ) row = n - 1;
+				pose[ c ] += share[ k ] * s_city.rows[ row * CITY_COLUMNS + c ];
+			}
+		}
+		// a hand's tremble: three swings each, none a multiple of another
+		const double TURN = 2.0 * PI, shake = pose[ CITY_SHAKE ];
+		if( shake > 0.0 )
+		{
+			pose[ CITY_HEADING ] += shake * ( 0.50 * sin( TURN * 1.31 * t + 0.4 ) + 0.32 * sin( TURN * 3.17 * t + 2.1 ) + 0.18 * sin( TURN * 7.43 * t + 4.0 ) );
+			pose[ CITY_PITCH ] += shake * ( 0.42 * sin( TURN * 1.73 * t + 1.7 ) + 0.36 * sin( TURN * 4.09 * t + 3.3 ) + 0.22 * sin( TURN * 8.87 * t + 0.9 ) );
+			pose[ CITY_ROLL ] += shake * ( 0.60 * sin( TURN * 1.07 * t + 2.8 ) + 0.40 * sin( TURN * 2.61 * t + 5.2 ) );
+			pose[ CITY_Z ] += shake * 0.10 * ( 0.6 * sin( TURN * 2.23 * t + 0.2 ) + 0.4 * sin( TURN * 5.71 * t + 1.1 ) );
+		}
+		for( size_t k = 0; k < s_city.knocks.size(); ++k )
+		{
+			const CityKnock &knock = s_city.knocks[ k ];
+			const double gone = t - knock.t;
+			if( gone <= 0.0 || gone > 2.0 )
+				continue;
+			const double hit = knock.strength * ( 1.0 - exp( -gone / 0.03 ) );
+			pose[ CITY_ROLL ] += hit * knock.turn * exp( -gone / 0.20 ) * sin( TURN * 2.7 * gone );
+			pose[ CITY_HEADING ] += hit * knock.turn * 0.45 * exp( -gone / 0.24 ) * sin( TURN * 1.9 * gone );
+			pose[ CITY_PITCH ] += hit * 0.40 * exp( -gone / 0.16 ) * sin( TURN * 4.6 * gone );
+			pose[ CITY_LENS ] += hit * 0.35 * exp( -gone / 0.18 ) * sin( TURN * 2.2 * gone );
+		}
+	}
+
+	Bool tourParse( const char *path )
+	{
+		if( TheFileSystem == NULL )
+			return FALSE;
+		File *file = TheFileSystem->openFile( path, File::READ | File::BINARY );
+		if( file == NULL )
+			return FALSE;
+		const Int size = file->size();
+		std::string text;
+		if( size > 0 && size < 1024 * 1024 )
+		{
+			text.resize( size );
+			if( file->read( &text[0], size ) != size )
+				text.clear();
+		}
+		file->close();
+		s_tour.loop = 360.0f;
+		s_tour.pitch = 0.475f;
+		s_tour.omega = 8.0f;
+		s_tour.follow = FALSE;
+		size_t at = 0;
+		while( at < text.size() )
+		{
+			size_t end = text.find( '\n', at );
+			if( end == std::string::npos )
+				end = text.size();
+			std::string line = text.substr( at, end - at );
+			at = end + 1;
+			const size_t cut = line.find_first_of( "#;" );
+			if( cut != std::string::npos )
+				line.resize( cut );
+			char word[32] = { 0 }, a[64] = { 0 }, b[64] = { 0 };
+			if( sscanf( line.c_str(), "%31s", word ) != 1 )
+				continue;
+			if( strcmp( word, "key" ) == 0 )
+			{
+				TourKey key;
+				if( sscanf( line.c_str(), "%*s %f %f %f %f %f", &key.t, &key.x, &key.y, &key.angle, &key.zoom ) == 5 )
+					s_tour.keys.push_back( key );
+			}
+			else if( strcmp( word, "loop" ) == 0 )
+				sscanf( line.c_str(), "%*s %f", &s_tour.loop );
+			else if( strcmp( word, "pitch" ) == 0 )
+				sscanf( line.c_str(), "%*s %f", &s_tour.pitch );
+			else if( strcmp( word, "smooth" ) == 0 )
+				sscanf( line.c_str(), "%*s %f", &s_tour.omega );
+			else if( strcmp( word, "follow" ) == 0 )
+			{
+				if( sscanf( line.c_str(), "%*s %f %f %f %f %63s %63s %f %f %f", &s_tour.fT0, &s_tour.fT1, &s_tour.fIn, &s_tour.fOut,
+						a, b, &s_tour.fRight, &s_tour.fForward, &s_tour.fLift ) == 9 )
+				{
+					s_tour.follow = TRUE;
+					s_tour.fThing = a;
+					s_tour.fBone = b;
+				}
+			}
+		}
+		// in time order, inside the loop, at least four (a closed curve needs them)
+		for( size_t i = 1; i < s_tour.keys.size(); ++i )
+			for( size_t j = i; j > 0 && s_tour.keys[j].t < s_tour.keys[j-1].t; --j )
+				std::swap( s_tour.keys[j], s_tour.keys[j-1] );
+		Bool ok = s_tour.keys.size() >= 4 && s_tour.loop > 1.0f && s_tour.keys.back().t < s_tour.keys[0].t + s_tour.loop;
+		for( size_t i = 1; ok && i < s_tour.keys.size(); ++i )
+			if( s_tour.keys[i].t - s_tour.keys[i-1].t < 0.01f )
+				ok = FALSE;
+		return ok;
+	}
+
+	/// lengths, turning-back keys and the cubics' slopes: once, when the terrain is there
+	void tourPrepare( void )
+	{
+		const Int n = (Int)s_tour.keys.size();
+		s_tour.tab.assign( n, std::vector<double>( TOUR_TAB + 1, 0.0 ) );
+		s_tour.S.assign( n + 1, 0.0 );
+		for( Int i = 0; i < n; ++i )
+		{
+			double p[4][2];
+			tourQuad( i, p );
+			for( Int j = 0; j < TOUR_TAB; ++j )
+				s_tour.tab[i][j+1] = s_tour.tab[i][j] + tourArc( p, (double)j / TOUR_TAB, (double)( j + 1 ) / TOUR_TAB );
+			s_tour.S[i+1] = s_tour.S[i] + s_tour.tab[i][TOUR_TAB];
+		}
+		s_tour.total = s_tour.S[n];
+		// a key where the path turns back on itself (more than 100 degrees) is passed at rest
+		s_tour.stop.assign( n, FALSE );
+		Int stops = 0;
+		for( Int i = 0; i < n; ++i )
+		{
+			const TourKey &a = s_tour.keys[ ( i - 1 + n ) % n ], &b = s_tour.keys[i], &c = s_tour.keys[ ( i + 1 ) % n ];
+			const double v1x = b.x - a.x, v1y = b.y - a.y, v2x = c.x - b.x, v2y = c.y - b.y;
+			const double l1 = sqrt( v1x * v1x + v1y * v1y ), l2 = sqrt( v2x * v2x + v2y * v2y );
+			if( l1 > 1.0 && l2 > 1.0 && ( v1x * v2x + v1y * v2y ) / ( l1 * l2 ) < cos( 100.0 * PI / 180.0 ) )
+			{
+				s_tour.stop[i] = TRUE;
+				++stops;
+			}
+		}
+		std::vector<double> lengths( n );
+		s_tour.Z.assign( n, 0.0 );
+		s_tour.A.assign( n, 0.0 );
+		s_tour.G.assign( n, 0.0 );
+		for( Int i = 0; i < n; ++i )
+		{
+			lengths[i] = s_tour.S[i];
+			s_tour.Z[i] = s_tour.keys[i].zoom;
+			const double a = s_tour.keys[i].angle * PI / 180.0;
+			s_tour.A[i] = i == 0 ? a : s_tour.A[i-1] + tourNorm( a - s_tour.A[i-1] );
+			s_tour.G[i] = TheTerrainLogic ? TheTerrainLogic->getGroundHeight( s_tour.keys[i].x, s_tour.keys[i].y ) : 0.0f;
+		}
+		s_tour.deltaA = s_tour.A[n-1] + tourNorm( s_tour.A[0] - s_tour.A[n-1] ) - s_tour.A[0];
+		tourSlopes( lengths, s_tour.total, &s_tour.stop, s_tour.dS );
+		tourSlopes( s_tour.A, s_tour.deltaA, NULL, s_tour.dA );
+		tourSlopes( s_tour.Z, 0.0, NULL, s_tour.dZ );
+		tourSlopes( s_tour.G, 0.0, NULL, s_tour.dG );
+		s_tour.prepared = TRUE;
+		double groundLo = s_tour.G[0], groundHi = s_tour.G[0];
+		for( Int i = 1; i < n; ++i )
+		{
+			if( s_tour.G[i] < groundLo ) groundLo = s_tour.G[i];
+			if( s_tour.G[i] > groundHi ) groundHi = s_tour.G[i];
+		}
+		DEBUG_LOG(( "TOUR CURVE: %d keys over a %.0f s loop, a path %.0f long, %d turning back at rest, smooth %.1f, follow %s %s %.1f-%.1f s, the ground under the keys %.0f-%.0f\n",
+			n, s_tour.loop, s_tour.total, stops, s_tour.omega, s_tour.follow ? s_tour.fThing.str() : "none",
+			s_tour.follow ? s_tour.fBone.str() : "", s_tour.fT0, s_tour.fT1, groundLo, groundHi ));
+	}
+
+	/// the curve's file for the map on show, read once per map
+	void tourRead( void )
+	{
+		const AsciiString &mapName = TheGlobalData->m_mapName;
+		if( s_tour.read && s_tour.map == mapName )
+			return;
+		s_tour.read = TRUE;
+		s_tour.map = mapName;
+		s_tour.valid = FALSE;
+		s_city.valid = s_city.on = FALSE;
+		s_clocks.clear();
+		s_sounds.clear();
+		s_tour.prepared = FALSE;
+		s_tour.damped = FALSE;
+		s_tour.keys.clear();
+		s_tour.planeID = INVALID_DRAWABLE_ID;
+		s_tour.planeZ0Set = FALSE;
+		s_tour.logNext = 0;
+		s_tour.followLogged = 0;
+		s_tour.logTicks = s_tour.lastTicks = 0;
+		s_tour.lastFrame = 0;
+		s_tour.logPictures = 0;
+		s_tour.logLongestMs = 0.0;
+		char path[ _MAX_PATH ];
+		strlcpy( path, mapName.str(), sizeof( path ) );
+		char *cut = strrchr( path, '\\' );
+		char *cut2 = strrchr( path, '/' );
+		if( cut2 > cut )
+			cut = cut2;
+		if( cut == NULL || (size_t)( cut + 1 - path ) + 16 > sizeof( path ) )
+			return;
+		strcpy( cut + 1, "TourCamera.txt" );
+		s_tour.valid = tourParse( path );
+		if( s_tour.valid )
+			DEBUG_LOG(( "TOUR CURVE: %s read, %d keys\n", path, (Int)s_tour.keys.size() ));
+		strcpy( cut + 1, "TourCity.txt" );		// (G395)
+		s_city.valid = s_tour.valid && cityParse( path );
+		strcpy( cut + 1, "TourSounds.txt" );		// (G396)
+		if( s_tour.valid )
+			soundsRead( path );
+	}
+
+	/// the bone the camera locks onto, where it is now
+	Bool tourBone( Coord3D &at )
+	{
+		Drawable *draw = s_tour.planeID != INVALID_DRAWABLE_ID ? TheGameClient->findDrawableByID( s_tour.planeID ) : NULL;
+		// (G75b) a map loaded again numbers its drawables again: the number kept may be someone else's now
+		if( draw != NULL && ( draw->getTemplate() == NULL || draw->getTemplate()->getName().compareNoCase( s_tour.fThing ) != 0 ) )
+			draw = NULL;
+		if( draw == NULL )
+		{
+			s_tour.planeID = INVALID_DRAWABLE_ID;
+			for( Drawable *d = TheGameClient->firstDrawable(); d != NULL; d = d->getNextDrawable() )
+			{
+				if( d->getTemplate() && d->getTemplate()->getName().compareNoCase( s_tour.fThing ) == 0 )
+				{
+					draw = d;
+					s_tour.planeID = d->getID();
+					break;
+				}
+			}
+		}
+		Matrix3D bone;
+		if( draw == NULL || !draw->getCurrentWorldspaceClientBonePositions( s_tour.fBone.str(), bone ) )
+			return FALSE;
+		const Vector3 p = bone.Get_Translation();
+		at.x = p.X;
+		at.y = p.Y;
+		at.z = p.Z;
+		return TRUE;
+	}
+
+	double tourBlend( double x )
+	{
+		if( x <= 0.0 ) return 0.0;
+		if( x >= 1.0 ) return 1.0;
+		return x * x * x * ( x * ( 6.0 * x - 15.0 ) + 10.0 );
+	}
+}
+
+/// (G75) whether the menu's camera is the tour's curve now, and the map's camera script calls do nothing
+extern Bool W3DDisplay_menuClock( double *seconds, double *animations );		// W3DDisplay.cpp
+extern Bool W3DDisplay_menuUnseen( double *second );		// (G407)
+
+static Bool tourCurveOwnsCamera( void )
+{
+	if( TheGameLogic == NULL || TheGlobalData == NULL || TheGameClient == NULL || !TheGameLogic->isInShellGame() )
+		return FALSE;
+	tourRead();
+	if( !s_tour.valid )
+		return FALSE;
+	const TCounter *mode = TheScriptEngine ? TheScriptEngine->getCounter( AsciiString( "SMS Camera Mode" ) ) : NULL;
+	return mode == NULL || mode->value == 2;
+}
+
+/** (G75) The view's pose - the tour's, swapped in while the player has the view - from the curves at this
+	* picture's moment of the logic's loop. */
+void W3DView::applyTourCurve( void )
+{
+	// (G75b) The shell's logic runs, and the menu draws, before its map is in (20.8 s of it under the EA
+	// intro on 2026-12-17): prepared then, every key's ground came out 0 and the framing sat 125 low.  No
+	// curve while a map loads, and all of it prepared again when the logic starts over - a new map, or
+	// the menu back after a match - the airliner looked for again too.
+	if( TheGameLogic->isLoadingMap() )
+		return;
+	const UnsignedInt logicFrame = TheGameLogic->getFrame();
+	if( logicFrame < s_tour.lastFrame )
+	{
+		s_tour.prepared = FALSE;
+		s_tour.damped = FALSE;
+		s_tour.planeID = INVALID_DRAWABLE_ID;
+		s_tour.planeZ0Set = FALSE;
+		s_tour.followLogged = 0;
+		for( size_t i = 0; i < s_sounds.size(); ++i )		// (G396) the mixer dropped them with the map before
+		{
+			s_sounds[ i ].handle = AHSV_NoSound;
+			s_sounds[ i ].carrier = INVALID_DRAWABLE_ID;
+		}
+		s_soundsAt = -1.0;
+		for( size_t i = 0; i < s_clocks.size(); ++i )		// (G406)
+			s_clocks[ i ].set = FALSE;
+		DEBUG_LOG(( "TOUR CURVE: the logic started over (frame %u after %u): the curve prepared again\n", logicFrame, s_tour.lastFrame ));
+	}
+	s_tour.lastFrame = logicFrame;
+	if( !s_tour.prepared )
+	{
+		if( TheTerrainLogic == NULL )
+			return;
+		tourPrepare();
+		for( size_t i = 0; TheAudio != NULL && i < s_sounds.size(); ++i )		// (G408)
+			TheAudio->askForFile( s_sounds[ i ].event );
+	}
+	Real fraction = GameEngine_logicTickFraction();
+	if( fraction < 0.0f ) fraction = 0.0f;
+	if( fraction > 1.0f ) fraction = 1.0f;
+	const double logicSeconds = ( (double)logicFrame + fraction ) / LOGICFRAMES_PER_SECOND;
+	double seconds = logicSeconds, animations = 0.0;
+	const Bool unseen = W3DDisplay_menuUnseen( &seconds );		// (G407) a picture nobody sees, of a place the tour comes to later
+	if( !unseen && W3DDisplay_menuClock( &seconds, &animations ) )		// (G394) the clock everything in this picture goes by; it keeps to the logic's seconds
+		clocksKeep( animations, m_menuCamera == MENU_CAMERA_PLAYER );		// (G406)
+	double t = fmod( seconds, (double)s_tour.loop );
+	if( unseen )
+		s_tour.damped = FALSE;
+	else
+		soundsPlay( t, m_menuCamera == MENU_CAMERA_PLAYER );		// (G396)
+
+	// the raw pose: path, heading, zoom and ground
+	double into, h;
+	const Int i = tourPiece( t, into, h );
+	const double walked = tourCubic( i, into, h, s_tour.S, s_tour.total, s_tour.dS );
+	double xy[2];
+	tourPointAt( walked, xy );
+	double raw[5];
+	raw[0] = xy[0];
+	raw[1] = xy[1];
+	raw[2] = tourCubic( i, into, h, s_tour.A, s_tour.deltaA, s_tour.dA );
+	raw[3] = tourCubic( i, into, h, s_tour.Z, 0.0, s_tour.dZ );
+	raw[4] = tourCubic( i, into, h, s_tour.G, 0.0, s_tour.dG );
+
+	// the take-off: locked onto the airliner's bone
+	double w = 0.0;
+	Coord3D plane;
+	if( s_tour.follow && t > s_tour.fT0 && t < s_tour.fT1 )
+	{
+		w = tourBlend( ( t - s_tour.fT0 ) / s_tour.fIn );
+		const double out = tourBlend( ( s_tour.fT1 - t ) / s_tour.fOut );
+		if( out < w ) w = out;
+		if( w > 0.0 && tourBone( plane ) )
+		{
+			if( !s_tour.planeZ0Set )
+			{
+				s_tour.planeZ0 = plane.z;
+				s_tour.planeZ0Set = TRUE;
+			}
+			const double fwdX = -sin( raw[2] ), fwdY = cos( raw[2] ), rightX = cos( raw[2] ), rightY = sin( raw[2] );
+			const double oz = m_cameraOffset.z > 1.0f ? m_cameraOffset.z : 1.0f;
+			const double r = fabs( m_cameraOffset.y ) / oz;					// the eye's way back over its height
+			const double fx = s_tour.pitch > 0.05f ? s_tour.pitch : 0.05f;
+			double eye = oz * raw[3] - raw[4];								// the eye over the ground
+			if( eye < 1.0 ) eye = 1.0;
+			const double climb = ( plane.z - s_tour.planeZ0 ) * s_tour.fLift;
+			// the ground point whose line of sight (tilted by FXPitch) passes through the bone
+			const double k = r * ( climb / fx - eye * ( 1.0 / fx - 1.0 ) ) + s_tour.fForward;
+			const double tx = plane.x + fwdX * k + rightX * s_tour.fRight;
+			const double ty = plane.y + fwdY * k + rightY * s_tour.fRight;
+			raw[0] += ( tx - raw[0] ) * w;
+			raw[1] += ( ty - raw[1] ) * w;
+			if( s_tour.followLogged < 2 )
+			{
+				++s_tour.followLogged;
+				DEBUG_LOG(( "TOUR CURVE: locked onto %s %s at %.2f s, the bone at %.0f,%.0f,%.0f\n", s_tour.fThing.str(),
+					s_tour.fBone.str(), t, plane.x, plane.y, plane.z ));
+			}
+		}
+		else
+			w = 0.0;
+	}
+	else
+		s_tour.planeZ0Set = FALSE;
+
+	// a critically damped follower over all five: no jump in acceleration anywhere
+	double dt = t - s_tour.lastT;
+	if( dt < -0.5 * s_tour.loop )
+		dt += s_tour.loop;		// round the loop's end
+	s_tour.lastT = t;
+	if( s_tour.damped )
+		raw[2] = s_tour.dprev[2] + tourNorm( raw[2] - s_tour.dprev[2] );
+	if( !s_tour.damped || dt <= 0.0 || dt > 0.25 )
+	{
+		for( Int c = 0; c < 5; ++c )
+		{
+			s_tour.dx[c] = raw[c];
+			s_tour.dv[c] = 0.0;
+			s_tour.dprev[c] = raw[c];
+		}
+		s_tour.damped = !unseen;
+	}
+	else
+	{
+		const double om = s_tour.omega > 0.5f ? s_tour.omega : 0.5;
+		Int steps = (Int)ceil( dt * 960.0 );
+		if( steps < 1 ) steps = 1;
+		const double hstep = dt / steps, ex = exp( -om * hstep );
+		for( Int c = 0; c < 5; ++c )
+		{
+			for( Int s = 1; s <= steps; ++s )
+			{
+				const double target = s_tour.dprev[c] + ( raw[c] - s_tour.dprev[c] ) * s / steps;
+				const double e = s_tour.dx[c] - target;
+				const double cc = s_tour.dv[c] + om * e;
+				s_tour.dx[c] = target + ( e + cc * hstep ) * ex;
+				s_tour.dv[c] = ( cc - om * ( e + cc * hstep ) ) * ex;
+			}
+			s_tour.dprev[c] = raw[c];
+		}
+	}
+
+	// the pose, as a script's move would leave it
+	Coord3D pos;
+	pos.x = (Real)s_tour.dx[0];
+	pos.y = (Real)s_tour.dx[1];
+	pos.z = 0.0f;
+	setPosition( &pos );
+	m_angle = (Real)tourNorm( s_tour.dx[2] );
+	m_zoom = (Real)s_tour.dx[3];
+	m_FXPitch = s_tour.pitch;
+	m_groundLevel = (Real)s_tour.dx[4];
+	m_cameraOffset.y = -(m_cameraOffset.z / tan(TheGlobalData->m_cameraPitch * (PI / 180.0)));
+	m_cameraOffset.x = -(m_cameraOffset.y * tan(TheGlobalData->m_cameraYaw * (PI / 180.0)));
+	m_terrainHeightUnderCamera = m_groundLevel;
+	m_currentHeightAboveGround = m_cameraOffset.z * m_zoom - m_terrainHeightUnderCamera;
+	m_heightAboveGround = m_currentHeightAboveGround;
+	m_doingMoveCameraOnWaypointPath = FALSE;
+	m_doingZoomCamera = FALSE;
+	m_doingPitchCamera = FALSE;
+	m_doingRotateCamera = FALSE;
+	m_freezeTimeForCameraMovement = FALSE;
+	m_cameraConstraint.lo.x = minf( m_cameraConstraint.lo.x, pos.x );
+	m_cameraConstraint.hi.x = maxf( m_cameraConstraint.hi.x, pos.x );
+	m_cameraConstraint.lo.y = minf( m_cameraConstraint.lo.y, pos.y );
+	m_cameraConstraint.hi.y = maxf( m_cameraConstraint.hi.y, pos.y );
+
+	// (G75b) how many pictures the menu drew since the last line, and the longest gap between two
+	const Int64 nowTicks = Clock_Ticks();
+	const double tickMs = 1000.0 / (double)Clock_Ticks_Per_Second();
+	if( s_tour.lastTicks != 0 )
+	{
+		const double gapMs = (double)( nowTicks - s_tour.lastTicks ) * tickMs;
+		if( gapMs > s_tour.logLongestMs )
+			s_tour.logLongestMs = gapMs;
+	}
+	s_tour.lastTicks = nowTicks;
+	++s_tour.logPictures;
+	const UnsignedInt now = Clock_Milliseconds();
+	if( now >= s_tour.logNext )
+	{
+		s_tour.logNext = now + 5000;
+		const double spanMs = s_tour.logTicks != 0 ? (double)( nowTicks - s_tour.logTicks ) * tickMs : 0.0;
+		Real clockOff, wholeOff, modelsOff;		// (G394)
+		UnsignedInt evenOf;
+		PictureClock::takeEvenness( clockOff, wholeOff, modelsOff, evenOf );
+		DEBUG_LOG(( "TOUR CURVE: %.2f s pos %.0f,%.0f heading %.1f zoom %.3f ground %.0f lock %.2f | %.0f pictures a second, longest gap %.1f ms; from one to the next the camera is %.2f ms off the time between them, what the game moves %.2f; the clock %.1f ms off the steps'\n",
+			t, pos.x, pos.y, m_angle * 180.0f / PI, m_zoom, m_groundLevel, w,
+			spanMs > 0.0 ? ( s_tour.logPictures - 1 ) * 1000.0 / spanMs : 0.0, s_tour.logLongestMs, clockOff, modelsOff,
+			fmod( seconds - logicSeconds + 0.5, 1.0 ) * 1000.0 - 500.0 ));
+		s_tour.logTicks = nowTicks;
+		s_tour.logPictures = 1;
+		s_tour.logLongestMs = 0.0;
+	}
+}
+
+static Bool cityCameraOn( void )
+{
+	return s_city.on;
+}
+
+/// (G395) the view's own lens again, before anything is worked out with it
+void W3DView::restoreLens( void )
+{
+	if( !s_city.lens || (View *)this != TheTacticalView )
+		return;
+	s_city.lens = FALSE;
+	m_3DCamera->Set_View_Plane( perspectiveHorizontalFov( getWidth() ), -1 );
+}
+
+/** (G395) setCameraTransform has built the tour's camera for this picture: where the loop is down in the streets, the camera of TourCity.txt
+	* takes its place, or stands between the two on the way there and back. */
+void W3DView::applyCityCamera( void )
+{
+	s_city.on = FALSE;
+	double seconds, animations;
+	if( !s_city.valid || m_isometricApplied || !( W3DDisplay_menuUnseen( &animations ) || W3DDisplay_menuClock( &seconds, &animations ) ) )
+		return;
+	const double t = fmod( animations, (double)s_city.loop );
+	if( t <= s_city.t0 || t >= s_city.t1 )
+	{
+		s_city.told = FALSE;
+		return;
+	}
+	double w = tourBlend( ( t - s_city.t0 ) / s_city.in );
+	const double out = tourBlend( ( s_city.t1 - t ) / s_city.out );
+	if( out < w ) w = out;
+	double pose[ CITY_COLUMNS ];
+	cityPose( t, pose );
+
+	const double DEGREES = PI / 180.0;
+	const Matrix3D tour = m_3DCamera->Get_Transform();
+	const Vector3 tourEye = tour.Get_Translation(), tourLook = -tour.Get_Z_Vector();
+	const double tourHeading = atan2( -tourLook.X, tourLook.Y );
+	const double tourPitch = asin( tourLook.Z < -1.0f ? -1.0f : ( tourLook.Z > 1.0f ? 1.0f : tourLook.Z ) );
+	const double aspect = (double)getWidth() / (double)( getHeight() > 0 ? getHeight() : 1 );
+	const double tourHigh = tan( perspectiveHorizontalFov( getWidth() ) * 0.5 ) / aspect;
+	const double cityHigh = tan( pose[ CITY_LENS ] * 0.5 * DEGREES );
+
+	const double heading = tourHeading + tourNorm( pose[ CITY_HEADING ] * DEGREES - tourHeading ) * w;
+	const double pitch = tourPitch + ( pose[ CITY_PITCH ] * DEGREES - tourPitch ) * w;
+	const double roll = pose[ CITY_ROLL ] * DEGREES * w;
+	const double high = tourHigh + ( cityHigh - tourHigh ) * w;
+	const Vector3 eye( (Real)( tourEye.X + ( pose[ CITY_X ] - tourEye.X ) * w ), (Real)( tourEye.Y + ( pose[ CITY_Y ] - tourEye.Y ) * w ),
+		(Real)( tourEye.Z + ( pose[ CITY_Z ] - tourEye.Z ) * w ) );
+
+	const double sh = sin( heading ), ch = cos( heading ), sp = sin( pitch ), cp = cos( pitch ), sr = sin( roll ), cr = cos( roll );
+	// across the picture, up it, and back out of it; the roll turns the first two, + leaning the top to the left
+	const double right[ 3 ] = { ch, sh, 0.0 }, up[ 3 ] = { sh * sp, -ch * sp, cp }, back[ 3 ] = { sh * cp, -ch * cp, -sp };
+	Matrix3D camera( 1 );
+	for( Int row = 0; row < 3; ++row )
+	{
+		camera[ row ][ 0 ] = (Real)( right[ row ] * cr + up[ row ] * sr );
+		camera[ row ][ 1 ] = (Real)( up[ row ] * cr - right[ row ] * sr );
+		camera[ row ][ 2 ] = (Real)back[ row ];
+	}
+	camera.Set_Translation( eye );
+
+	Real nearZ, farZ;
+	m_3DCamera->Get_Clip_Planes( nearZ, farZ );
+	m_3DCamera->Set_View_Plane( (Real)( 2.0 * atan( high * aspect ) ), -1 );
+	s_city.lens = TRUE;
+	m_3DCamera->Set_Transform( camera );
+	const Real least = (Real)( nearZ + ( pose[ CITY_NEAR ] - nearZ ) * w );
+	m_3DCamera->Set_Clip_Planes( least > 0.5f ? least : 0.5f, farZ );
+	const Real reach = frameGroundDepth( *m_3DCamera );
+	if( reach > farZ )
+		m_3DCamera->Set_Clip_Planes( least > 0.5f ? least : 0.5f, reach );
+	if( TheTerrainRenderObject )
+	{
+		RefRenderObjListIterator *it = W3DDisplay::m_3DScene->createLightsIterator();
+		TheTerrainRenderObject->updateCenter( m_3DCamera, it );
+		if( it )
+			W3DDisplay::m_3DScene->destroyLightsIterator( it );
+	}
+	s_city.on = TRUE;
+	if( !s_city.told && !W3DDisplay_menuUnseen( &animations ) )
+	{
+		s_city.told = TRUE;
+		DEBUG_LOG(( "TOUR CITY: down from %.0f,%.0f,%.0f at %.2f s of the animations, %.2f s of the tour\n", tourEye.X, tourEye.Y, tourEye.Z, animations, seconds ));
+	}
+}
+
+/// (G395) where the microphone goes with it: at the camera, listening the way it looks.  FALSE: the tour's own place
+Bool W3DView::getStreetEar( Coord3D *at, Coord3D *ahead ) const
+{
+	if( !s_city.on || (const View *)this != TheTacticalView || m_menuCamera == MENU_CAMERA_PLAYER )
+		return FALSE;
+	const Matrix3D &camera = m_3DCamera->Get_Transform();
+	at->set( camera[ 0 ][ 3 ], camera[ 1 ][ 3 ], camera[ 2 ][ 3 ] );
+	const Real x = -camera[ 0 ][ 2 ], y = -camera[ 1 ][ 2 ], length = (Real)sqrt( x * x + y * y );
+	ahead->set( length > 0.001f ? x / length : 0.0f, length > 0.001f ? y / length : 1.0f, 0.0f );
+	return TRUE;
+}
+
+/** One frame of the tour while the player has the view: what update() does for a view the scripts
+	* move - the waypoint path on the frame's real time, the zoom, pitch and rotation on the 33 ms steps,
+	* the height over the ground followed - for the tour's pose, which is the view's for the while.  The
+	* camera lock is left out: the tour never locks the camera on anything. */
+//-------------------------------------------------------------------------------------------------
+void W3DView::stepTourUnderneath( Int elapsedMs, Bool stepTime, Real adjustSpeed )
+{
+	swapPose( m_tourPose );
+
+	Bool scripted = FALSE;
+	const Bool movesAllowed = !TheScriptEngine->isTimeFrozenDebug() && !TheGameLogic->isGamePaused();
+	if (movesAllowed && m_doingMoveCameraOnWaypointPath && !m_doingRotateCamera)
+	{
+		m_previousLookAtPosition = *getPosition();
+		moveAlongWaypointPath( elapsedMs );
+		scripted = TRUE;
+	}
+	if (stepTime && movesAllowed)
+	{
+		if (updateCameraMovements())
+			scripted = TRUE;
+	}
+	else if (isDoingScriptedCamera())
+	{
+		scripted = TRUE;
+	}
+
+	m_terrainHeightUnderCamera = wantsIsometric() ? m_groundLevel : getHeightAroundPos( m_pos.x, m_pos.y );
+	m_currentHeightAboveGround = m_cameraOffset.z * m_zoom - m_terrainHeightUnderCamera;
+	if (TheTerrainLogic && m_okToAdjustHeight && !TheGameLogic->isGamePaused())
+	{
+		if (scripted)
+			m_heightAboveGround = m_currentHeightAboveGround;
+		else
+		{
+			const Real desiredZoom = ( m_terrainHeightUnderCamera + m_heightAboveGround ) / m_cameraOffset.z;
+			const Real zoomAdj = ( m_zoom - desiredZoom ) * adjustSpeed;
+			if (fabs( zoomAdj ) >= 0.0001f)
+				m_zoom -= zoomAdj;
+		}
+	}
+
+	// (G75) the curves have the tour's camera, when the map has them
+	if (tourCurveOwnsCamera() && (View *)this == TheTacticalView)
+		applyTourCurve();
+
+	// where the tour is, in the log: every second at first, then every ten
+	const UnsignedInt now = Clock_Milliseconds();
+	if (now >= m_tourLogNext)
+	{
+		m_tourLogNext = now + ( now - m_menuTakenMs < 30000 ? 1000 : 10000 );
+		DEBUG_LOG(( "MENU CAMERA tour: %.0f,%.0f angle %.1f zoom %.3f fx %.3f moving %d%d%d%d\n", m_pos.x, m_pos.y,
+			m_angle * 180.0f / PI, m_zoom, m_FXPitch, (Int)m_doingMoveCameraOnWaypointPath, (Int)m_doingZoomCamera,
+			(Int)m_doingPitchCamera, (Int)m_doingRotateCamera ));
+	}
+
+	swapPose( m_tourPose );
+}
+
+//-------------------------------------------------------------------------------------------------
+/** The way back: setCameraTransform has just built the tour's camera, and the picture is a step along
+	* from the player's last one towards it, the eye on a line rising a little over a long way, the line of
+	* sight turning between the two.  Both look 20 degrees or more below the horizon, and so does anything
+	* between them.  It ends at the tour's own camera, which update() then builds alone. */
+//-------------------------------------------------------------------------------------------------
+void W3DView::glideBackToTour( void )
+{
+	const Matrix3D tour = m_3DCamera->Get_Transform();
+	const Vector3 fromEye = m_returnFrom.Get_Translation();
+	const Vector3 toEye = tour.Get_Translation();
+	const Real distance = ( toEye - fromEye ).Length();
+	const UnsignedInt now = Clock_Milliseconds();
+	if (m_returnLength == 0)
+	{
+		// a second, and a quarter of a second more for every thousand units, up to 2.2 seconds
+		Real length = 1000.0f + distance * 0.25f;
+		if (length > 2200.0f)
+			length = 2200.0f;
+		m_returnLength = (UnsignedInt)length;
+		m_returnStart = now;
+		DEBUG_LOG(( "MENU CAMERA: the glide back, %.0f units in %u ms\n", distance, m_returnLength ));
+	}
+	const UnsignedInt gone = now - m_returnStart;
+	if (gone >= m_returnLength || m_isometricApplied)
+	{
+		m_menuCamera = MENU_CAMERA_TOUR;
+		DEBUG_LOG(( "MENU CAMERA: back on the tour\n" ));
+		return;
+	}
+
+	const Real t = (Real)gone / (Real)m_returnLength;
+	const Real s = t * t * ( 3.0f - 2.0f * t );
+	Vector3 eye = fromEye + ( toEye - fromEye ) * s;
+	// a long way rises a little in the middle, as a camera crossing the map would
+	Real rise = distance * 0.12f;
+	if (rise > 600.0f)
+		rise = 600.0f;
+	eye.Z += rise * 4.0f * s * ( 1.0f - s );
+	if (TheTerrainLogic)
+	{
+		const Real lowest = getHeightAroundPos( eye.X, eye.Y ) + MAP_XY_FACTOR;
+		if (eye.Z < lowest)
+			eye.Z = lowest;
+	}
+	const Vector3 fromLook = -m_returnFrom.Get_Z_Vector();
+	const Vector3 toLook = -tour.Get_Z_Vector();
+	Vector3 look = fromLook + ( toLook - fromLook ) * s;
+	if (look.Length2() < 0.000001f)
+		look = toLook;
+	look.Normalize();
+
+	Matrix3D glide( 1 );
+	glide.Look_At( eye, eye + look, 0.0f );
+	m_3DCamera->Set_Transform( glide );
+
+	// out to the ground this picture shows, and the terrain drawn round it
+	Real nearZ, farZ;
+	m_3DCamera->Get_Clip_Planes( nearZ, farZ );
+	const Real reach = frameGroundDepth( *m_3DCamera );
+	if (reach > farZ)
+		m_3DCamera->Set_Clip_Planes( nearZ, reach );
+	if (TheTerrainRenderObject)
+	{
+		RefRenderObjListIterator *it = W3DDisplay::m_3DScene->createLightsIterator();
+		TheTerrainRenderObject->updateCenter( m_3DCamera, it );
+		if (it)
+			W3DDisplay::m_3DScene->destroyLightsIterator( it );
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+void W3DView::init( void )
+{
+	// extend View functionality
+	View::init();
+	setName("W3DView");
+	// set default camera "lookat" point
+	Coord3D pos;
+	pos.x = 87.0f;
+	pos.y = 77.0f;
+	pos.z = 0;
+
+	pos.x *= MAP_XY_FACTOR;
+	pos.y *= MAP_XY_FACTOR;
+
+	setPosition(&pos);
+
+	// create our 3D camera
+	m_3DCamera = NEW_REF( CameraClass, () );
+
+	m_recalcCamera = true;
+
+	// create our 2D camera for the GUI overlay
+	m_2DCamera = NEW_REF( CameraClass, () );
+	m_2DCamera->Set_Position( Vector3( 0, 0, 1 ) );
+	Vector2 min = Vector2( -1, -0.75f );
+	Vector2 max = Vector2( +1, +0.75f );
+	m_2DCamera->Set_View_Plane( min, max );		
+	m_2DCamera->Set_Clip_Planes( 0.995f, 2.0f );
+
+	m_cameraConstraintValid = false;
+
+	m_scrollAmountCutoff = TheGlobalData->m_scrollAmountCutoff;
+
+}  // end init
+
+//-------------------------------------------------------------------------------------------------
+const Coord3D& W3DView::get3DCameraPosition() const
+{
+	Vector3 camera = m_3DCamera->Get_Position();
+	static Coord3D pos;
+	pos.set( camera.X, camera.Y, camera.Z );
+	return pos;
+}
+
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+void W3DView::reset( void )
+{
+	// (G30) a game cleared away, the shell map's too: whoever had the menu's camera, the next game starts
+	// on the view's own camera, with no tour underneath it
+	dropMenuCamera();
+
+	View::reset();
+	m_drawableUpdate.reset();
+	// the recording outlives its replays now (Display::replay); its strings go with Display::reset
+	m_postDraw.clear();
+
+	// a match that ends in the freecam leaves it there; the next one starts on the player's camera
+	if (m_freeCamera)
+	{
+		m_freeCamera = FALSE;
+		m_freeCameraKeys = 0;
+		if (TheMouse)
+			TheMouse->setVisibility( TRUE );
+	}
+	m_freeCameraDirected = FALSE;
+
+	// Just in case...
+	setTimeMultiplier(1); // Set time rate back to 1.
+
+	Coord3D arbitraryPos = { 0, 0, 0 };
+	// Just move the camera to 0, 0, 0. It'll get repositioned at the beginning of the next game
+	// anyways.
+	resetCamera(&arbitraryPos, 1, 0.0f, 0.0f);
+
+	setViewFilter(FT_VIEW_DEFAULT);
+
+	Coord2D gb = { 0,0 };
+	setGuardBandBias( &gb );
+
+	// a blast from the last game must not come back on the first frames of the next one
+	m_distortionCount = 0;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** draw worker for drawables in the view region */
+//-------------------------------------------------------------------------------------------------
+/* Mirror Madness mm27 (2026-11-28): the radar window's film (W3DDisplay.cpp, mmKwaiPipUpdate) shows
+	 drawables the player's view may not: whether the primary view gave drawables their draw this frame, and the
+	 region it gave it in (drawDrawable, through GameClient::iterateDrawablesInRegion), so the window gives the rest of
+	 what it films theirs, once, as the view does.  The picture only. */
+Bool TheMMMainViewDrewDrawables = FALSE;
+Region3D TheMMMainViewDrawnRegion;
+
+static void mmNoteMainViewDrew( W3DView *view, const Region3D &region )
+{
+	if( (View *)view != TheTacticalView )
+		return;
+	TheMMMainViewDrewDrawables = TRUE;
+	TheMMMainViewDrawnRegion = region;
+}
+
+static void drawDrawable( Drawable *draw, void *userData )
+{
+
+	draw->draw( (View *)userData );
+
+}  // end drawDrawable
+
+static View *s_drawingFor = NULL;		///< (G288) while the drawables take their draw
+
+/// (G288) asked on the job pool of each one in the region: 1, it has had its draw here; 2, it is to have it from the main thread
+static UnsignedByte drawDrawableOnPool( Drawable *draw, Int )
+{
+	return draw->drawOnPool( s_drawingFor ) ? 1 : 2;
+}
+
+// ------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+static void drawTerrainNormal( Drawable *draw, void *userData )
+{
+	UnsignedInt color = GameMakeColor( 255, 255, 0, 255 );
+  if (TheTerrainLogic)
+  {
+    Coord3D pos = *draw->getPosition();
+    Coord3D normal;
+    pos.z = TheTerrainLogic->getGroundHeight(pos.x, pos.y, &normal);
+    const Real NORMLEN = 20;
+    normal.x = pos.x + normal.x * NORMLEN;
+    normal.y = pos.y + normal.y * NORMLEN;
+    normal.z = pos.z + normal.z * NORMLEN;
+    ICoord2D start, end;
+		TheTacticalView->worldToScreen(&pos, &start);
+		TheTacticalView->worldToScreen(&normal, &end);
+		TheDisplay->drawLine(start.x, start.y, end.x, end.y, 1.0f, color);
+  }
+}
+
+#if defined(_DEBUG) || defined(_INTERNAL)
+// ------------------------------------------------------------------------------------------------
+// Draw a crude circle. Appears on top of any world geometry
+// ------------------------------------------------------------------------------------------------
+void drawDebugCircle( const Coord3D & center, Real radius, Real width, Color color )
+{
+  const Real inc = PI/4.0f;
+  Real angle = 0.0f;
+  Coord3D pnt, lastPnt;
+  ICoord2D start, end;
+  Bool endValid, startValid;
+
+  lastPnt.x = center.x + radius * (Real)cos(angle);
+  lastPnt.y = center.y + radius * (Real)sin(angle);
+  lastPnt.z = center.z;
+  endValid = ( TheTacticalView->worldToScreenTriReturn( &lastPnt, &end ) != View::WTS_INVALID );
+  
+  for( angle = inc; angle <= 2.0f * PI; angle += inc )
+  {
+    pnt.x = center.x + radius * (Real)cos(angle);
+    pnt.y = center.y + radius * (Real)sin(angle);
+    pnt.z = center.z;
+    startValid = ( TheTacticalView->worldToScreenTriReturn( &pnt, &start ) != View::WTS_INVALID );
+    
+    if ( startValid && endValid ) 
+      TheDisplay->drawLine( start.x, start.y, end.x, end.y, width, color );
+    
+    lastPnt = pnt;
+    end = start;
+    endValid = startValid;
+  }
+}
+
+void drawDrawableExtents( Drawable *draw, void *userData );  // FORWARD DECLARATION
+// ------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------
+static void drawContainedDrawable( Object *obj, void *userData )
+{
+	Drawable *draw = obj->getDrawable();
+
+	if( draw )
+		drawDrawableExtents( draw, userData );
+
+}  // end drawContainedDrawable
+
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+static void drawDrawableExtents( Drawable *draw, void *userData )
+{
+	UnsignedInt color = GameMakeColor( 0, 255, 0, 255 );
+
+	switch( draw->getDrawableGeometryInfo().getGeomType() )
+	{
+
+		//---------------------------------------------------------------------------------------------
+		case GEOMETRY_BOX:
+		{
+			Real angle = draw->getOrientation();
+			Real c = (Real)cos(angle);
+			Real s = (Real)sin(angle);
+			Real exc = draw->getDrawableGeometryInfo().getMajorRadius()*c;
+			Real eyc = draw->getDrawableGeometryInfo().getMinorRadius()*c;
+			Real exs = draw->getDrawableGeometryInfo().getMajorRadius()*s;
+			Real eys = draw->getDrawableGeometryInfo().getMinorRadius()*s;
+			Coord3D pts[4];
+			pts[0].x = draw->getPosition()->x - exc - eys;
+			pts[0].y = draw->getPosition()->y + eyc - exs;
+			pts[0].z = 0;
+			pts[1].x = draw->getPosition()->x + exc - eys;
+			pts[1].y = draw->getPosition()->y + eyc + exs;
+			pts[1].z = 0;
+			pts[2].x = draw->getPosition()->x + exc + eys;
+			pts[2].y = draw->getPosition()->y - eyc + exs;
+			pts[2].z = 0;
+			pts[3].x = draw->getPosition()->x - exc + eys;
+			pts[3].y = draw->getPosition()->y - eyc - exs;
+			pts[3].z = 0;
+			Real z = draw->getPosition()->z;
+			for( int i = 0; i < 2; i++ )
+			{
+
+				for (int corner = 0; corner < 4; corner++)
+				{
+					ICoord2D start, end;
+					pts[corner].z = z;
+					pts[(corner+1)&3].z = z;
+					TheTacticalView->worldToScreen(&pts[corner], &start);
+					TheTacticalView->worldToScreen(&pts[(corner+1)&3], &end);
+					TheDisplay->drawLine(start.x, start.y, end.x, end.y, 1.0f, color);
+				}
+
+				z += draw->getDrawableGeometryInfo().getMaxHeightAbovePosition();
+
+			}  // end for i
+
+			break;
+
+		}  // end case box
+
+		//---------------------------------------------------------------------------------------------
+		case GEOMETRY_SPHERE:	// not quite right, but close enough
+		case GEOMETRY_CYLINDER:
+		{ 
+      Coord3D center = *draw->getPosition();
+      const Real radius = draw->getDrawableGeometryInfo().getMajorRadius();
+
+			// draw cylinder
+			for( int i=0; i<2; i++ )
+			{
+        drawDebugCircle( center, radius, 1.0f, color );
+
+        // next time 'round, draw the top of the cylinder
+        center.z += draw->getDrawableGeometryInfo().getMaxHeightAbovePosition();
+			}	// end for i
+
+			// draw centerline
+      ICoord2D start, end;
+      center = *draw->getPosition();
+      TheTacticalView->worldToScreen( &center, &start );
+      center.z += draw->getDrawableGeometryInfo().getMaxHeightAbovePosition();
+      TheTacticalView->worldToScreen( &center, &end );
+			TheDisplay->drawLine( start.x, start.y, end.x, end.y, 1.0f, color );
+
+			break;
+
+		}	// case CYLINDER
+
+	} // end switch
+
+	// draw any extents for things that are contained by this
+	Object *obj = draw->getObject();
+	if( obj )
+	{
+		ContainModuleInterface *contain = obj->getContain();
+
+		if( contain )
+			contain->iterateContained( drawContainedDrawable, userData, FALSE );
+
+	}  // end if
+
+}  // end drawDrawableExtents
+
+
+void drawAudioLocations( Drawable *draw, void *userData );
+// ------------------------------------------------------------------------------------------------
+// Helper for drawAudioLocations
+// ------------------------------------------------------------------------------------------------
+static void drawContainedAudioLocations( Object *obj, void *userData )
+{
+  Drawable *draw = obj->getDrawable();
+  
+  if( draw )
+    drawAudioLocations( draw, userData );
+  
+}  // end drawContainedAudio
+
+
+//-------------------------------------------------------------------------------------------------
+// Draw the location of audio objects in the world
+//-------------------------------------------------------------------------------------------------
+static void drawAudioLocations( Drawable *draw, void *userData )
+{
+  // draw audio for things that are contained by this
+  Object *obj = draw->getObject();
+  if( obj )
+  {
+    ContainModuleInterface *contain = obj->getContain();
+    
+    if( contain )
+      contain->iterateContained( drawContainedAudioLocations, userData, FALSE );
+    
+  }  // end if
+
+  const ThingTemplate * thingTemplate = draw->getTemplate();
+
+  if ( thingTemplate == NULL || thingTemplate->getEditorSorting() != ES_AUDIO )
+  {
+    return; // All done
+  }
+
+  // Copied in hideously inappropriate code copying ways from DrawObject.cpp
+  // Should definately be a global, probably read in from an INI file <gasp>
+  static const Int poleHeight = 20;
+  static const Int flagHeight = 10;
+  static const Int flagWidth = 10;
+  const Color color = GameMakeColor(0x25, 0x25, 0xEF, 0xFF);
+
+  // Draw flag for audio-only objects:
+  //  *
+  //  * *
+  //  *   *
+  //  *     *
+  //  *   *
+  //  * *
+  //  *
+  //  *
+  //  *
+  //  *
+  //  *
+
+  Coord3D worldPoint;
+  ICoord2D start, end;
+
+  worldPoint = *draw->getPosition();
+  TheTacticalView->worldToScreen( &worldPoint, &start );
+  worldPoint.z += poleHeight;
+  TheTacticalView->worldToScreen( &worldPoint, &end );
+  TheDisplay->drawLine( start.x, start.y, end.x, end.y, 1.0f, color );
+  
+  worldPoint.z -= flagHeight / 2;
+  worldPoint.x += flagWidth;
+  TheTacticalView->worldToScreen( &worldPoint, &start );
+  TheDisplay->drawLine( start.x, start.y, end.x, end.y, 1.0f, color );
+
+  worldPoint.z -= flagHeight / 2;
+  worldPoint.x -= flagWidth;
+  TheTacticalView->worldToScreen( &worldPoint, &end );
+  TheDisplay->drawLine( start.x, start.y, end.x, end.y, 1.0f, color );
+}
+
+//-------------------------------------------------------------------------------------------------
+// Draw the radii of sounds attached to any type of object. 
+//-------------------------------------------------------------------------------------------------
+static void drawAudioRadii( const Drawable * drawable )
+{
+  
+  // Draw radii, if sound is playing
+  const AudioEventRTS * ambientSound = drawable->getAmbientSound();
+  
+  if ( ambientSound && ambientSound->isCurrentlyPlaying() )
+  {
+    const AudioEventInfo * ambientInfo = ambientSound->getAudioEventInfo();
+    
+    if ( ambientInfo == NULL )
+    {
+      // I don't think that's right...
+      OutputDebugString( ("Playing sound has NULL AudioEventInfo?\n" ) );
+      
+      if ( TheAudio != NULL )
+      {
+        ambientInfo = TheAudio->findAudioEventInfo( ambientSound->getEventName() );
+      }
+    }
+    
+    if ( ambientInfo != NULL )
+    {
+      // Colors match those used in WorldBuilder
+      drawDebugCircle( *drawable->getPosition(), ambientInfo->m_minDistance, 1.0f, GameMakeColor(0x00, 0x00, 0xFF, 0xFF) );
+      drawDebugCircle( *drawable->getPosition(), ambientInfo->m_maxDistance, 1.0f, GameMakeColor(0xFF, 0x00, 0xFF, 0xFF) );
+    }
+  }
+}
+
+#endif
+
+// (Multi-Core 18) The post draw's replay as one 2D batch (W3DView::draw); "6:0" in a replay profile
+// draws it a call at a time, as before, for comparison.
+Bool TheBatchedPostDraw = TRUE;
+
+//-------------------------------------------------------------------------------------------------
+/** An opportunity to draw something after all drawables have been drawn once */
+//-------------------------------------------------------------------------------------------------
+static void drawablePostDraw( Drawable *draw, void *userData )
+{
+	Real FXPitch = TheTacticalView->getFXPitch();
+	if (draw->isDrawableEffectivelyHidden() || FXPitch < 0.0f)
+		return;
+
+	// -cinema: no health bars, ranks or captions over the units (-directorrecord keeps the bars,
+	// Drawable::drawIconUI)
+	if (CinemaDirector_hidesHud() && !TheGlobalData->m_directorRecord)
+		return;
+
+	// the shroud as GameClient::update's pass asked it, ahead of the draw (LOGIC-THREAD.md phase 3)
+	Object* obj = draw->getObject();
+#if defined(_DEBUG) || defined(_INTERNAL)
+	ObjectShroudStatus ss = (!obj || !TheGlobalData->m_shroudOn) ? OBJECTSHROUD_CLEAR : draw->getShroudForDraw();
+#else
+	ObjectShroudStatus ss = (!obj) ? OBJECTSHROUD_CLEAR : draw->getShroudForDraw();
+#endif
+	if (ss > OBJECTSHROUD_PARTIAL_CLEAR)
+		return;
+
+	// draw the any "icon" UI for a drawable (health bars, veterency, etc);
+	
+	//*****
+	//@TODO: Create a way to reject this call easily -- like objects that have no compatible modules.
+	//*****
+	//if( draw->getStatusBits() )
+	//{
+			draw->drawIconUI();
+	//}
+
+#if defined(_DEBUG) || defined(_INTERNAL)
+	// debug collision extents
+	if( TheGlobalData->m_showCollisionExtents )
+	  drawDrawableExtents( draw, userData );
+
+  if ( TheGlobalData->m_showAudioLocations )
+    drawAudioLocations( draw, userData );
+#endif
+
+	// debug terrain normals at object positions
+	if( TheGlobalData->m_showTerrainNormals )
+	  drawTerrainNormal( draw, userData );
+
+	TheGameClient->incrementRenderedObjectCount();
+
+}  // end drawablePostDraw
+
+/* (G451) What a drawable wears is recorded by the job pool's thread that asks for it, too: a rank, the seats taken, a plane's line down to the
+	 ground, a health bar are read off the object and drawn from its place alone.  With the whole map of a 64 player match in view the main
+	 thread recorded 1,268 of them one after the other, 1.9 ms of every picture with a step.  What makes or puts away a string or a picture
+	 refuses there (Display::refusesOnPool), and what the main thread has to see to anyhow is not tried.  Its calls lie in a list of its
+	 claim's until its turn comes: the main thread's list has the same calls in the same order. */
+struct PoolIcons
+{
+	UnsignedInt from, to;
+	Bool wearsBar;
+	IRegion2D bar;
+};
+static std::vector< Display::DrawCalls > s_poolCalls;		///< a claim's each
+static std::vector< PoolIcons > s_poolIcons;						///< a drawable's, by its number among those asked
+static Bool s_poolRecords = FALSE;											///< for this picture
+static std::atomic<UnsignedInt> s_poolTried( 0 ), s_poolRefused( 0 );		///< for the log
+
+static Bool recordIconsOnPool( Drawable *draw, Int item )
+{
+	Display::DrawCalls &calls = s_poolCalls[ item / GameClient::ASKED_A_CLAIM ];
+	const size_t from = calls.size();
+	Display::PoolRecording recording;
+	recording.into = &calls;
+	recording.refused = FALSE;
+	recording.wearsBar = FALSE;
+	Display::t_poolRecording = &recording;
+	draw->drawIconUI();
+	Display::t_poolRecording = NULL;
+	s_poolTried.fetch_add( 1, std::memory_order_relaxed );
+	if( recording.refused )
+	{
+		s_poolRefused.fetch_add( 1, std::memory_order_relaxed );
+		calls.erase( calls.begin() + from, calls.end() );
+		return FALSE;
+	}
+	PoolIcons &icons = s_poolIcons[ item ];
+	icons.from = (UnsignedInt)from;
+	icons.to = (UnsignedInt)calls.size();
+	icons.wearsBar = recording.wearsBar;
+	icons.bar = recording.bar;
+	return TRUE;
+}
+
+static void takePoolIcons( Drawable *draw, Int item )
+{
+	Display::DrawCalls &calls = s_poolCalls[ item / GameClient::ASKED_A_CLAIM ];
+	const PoolIcons &icons = s_poolIcons[ item ];
+	if( icons.wearsBar )
+		TheGameClient->addHealthBarPickRegion( draw, icons.bar );
+	for( UnsignedInt call = icons.from; call < icons.to; ++call )
+		TheDisplay->record( std::move( calls[ call ] ) );
+	TheGameClient->incrementRenderedObjectCount();
+}
+
+/// (G182) drawablePostDraw's questions, on a thread of the job pool (GameClient::iterateDrawablesAsked)
+static UnsignedByte askPostDraw( Drawable *draw, Int item )
+{
+	const Bool records = s_poolRecords && item >= 0;
+	if( records && item % GameClient::ASKED_A_CLAIM == 0 )
+		s_poolCalls[ item / GameClient::ASKED_A_CLAIM ].clear();		// the claim's first: the last picture's go here
+	if( draw->isDrawableEffectivelyHidden() )
+		return 0;
+	if( draw->getObject() != NULL && draw->getShroudForDraw() > OBJECTSHROUD_PARTIAL_CLEAR )
+		return 0;
+	/* (G274) A dock's cash, what a factory makes, a health bar, the healing cross, what disables it, the seats and the rank are drawn
+		 beside its health bar's place alone: off the screen there is nothing of them to draw.  The others are asked as before, as looking
+		 at them puts things away. */
+	const Int why = draw->whyIcons();
+	if( why == 0 )
+		return 1;
+	enum { BESIDE_THE_BAR = ( 1 << 6 ) | ( 1 << 7 ) | ( 1 << 9 ) | ( 1 << 10 ) | ( 1 << 11 ) | ( 1 << 12 ) | ( 1 << 13 ) };
+	if( ( ( BESIDE_THE_BAR >> why ) & 1 ) != 0 && draw->iconsOutOfSight() )
+		return 1;
+	enum { MAIN_THREADS = ( 1 << 1 ) | ( 1 << 5 ) | ( 1 << 7 ) };		// (G451) a kept string, a bomb, a factory's cards
+	return records && ( ( MAIN_THREADS >> why ) & 1 ) == 0 && recordIconsOnPool( draw, item ) ? 3 : 2;
+}
+
+/// (G182) one picture in 64 is made the old way: what the pool would have passed over must have recorded nothing
+static const Display::DrawCalls *s_askedCalls = NULL;
+static UnsignedInt s_askedDrawn = 0, s_askedYes = 0, s_askedAll = 0, s_askedWrong = 0;
+static UnsignedInt s_askedWhy[ 16 ], s_askedWhyDrawn[ 16 ];		// (G274) by what they might have worn (Drawable::whyIcons)
+static void drawablePostDrawChecked( Drawable *draw, void *userData )
+{
+	const size_t before = s_askedCalls->size();
+	const UnsignedByte said = askPostDraw( draw, -1 );
+	drawablePostDraw( draw, userData );
+	const Bool drew = s_askedCalls->size() != before;
+	++s_askedAll;
+	if( said == 2 )
+		++s_askedYes;
+	if( drew )
+		++s_askedDrawn;
+	if( said == 2 )
+	{
+		const Int why = draw->whyIcons() & 15;
+		++s_askedWhy[ why ];
+		if( drew )
+			++s_askedWhyDrawn[ why ];
+	}
+	if( drew && said != 2 && ++s_askedWrong <= 50 )
+		DEBUG_LOG(( "ICONS PASSED OVER frame %u: '%s' %u wears something\n", TheGameLogic->getFrame(),
+			draw->getTemplate()->getName().str(), draw->getObject() ? (UnsignedInt)draw->getObject()->getID() : 0u ));
+}
+
+//-------------------------------------------------------------------------------------------------
+// Display AI debug visuals
+//-------------------------------------------------------------------------------------------------
+static void renderAIDebug( void )
+{
+}
+
+// ------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------
+Bool W3DView::updateCameraMovements()
+{
+	Bool didUpdate = false;
+
+	if (m_doingZoomCamera)
+	{
+		zoomCameraOneFrame();
+		didUpdate = true;
+	}
+	if (m_doingPitchCamera)
+	{
+		pitchCameraOneFrame();
+		didUpdate = true;
+	}
+	if (m_doingRotateCamera) {
+		m_previousLookAtPosition = *getPosition();
+		rotateCameraOneFrame();
+		didUpdate = true;
+	}
+	// note: waypoint path movement is NOT stepped here anymore - it interpolates by
+	// milliseconds, so W3DView::update() advances it every render frame with real
+	// elapsed time.  Only the whole-frame-counting movers stay on the 33ms gate.
+	if (m_doingScriptedCameraLock)
+	{
+		didUpdate = true;
+	}
+	return didUpdate;
+}
+
+
+/** This function performs all actions which affect the camera transform or 3D objects
+	rendered in this frame.
+
+   MW: I moved this code out out W3DView::draw() so that we can get final camera and object
+   positions before any rendering begins.  This was necessary so that reflection textures
+   (which update before the main rendering loop) could get a correct version of the scene.
+   Without this change, the reflections were always 1 frame behind the non-reflected view.
+*/
+void W3DView::updateView(void)
+{
+	UPDATE();
+}
+
+//-------------------------------------------------------------------------------------------------
+/** (G297) The zoom of a picture drawn again beside a tick.  It stood still on those, two pictures in six late in a big match, and
+	* the picture after them had it all.  The settle of W3DView::update, by the time gone since, with the ground's height as update
+	* found it, and the point under the cursor held on the level it lies at: nothing here asks the map or the game. */
+//-------------------------------------------------------------------------------------------------
+void W3DView::settleZoomBesideTick( void )
+{
+	if (m_freeCamera || m_isCameraSlaved || m_menuCamera != MENU_CAMERA_TOUR || !m_okToAdjustHeight || m_heightSettleSeconds > 0.0f
+			|| getCameraLock() != INVALID_ID || isDoingScriptedCamera() || onPictureClock( this ) || TheGameLogic->isGamePaused())
+		return;
+	const double now = cameraClockExact( this );
+	const Real steps = (Real)((now - s_zoomClockMs) / (double)CAMERA_STEP_MSEC);
+	if (steps <= 0.0f || steps > 10.0f)
+		return;
+	const Real speed = 1.0f - (Real)pow(1.0f - TheGlobalData->m_cameraAdjustSpeed, steps);
+	Real zoom = m_zoom;
+	if (TheInGameUI->isScrolling())
+	{
+		// what the wheel asked for while the view pans; the rest of a scroll's rules are update's
+		if (m_scrollWheelHeight == 0.0f || m_scrollAmount.length() < m_scrollAmountCutoff || m_currentHeightAboveGround < m_minHeightAboveGround
+				|| (TheGlobalData->m_enforceMaxCameraHeight && m_currentHeightAboveGround > m_maxHeightAboveGround * ZOOM_OUT_LIMIT_FACTOR))
+			return;
+		Real heightAdj = m_scrollWheelHeight * speed;
+		if (fabs(heightAdj) < 0.01f)
+			heightAdj = m_scrollWheelHeight;
+		m_scrollWheelHeight -= heightAdj;
+		zoom += heightAdj / m_cameraOffset.z;
+	}
+	else
+	{
+		const Real zoomAdj = (m_zoom - (m_terrainHeightUnderCamera + m_heightAboveGround) / m_cameraOffset.z) * speed;
+		if (fabs(zoomAdj) < 0.0001f)
+			return;
+		zoom -= zoomAdj;
+	}
+	s_zoomClockMs = now;
+	m_zoom = zoom;
+	m_recalcCamera = true;
+	if (!m_zoomAnchorValid || TheInGameUI->isScrolling())
+		return;
+	// the line of sight through the cursor's pixel, down to the level of the ground it was turned over
+	setCameraTransform();
+	Vector3 from, to;
+	getPickRay( &m_zoomAnchorPixel, &from, &to );
+	const Real down = from.Z - to.Z;
+	if (down <= 0.01f)
+		return;
+	const Real along = (from.Z - m_zoomAnchorWorld.z) / down;
+	if (along <= 0.0f || along > 1.0f)
+		return;
+	Coord3D pos = *getPosition();
+	pos.x += m_zoomAnchorWorld.x - (from.X + (to.X - from.X) * along);
+	pos.y += m_zoomAnchorWorld.y - (from.Y + (to.Y - from.Y) * along);
+	setPosition( &pos );
+	m_recalcCamera = true;
+}
+
+
+void W3DView::updateCameraBesideTick( void )
+{
+	settleZoomBesideTick();		// (G297)
+	// a slaved camera (the 3DS Max playback) looks its unit up through the script engine as it builds
+	if (m_recalcCamera && !m_freeCamera && !m_isCameraSlaved)
+	{
+		setCameraTransform();
+		if (m_menuCamera == MENU_CAMERA_RETURNING)		// (G30) still on the way back
+			glideBackToTour();
+	}
+	m_recalcCamera = false;
+}
+
+Real W3DView::postDrawAnchorDepth( void )
+{
+	Vector3 inView;
+	m_3DCamera->Transform_To_View_Space( inView, Vector3( m_postDrawAnchor.x, m_postDrawAnchor.y, m_postDrawAnchor.z ) );
+	return -inView.Z;
+}
+
+ICoord2D W3DView::overlayShift( Real *scale )
+{
+	ICoord2D shift = { 0, 0 };
+	ICoord2D anchorNow;
+	if( scale != NULL )
+		*scale = 1.0f;
+	if( m_postDrawAnchorProjected && worldToScreenTriReturn( &m_postDrawAnchor, &anchorNow ) != WTS_INVALID )
+	{
+		shift.x = anchorNow.x - m_postDrawAnchorAt.x;
+		shift.y = anchorNow.y - m_postDrawAnchorAt.y;
+		if( scale != NULL && !m_isometricApplied )
+		{	// (G297) the zoom goes on in a picture drawn again beside a tick: what lies about the anchor grows about it
+			const Real depth = postDrawAnchorDepth();
+			const Real nearer = depth > 1.0f && m_postDrawAnchorDepth > 1.0f ? m_postDrawAnchorDepth / depth : 1.0f;
+			if( fabs( nearer - 1.0f ) > 0.001f && nearer > 0.5f && nearer < 2.0f )
+			{
+				*scale = nearer;
+				shift.x = anchorNow.x - REAL_TO_INT_FLOOR( m_postDrawAnchorAt.x * nearer + 0.5f );
+				shift.y = anchorNow.y - REAL_TO_INT_FLOOR( m_postDrawAnchorAt.y * nearer + 0.5f );
+			}
+		}
+	}
+	return shift;
+}
+
+DECLARE_PERF_TIMER(W3DView_updateView)
+void W3DView::update(void)
+{
+	USE_PERF_TIMER(W3DView_updateView)
+	if( (View *)this == TheTacticalView )
+		TheMMMainViewDrewDrawables = FALSE;		// (mm27) until the drawables are given their draw below
+	// The camera transform is rebuilt once, here, rather than at every setter that dirtied it.
+	// Setting angle, pitch and zoom in one breath used to build it three times.
+	Bool recalcCamera = m_recalcCamera;
+	Bool didScriptedMovement = false;
+#ifdef LOG_FRAME_TIMES
+	Int64 curTime64,freq64;
+	static Int64 prevTime64=0;
+	freq64 = Clock_Ticks_Per_Second();
+	curTime64 = Clock_Ticks();
+	freq64 /= 1000;
+
+	Int elapsedTimeMs = (curTime64 - prevTime64)/freq64;
+	prevTime64 = curTime64;
+
+#endif
+
+//	Int elapsedTimeMs = CAMERA_STEP_MSEC; // Assume a constant time flow.  It just works out better.  jba.
+
+	// The camera smoothing and scripted one-frame movements below were tuned for one
+	// call per 30Hz engine tick; update() now runs once per render frame. Step them on
+	// the original wall-clock cadence so camera motion speed is framerate-independent,
+	// while the camera transform itself still updates every render frame.
+	static UnsignedInt prevCameraStepTime = 0;
+	const Bool pictureClock = onPictureClock( this );
+	UnsignedInt nowCameraStepTime = cameraClockMilliseconds( this );
+	Bool stepTime = (nowCameraStepTime - prevCameraStepTime) >= (UnsignedInt)CAMERA_STEP_MSEC;
+	// During a scripted frozen-time pan, W3DDisplay::draw's inner loop calls us and
+	// paces itself to ~30fps already; gating on top of that ran the pan at half speed.
+	if (isTimeFrozen() && !isCameraMovementFinished())
+		stepTime = TRUE;
+	if (pictureClock)
+	{
+		// a recorded logic frame steps once, on its last picture: not on a -recordfps picture before it,
+		// whose 16 or 17 ms would put the step on every second picture in a phase that drifts, nor on a
+		// -directorrecord pane's second draw.  Once a retail frame, every second logic frame, like the
+		// wall clock's step
+		static UnsignedInt steppedFrame = 0xFFFFFFFFu;
+		const UnsignedInt retailFrame = TheGameLogic->getFrame() / LOGICFRAMES_PER_RETAIL_FRAME;
+		stepTime = GameEngine_videoPicture() == GameEngine_videoPictures() - 1 && retailFrame != steppedFrame;
+		if (stepTime)
+			steppedFrame = retailFrame;
+		prevCameraStepTime = nowCameraStepTime;
+	}
+	else if (stepTime)
+	{
+		// carry the remainder instead of discarding it: with a render cadence that is not
+		// a multiple of 33ms (the shell caps at 45fps), discarding ran the steppers at a
+		// fraction of real speed and beat against the render rate as visible judder
+		prevCameraStepTime += (UnsignedInt)CAMERA_STEP_MSEC;
+		if (nowCameraStepTime - prevCameraStepTime >= (UnsignedInt)CAMERA_STEP_MSEC)
+			prevCameraStepTime = nowCameraStepTime;	// fell far behind (hitch, pause) - resync
+	}
+
+	// the scripted waypoint pan interpolates by milliseconds, so it does not need the
+	// 33ms gate at all: advance it below by the real time this render frame took, which
+	// is what makes shell-map camera moves smooth at any framerate
+	static UnsignedInt prevWaypointTime = 0;
+	Int waypointElapsedMs = (Int)(nowCameraStepTime - prevWaypointTime);
+	prevWaypointTime = nowCameraStepTime;
+	if (waypointElapsedMs < 0)
+		waypointElapsedMs = 0;
+	if (waypointElapsedMs > 100)
+		waypointElapsedMs = 100;	// a hitch should not teleport the camera down the path
+
+	/* EA stepped a scripted move once an engine frame, so a move kept time with the script's timers at
+		 whatever speed the map ran.  On the wall clock it arrives early in a cinematic that slowed the game
+		 and late in turbo mode, and the timer that starts the next shot cuts it off.  A pan that froze the
+		 logic has no other clock, and a recorded picture is a logic frame already. */
+	const Real scriptedRate = pictureClock || (isTimeFrozen() && !isCameraMovementFinished()) ? 1.0f : GameEngine_missionTimeRate();
+	static Real scriptedWaypointMs = 0.0f;
+	scriptedWaypointMs += waypointElapsedMs * scriptedRate;
+	const Int scriptedElapsedMs = (Int)scriptedWaypointMs;
+	scriptedWaypointMs -= scriptedElapsedMs;
+	Bool scriptedStepTime = stepTime;
+	if (scriptedRate != 1.0f)
+	{
+		static Real scriptedStepMs = 0.0f;
+		scriptedStepMs += waypointElapsedMs * scriptedRate;
+		scriptedStepTime = scriptedStepMs >= (Real)CAMERA_STEP_MSEC;
+		if (scriptedStepTime)
+			scriptedStepMs -= (Real)CAMERA_STEP_MSEC;
+	}
+
+	IRegion2D dirtyTerrain;
+	if (TheTerrainRenderObject->doesNeedFullUpdate()) {
+		RefRenderObjListIterator *it = W3DDisplay::m_3DScene->createLightsIterator();
+		TheTerrainRenderObject->updateCenter(m_3DCamera, it);
+		if (it)
+		{
+		 W3DDisplay::m_3DScene->destroyLightsIterator(it);
+		 it = NULL;
+		}
+	}
+	else if (TheTerrainRenderObject->takeDirtyRegion(dirtyTerrain)) {
+		/* Ground that moved since the last frame - a building foundation flattening its footprint,
+			 mostly.  Rebuilt here rather than through the whole-map path above, which costs 61 ms and
+			 is a stutter the player sees.  Skipped entirely while a full update is already pending,
+			 because that redoes everything anyway.  (G86d) Each rectangle apart (BaseHeightMap.h). */
+		const Int64 patchStart = Clock_Ticks();
+		Int patches = 0, largest = 0;
+		RefRenderObjListIterator *it = W3DDisplay::m_3DScene->createLightsIterator();
+		do
+		{
+			const Int cells = ( dirtyTerrain.hi.x - dirtyTerrain.lo.x + 1 ) * ( dirtyTerrain.hi.y - dirtyTerrain.lo.y + 1 );
+			if (cells > largest)
+				largest = cells;
+			++patches;
+			TheTerrainRenderObject->doPartialUpdate(dirtyTerrain, TheTerrainRenderObject->getMap(), it);
+		} while (TheTerrainRenderObject->takeDirtyRegion(dirtyTerrain));
+		if (it)
+		{
+			W3DDisplay::m_3DScene->destroyLightsIterator(it);
+			it = NULL;
+		}
+		const Int64 freq = Clock_Ticks_Per_Second();
+		const double patchMs = freq > 0 ? 1000.0 * (double)( Clock_Ticks() - patchStart ) / (double)freq : 0.0;
+		if (patchMs > 10.0)
+			DEBUG_LOG(("SLOW TERRAIN PATCHES frame %u: %d rectangles in %.1f ms, the largest %d cells\n",
+				TheGameLogic ? TheGameLogic->getFrame() : 0, patches, patchMs, largest));
+	}
+
+	/* The freecam owns the view outright: no lock, no script, no shake, no height settle.  The look
+		 point is left where it was, and every drawable on the map is updated, not just the ones under
+		 the player's frame, because the freecam can see the whole map at once. */
+	if (m_freeCamera)
+	{
+		stepFreeCamera();
+		setFreeCameraTransform();
+		m_recalcCamera = false;
+		if (TheScriptEngine->isTimeFast() || TheTerrainRenderObject == NULL)
+			return;
+		Region3D wholeMap;
+		TheTerrainRenderObject->getDrawnExtent( &wholeMap );
+		wholeMap.lo.x -= DRAWABLE_OVERSCAN;
+		wholeMap.lo.y -= DRAWABLE_OVERSCAN;
+		wholeMap.hi.x += DRAWABLE_OVERSCAN;
+		wholeMap.hi.y += DRAWABLE_OVERSCAN;
+		wholeMap.lo.z -= 999999.0f;
+		wholeMap.hi.z += 999999.0f;
+		if (drawsDrawables())
+		{
+			mmNoteMainViewDrew( this, wholeMap );
+			TheGameClient->iterateDrawablesInRegion( &wholeMap, drawDrawable, this );
+		}
+		return;
+	}
+
+	static Real followFactor = -1;
+	ObjectID cameraLock = getCameraLock();
+	if (cameraLock == INVALID_ID) 
+	{
+		followFactor = -1;
+	}
+	// The lock follows on every render frame, each per-retail-frame factor scaled to this frame's
+	// length (1-(1-f)^steps), so it keeps retail's pull at any frame rate. Stepping it every 33 ms
+	// while the unit moves every logic frame, 16.7 ms, put the camera a frame behind on every second
+	// one, a 2:1 judder. With smooth motion on it aims at the drawable's blended position as well, except
+	// on a picture a whole tick behind, which captured nothing and would find a stale one.
+	const Bool smoothLock = TheSmoothMotionActive && TheSmoothMotionAlpha < 1.0f;
+	static double s_lockClockMs = 0.0;		// (G297) in fractions
+	const double lockClockNow = cameraClockExact( this );
+	const double lockElapsedMs = lockClockNow - s_lockClockMs;
+	s_lockClockMs = lockClockNow;
+	const Real lockSteps = (Real)( lockElapsedMs < 0.0 ? 0.0 : ( lockElapsedMs > 100.0 ? 100.0 : lockElapsedMs ) ) / (Real)CAMERA_STEP_MSEC;
+	auto perStep = [lockSteps](Real f) -> Real { return 1.0f - powf(1.0f - f, lockSteps); };
+	if (lockSteps > 0.0f && cameraLock != INVALID_ID)
+	{
+		m_doingMoveCameraOnWaypointPath = false;
+		m_CameraArrivedAtWaypointOnPathFlag = false;
+
+		Object* cameraLockObj = TheGameLogic->findObjectByID(cameraLock);
+		Bool loseLock = false;
+
+		// check if object has been destroyed or is dead -> lose lock
+		if (cameraLockObj == NULL)
+		{
+			loseLock = true;
+		}
+#if 0
+		else
+		{
+			AIUpdateInterface *ai = cameraLockObj->getAIUpdateInterface();
+			if (ai && ai->isDead())
+				loseLock = true;
+		}
+#endif
+
+
+		if (loseLock)
+		{
+			setCameraLock(INVALID_ID);
+			setCameraLockDrawable(NULL);
+			followFactor = -1;
+		}
+		else
+		{
+			if (followFactor<0) {
+				followFactor = 0.05f;
+			} else {
+				followFactor += 0.05f * lockSteps;
+				if (followFactor>1.0f) followFactor = 1.0f;
+			}
+			if (getCameraLockDrawable() != NULL)
+			{
+				Drawable* cameraLockDrawable = (Drawable *)getCameraLockDrawable();
+
+				if (!cameraLockDrawable)
+				{
+					setCameraLockDrawable(NULL);
+				}
+				else
+				{
+					Coord3D pos;
+					Real boundingSphereRadius;
+					Matrix3D transform;
+					// this method must ONLY be called from the client, NEVER From the logic, not even indirectly.
+					if (cameraLockDrawable->clientOnly_getFirstRenderObjInfo(&pos, &boundingSphereRadius, &transform))
+					{
+						Coord3D shown;
+						if (smoothLock && cameraLockDrawable->getSmoothMotionPosition(TheSmoothMotionAlpha, &shown))
+						{
+							const Coord3D *logicPos = cameraLockDrawable->getPosition();
+							pos.x += shown.x - logicPos->x;
+							pos.y += shown.y - logicPos->y;
+							pos.z += shown.z - logicPos->z;
+						}
+						Vector3 zaxis(0,0,1);
+
+						Vector3 objPos;
+						objPos.X = pos.x;
+						objPos.Y = pos.y;
+						objPos.Z = pos.z;
+
+						//get position of top of object, assuming world z roughly along local z.
+						objPos += boundingSphereRadius * 1.0f * zaxis;
+						Vector3 objview = transform.Get_X_Vector();	//get view vector of object
+						//move camera back behind object far enough not to intersect bounding sphere
+						Vector3 camtran = objPos - objview * boundingSphereRadius*4.5f;
+
+						Vector3 prevCamTran = m_3DCamera->Get_Position();	//get current camera position.
+
+						Vector3 tranDiff = (camtran - prevCamTran);	//vector old position to new position.
+
+						camtran = prevCamTran + tranDiff * perStep(0.1f);	//slowly move camera to new position.
+
+						Matrix3D camXForm;
+						camXForm.Look_At(camtran,objPos,0);
+						m_3DCamera->Set_Transform(camXForm);
+
+						recalcCamera = false;	//we already did it
+					}
+				}
+			}
+			else
+			{	Coord3D objpos = *cameraLockObj->getPosition();
+				if (smoothLock && cameraLockObj->getDrawable() != NULL)
+					cameraLockObj->getDrawable()->getSmoothMotionPosition(TheSmoothMotionAlpha, &objpos);
+				Coord3D curpos = *getPosition();
+				// don't "snap" directly to the pos, but move there smoothly.
+				Real snapThreshSqr = sqr(TheGlobalData->m_partitionCellSize);
+				Real curDistSqr = sqr(curpos.x - objpos.x) + sqr(curpos.y - objpos.y);
+				if ( m_snapImmediate)
+				{
+					// close enough.
+					curpos.x = objpos.x;
+					curpos.y = objpos.y;
+				}
+				else
+				{
+//					Real ratio = 1.0f - snapThreshSqr/curDistSqr;
+					Real dx = objpos.x-curpos.x;
+					Real dy = objpos.y-curpos.y;
+					if (m_lockType == LOCK_TETHER)
+					{
+						//snapThreshSqr = sqr( m_lockDist * TheGlobalData->m_partitionCellSize );
+						if (curDistSqr >= snapThreshSqr)
+						{
+							Real ratio = 1.0f - snapThreshSqr/curDistSqr;
+							
+							// move halfway there.
+							curpos.x += dx*ratio*perStep(0.5f);
+							curpos.y += dy*ratio*perStep(0.5f);
+						}
+						else
+						{
+							// we're inside our 'play' tolerance.  Move slowly to the obj
+							Real ratio = perStep(0.01f * m_lockDist);
+							Real dx = objpos.x-curpos.x;
+							Real dy = objpos.y-curpos.y;
+							curpos.x += dx*ratio;
+							curpos.y += dy*ratio;
+						}
+					}
+					else
+					{
+						curpos.x += dx*perStep(followFactor);
+						curpos.y += dy*perStep(followFactor);
+					}
+				}
+				if (!(TheScriptEngine->isTimeFrozenDebug() || TheScriptEngine->isTimeFrozenScript()) && !TheGameLogic->isGamePaused()) {
+					m_previousLookAtPosition = *getPosition();
+				}
+				setPosition(&curpos);
+
+				if (m_lockType == LOCK_FOLLOW)
+				{
+					// camera follow objects if they are flying
+					if (cameraLockObj->isUsingAirborneLocomotor() && cameraLockObj->isAboveTerrainOrWater())
+					{
+						Matrix3D camXForm;
+						Real oldZRot = m_angle;
+						Real idealZRot = cameraLockObj->getOrientation() - M_PI_2;
+						normAngle(oldZRot);
+						normAngle(idealZRot);
+						Real diff = idealZRot - oldZRot;
+						normAngle(diff);
+
+						if (m_snapImmediate)
+						{
+							m_angle = idealZRot;
+						}
+						else
+						{
+							m_angle += diff * perStep(0.1f);
+						}
+						normAngle(m_angle);
+					}
+				}
+				if (m_snapImmediate)
+					m_snapImmediate = FALSE;
+
+				m_groundLevel = objpos.z;
+				didScriptedMovement = true;
+				recalcCamera = true;
+			}
+		}
+	}	
+
+	Bool scriptMovesAllowed = !(TheScriptEngine->isTimeFrozenDebug()/* || TheScriptEngine->isTimeFrozenScript()*/) && !TheGameLogic->isGamePaused();
+
+	// the waypoint pan is ms-interpolated: advance it by the real time this render frame
+	// took, every render frame - no 33ms gate, no judder (rotate still owns the camera
+	// when both are scripted, as before)
+	if (scriptMovesAllowed && m_doingMoveCameraOnWaypointPath && !m_doingRotateCamera) {
+		m_previousLookAtPosition = *getPosition();
+		moveAlongWaypointPath(scriptedElapsedMs);
+		didScriptedMovement = true;
+		recalcCamera = true;
+	}
+
+	if (scriptedStepTime && scriptMovesAllowed) {
+		// If we aren't frozen for debug, allow the camera to follow scripted movements.
+		if (updateCameraMovements()) {
+			didScriptedMovement = true;
+			recalcCamera = true;
+		}
+	} else {
+		if (isDoingScriptedCamera()) {
+			didScriptedMovement = true; // don't mess up the scripted movement
+		}
+	}
+	//
+	// Process camera shake
+	/// @todo Make this framerate-independent
+	//
+	if (stepTime)
+	{
+		if (m_shakeIntensity > 0.01f)
+		{
+			m_shakeOffset.x = m_shakeIntensity * m_shakeAngleCos;
+			m_shakeOffset.y = m_shakeIntensity * m_shakeAngleSin;
+
+			// fake a stiff spring/damper.  A big kick settles at EA's rate and what is left of it rumbles
+			// on: the damping eases from 0.75 a step at an intensity of two or more to 0.88 near rest, so
+			// a heavy blast trails off over about a second instead of stopping dead after half of one.  A
+			// kick (shake) keeps the hard rate all the way down: over in a quarter of a second, no rumble.
+			const Real HARD_DAMPING = 0.75f;
+			const Real TAIL_DAMPING = m_shakeKick ? HARD_DAMPING : 0.88f;
+			const Real hardness = WWMath::Clamp(m_shakeIntensity * 0.5f, 0.0f, 1.0f);
+			const Real dampingCoeff = TAIL_DAMPING + (HARD_DAMPING - TAIL_DAMPING) * hardness;
+			m_shakeIntensity *= dampingCoeff;
+
+			// spring is so "stiff", it pulls 180 degrees opposite each frame
+			m_shakeAngleCos = -m_shakeAngleCos;
+			m_shakeAngleSin = -m_shakeAngleSin;
+
+			recalcCamera = true;
+		}
+		else
+		{
+			m_shakeIntensity = 0.0f;
+			m_shakeOffset.x = 0.0f;
+			m_shakeOffset.y = 0.0f;
+			m_shakeKick = FALSE;
+		}
+	}
+
+	//Process New C3 Camera Shaker system
+	if (CameraShakerSystem.IsCameraShaking())
+	{
+		recalcCamera = true;
+	}
+
+	/*
+	 * In order to have the camera follow the terrain in a non-dizzying way, we will have a
+	 * "desired height" value that the user sets.  While scrolling, the actual height (set by
+	 * zoom) will not get updated unless we are scrolling uphill and our view either goes
+	 * underground or higher than the max allowed height.  When the camera is at rest (not
+	 * scrolling), the zoom will move toward matching the desired height.
+	 */
+	//
+	// While a wheel zoom is held on the cursor, the ground height is the one under the camera when
+	// the wheel turned.  Read afresh, it closed a loop: the settle moved the zoom, holdZoomAnchor
+	// moved the camera to keep the cursor's ground still, the camera stood over other ground, the
+	// highest of the five samples jumped, and the settle went the other way.  Zoomed in on uneven
+	// ground that never stopped, and the camera rocked forward and back.
+	//
+	// The isometric camera holds its height over the view's ground level instead, for the reason
+	// IsometricFrameFit gives: following the hills made the picture grow and shrink under the pan.
+	//
+	if (wantsIsometric())
+		m_terrainHeightUnderCamera = m_groundLevel;
+	else
+		m_terrainHeightUnderCamera = m_zoomAnchorValid ? m_zoomAnchorTerrainHeight : getHeightAroundPos(m_pos.x, m_pos.y);
+	m_currentHeightAboveGround = m_cameraOffset.z * m_zoom - m_terrainHeightUnderCamera;
+	const Real zoomBeforeSettle = m_zoom;
+	//
+	// The settle below is an exponential approach tuned for one 30Hz step. Gating it on
+	// stepTime made the zoom crawl in visible 30Hz jumps on a faster display; run it every
+	// render frame instead and convert m_cameraAdjustSpeed into the equivalent rate for the
+	// time this frame actually took, so the zoom is smooth and its speed stays the same.
+	//
+	// (G297) in fractions of a millisecond, for the moment the picture is seen
+	const double zoomClockNow = cameraClockExact( this );
+	Real zoomSteps = (Real)((zoomClockNow - s_zoomClockMs) / (double)CAMERA_STEP_MSEC);
+	s_zoomClockMs = zoomClockNow;
+	// first frame ever, or a hitch: take one plain step.  A recorded picture's second draw, a
+	// -directorrecord pane, is no time at all and takes none
+	if ((zoomSteps <= 0.0f && !pictureClock) || zoomSteps > 10.0f)
+		zoomSteps = 1.0f;
+	Real cameraAdjustSpeed = 1.0f - (Real)pow(1.0f - TheGlobalData->m_cameraAdjustSpeed, zoomSteps);
+	// The director asks for a slower settle: at CameraAdjustSpeed's third of a second every ridge
+	// the five height samples crossed during a glide stepped the picture in and out.
+	if (m_heightSettleSeconds > 0.0f)
+		cameraAdjustSpeed = 1.0f - expf(-zoomSteps * CAMERA_STEP_MSEC / (1000.0f * m_heightSettleSeconds));
+	if (TheTerrainLogic && TheGlobalData && TheInGameUI && m_okToAdjustHeight && !TheGameLogic->isGamePaused())
+	{
+		Real desiredHeight = (m_terrainHeightUnderCamera + m_heightAboveGround);
+		Real desiredZoom = desiredHeight / m_cameraOffset.z;
+  	// TheSuperHackers @bugfix Watching a replay pinned the height to whatever the camera happened
+  	// to be at, so the camera stopped following the terrain under it for the whole playback.
+  	if (didScriptedMovement)
+  	{
+  		// if we are in a scripted camera movement, take its height above ground as our desired height.
+  		m_heightAboveGround = m_currentHeightAboveGround;
+			//DEBUG_LOG(("Frame %d: height above ground: %g %g %g %g\n", TheGameLogic->getFrame(), m_heightAboveGround,
+			//	m_cameraOffset.z, m_zoom, m_terrainHeightUnderCamera));
+  	}
+		if (TheInGameUI->isScrolling())
+		{
+			// if scrolling, only adjust if we're too close or too far
+			if (m_scrollAmount.length() < m_scrollAmountCutoff || (m_currentHeightAboveGround < m_minHeightAboveGround) || (TheGlobalData->m_enforceMaxCameraHeight && m_currentHeightAboveGround > m_maxHeightAboveGround * ZOOM_OUT_LIMIT_FACTOR))
+			{
+				Real zoomAdj = (desiredZoom - m_zoom)*cameraAdjustSpeed;
+				if (fabs(zoomAdj) >= 0.0001)	// only do positive
+				{
+					m_zoom += zoomAdj;
+					recalcCamera = true;
+				}
+				m_scrollWheelHeight = 0.0f;
+			}
+			else if (m_scrollWheelHeight != 0.0f)
+			{
+				// the wheel still moves the camera while it pans; the terrain under it does not
+				Real heightAdj = m_scrollWheelHeight*cameraAdjustSpeed;
+				if (fabs(heightAdj) < 0.01f)
+					heightAdj = m_scrollWheelHeight;
+				m_scrollWheelHeight -= heightAdj;
+				m_zoom += heightAdj / m_cameraOffset.z;
+				recalcCamera = true;
+			}
+		}
+		else
+		{
+			m_scrollWheelHeight = 0.0f;
+			// we're not scrolling; settle toward desired height above ground
+			Real zoomAdj = (m_zoom - desiredZoom)*cameraAdjustSpeed;
+			Real zoomAdjAbs = fabs(zoomAdj);
+			if (zoomAdjAbs >= 0.0001 && !didScriptedMovement)
+			{
+				//DEBUG_LOG(("W3DView::update() - m_zoom=%g, desiredHeight=%g\n", m_zoom, desiredZoom));
+				m_zoom -= zoomAdj;
+				recalcCamera = true;
+			}
+		}
+	}
+	if (m_zoomAnchorValid)
+		holdZoomAnchor( m_zoom != zoomBeforeSettle && !didScriptedMovement );
+
+	// (G30) the menu's camera: while the player has the view, the shell map's tour flies on underneath, a
+	// frame of its moves as the code above flies a view's.  A match that took the screen ends it.
+	if (m_menuCamera != MENU_CAMERA_TOUR && (TheGameLogic == NULL || !TheGameLogic->isInShellGame()))
+		dropMenuCamera();
+	if (m_menuCamera == MENU_CAMERA_PLAYER && m_tourCameraDepth == 0)
+		stepTourUnderneath( scriptedElapsedMs, scriptedStepTime, cameraAdjustSpeed );
+	// (G75) the tour on the map's smooth curves: worked out for this picture, the pose the view is built from
+	const Bool onTour = m_menuCamera != MENU_CAMERA_PLAYER && m_tourCameraDepth == 0 && (View *)this == TheTacticalView && tourCurveOwnsCamera();
+	if (onTour)
+	{
+		applyTourCurve();
+		recalcCamera = true;
+	}
+
+	if (TheScriptEngine->isTimeFast()) {
+		return; // don't draw - makes it faster :) jba.
+	}
+	
+	// (gth) C&C3 if m_isCameraSlaved then force the camera to update each frame
+	// (G30) and the menu's camera every frame: one of the tour's calls between two frames may have aimed
+	// m_3DCamera with the tour's pose, and the way back is a new picture every frame
+	if ((recalcCamera) || (m_isCameraSlaved) || wantsIsometric() != m_isometricApplied || m_menuCamera != MENU_CAMERA_TOUR || s_city.lens) {
+		restoreLens();		// (G395)
+		setCameraTransform();
+		if (onTour)
+			applyCityCamera();
+		else if ((View *)this == TheTacticalView)
+			s_city.on = FALSE;
+		if (m_menuCamera == MENU_CAMERA_RETURNING)
+			glideBackToTour();
+	}
+	m_recalcCamera = false;
+
+
+#ifdef DO_SEISMIC_SIMULATIONS
+  // Give the terrain a chance to refresh animaing (Seismic) regions, if any.
+  TheTerrainVisual->updateSeismicSimulations();
+#endif
+  
+	Region3D axisAlignedRegion;
+	getAxisAlignedViewRegion(axisAlignedRegion);
+
+	// render all of the visible Drawables
+	/// @todo this needs to use a real region partition or something
+	if (drawsDrawables())
+	{
+		mmNoteMainViewDrew( this, axisAlignedRegion );
+		Drawable::beginDraws();
+		if ((TheDrawingAsBefore & DRAWING_AS_BEFORE_POOLED) != 0)
+			TheGameClient->iterateDrawablesInRegion( &axisAlignedRegion, drawDrawable, this );
+		else
+		{	// (G288)
+			s_drawingFor = this;
+			TheGameClient->iterateDrawablesAsked( &axisAlignedRegion, drawDrawable, this, drawDrawableOnPool );
+			s_drawingFor = NULL;
+		}
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Find region which contains all drawables in 3D space. */
+//-------------------------------------------------------------------------------------------------
+void W3DView::getAxisAlignedViewRegion(Region3D &axisAlignedRegion)
+{
+	//
+	// get the 4 points in 3D space of the 4 corners of the view, we will use a z = 0.0f
+	// value so that we can get everything ... even stuff below the terrain
+	//
+	/* (G93b, 2026-12-19: zoomed in on Hotstepper the 3D cards over the factories and the health bars of what
+		 stood on high ground were gone, and came back zoomed out) Height 0 was the ground on EA's maps, a few dozen
+		 units high.  A tall map's plateaus stand hundreds of units up, and the near edge of the view seen at height 0
+		 lies well past the near edge seen on a plateau, so whatever stood on high ground in the lower part of the
+		 screen was outside the region the drawables' passes walk (their draw and the bars, ranks and cards over them).
+		 The corners now go on the lowest ground (or 0, whichever is lower) and on the highest ground and what flies
+		 over it, kept under the camera, and the region holds both. */
+	/* (G395) A camera down in a street looks level: the lines through the picture's corners meet no ground, or some behind it.  What it can show
+		 lies in the wedge they open over the map. */
+	if( s_city.on && (View *)this == TheTacticalView )
+	{
+		const Real FAR_ENOUGH = 6000.0f;
+		const Vector3 eye = m_3DCamera->Get_Position();
+		axisAlignedRegion.lo.set( eye.X, eye.Y, -999999.0f );
+		axisAlignedRegion.hi.set( eye.X, eye.Y, 999999.0f );
+		for( Int i = 0; i < 9; ++i )
+		{
+			Vector3 ray = viewDirectionThrough( *m_3DCamera, (Real)( i % 3 - 1 ), (Real)( i / 3 - 1 ) );
+			ray.Z = 0.0f;
+			const Real length = ray.Length();
+			if( length < 0.001f )
+				continue;
+			const Real x = eye.X + ray.X * FAR_ENOUGH / length, y = eye.Y + ray.Y * FAR_ENOUGH / length;
+			axisAlignedRegion.lo.x = minf( axisAlignedRegion.lo.x, x );
+			axisAlignedRegion.lo.y = minf( axisAlignedRegion.lo.y, y );
+			axisAlignedRegion.hi.x = maxf( axisAlignedRegion.hi.x, x );
+			axisAlignedRegion.hi.y = maxf( axisAlignedRegion.hi.y, y );
+		}
+		axisAlignedRegion.lo.x -= DRAWABLE_OVERSCAN + 60.0f;
+		axisAlignedRegion.lo.y -= DRAWABLE_OVERSCAN + 60.0f;
+		axisAlignedRegion.hi.x += DRAWABLE_OVERSCAN + 60.0f;
+		axisAlignedRegion.hi.y += DRAWABLE_OVERSCAN + 60.0f;
+		return;
+	}
+	Real lowZ = 0.0f;
+	Real highZ = 0.0f;
+	if( TheTerrainRenderObject )
+	{
+		if( TheTerrainRenderObject->getMinHeight() < lowZ )
+			lowZ = TheTerrainRenderObject->getMinHeight();
+		const Real FLYING_OVER_THE_HIGHEST_GROUND = 400.0f;
+		highZ = TheTerrainRenderObject->getMaxHeight() + FLYING_OVER_THE_HIGHEST_GROUND;
+		if( m_3DCamera )
+		{
+			const Real cameraZ = m_3DCamera->Get_Position().Z;
+			if( highZ > cameraZ - 10.0f )
+				highZ = cameraZ - 10.0f;
+		}
+		if( highZ < lowZ )
+			highZ = lowZ;
+	}
+	Coord3D box[ 8 ];
+	getScreenCornerWorldPointsAtZ( &box[ 0 ], &box[ 1 ], &box[ 2 ], &box[ 3 ], lowZ );
+	getScreenCornerWorldPointsAtZ( &box[ 4 ], &box[ 5 ], &box[ 6 ], &box[ 7 ], highZ );
+	Int corners = 8;
+	for( Int i = 0; i < 8; i++ )
+	{
+		// a corner ray that runs level with a plane gives no point; the plane at 0 is EA's own
+		if( !_finite( box[ i ].x ) || !_finite( box[ i ].y ) )
+		{
+			getScreenCornerWorldPointsAtZ( &box[ 0 ], &box[ 1 ], &box[ 2 ], &box[ 3 ], 0.0f );
+			corners = 4;
+			break;
+		}
+	}
+
+	//
+	// take those 4 corners projected into the world and create an axis aligned bounding
+	// box, we will use this box to iterate the drawables in 3D space
+	//
+	axisAlignedRegion.lo = box[ 0 ];
+	axisAlignedRegion.hi = box[ 0 ];
+	for( Int i = 0; i < corners; i++ )
+	{
+
+		if( box[ i ].x < axisAlignedRegion.lo.x )
+			axisAlignedRegion.lo.x = box[ i ].x;
+		if( box[ i ].y < axisAlignedRegion.lo.y )
+			axisAlignedRegion.lo.y = box[ i ].y;
+		if( box[ i ].x > axisAlignedRegion.hi.x )
+		  axisAlignedRegion.hi.x = box[ i ].x;
+		if( box[ i ].y > axisAlignedRegion.hi.y )
+		  axisAlignedRegion.hi.y = box[ i ].y;
+
+	}  // end for i
+
+	// low and high regions will be based of the extent of the map
+	Region3D mapExtent;
+	Real safeValue = 999999;
+	TheTerrainLogic->getExtent( &mapExtent );
+	axisAlignedRegion.lo.z = mapExtent.lo.z - safeValue;
+	axisAlignedRegion.hi.z = mapExtent.hi.z + safeValue;
+
+	// we want to overscan a little bit so that we get objects that are partially offscreen
+	axisAlignedRegion.lo.x -= (DRAWABLE_OVERSCAN + m_guardBandBias.x);
+	axisAlignedRegion.lo.y -= (DRAWABLE_OVERSCAN + m_guardBandBias.y + 60.0f );
+	axisAlignedRegion.hi.x += (DRAWABLE_OVERSCAN + m_guardBandBias.x);
+	axisAlignedRegion.hi.y += (DRAWABLE_OVERSCAN + m_guardBandBias.y);
+
+}
+
+// ------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------
+void W3DView::setFadeParameters(Int fadeFrames, Int direction)
+{
+	ScreenBWFilter::setFadeParameters(fadeFrames, direction);
+	ScreenCrossFadeFilter::setFadeParameters(fadeFrames,direction);
+}
+
+void W3DView::set3DWireFrameMode(Bool enable)
+{
+	m_nextWireFrameEnabled = enable;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Sets the view filter mode. */
+//-------------------------------------------------------------------------------------------------
+void W3DView::setViewFilterPos(const Coord3D *pos)
+{
+	ScreenMotionBlurFilter::setZoomToPos(pos);
+}
+//-------------------------------------------------------------------------------------------------
+/** Sets the view filter mode. */
+//-------------------------------------------------------------------------------------------------
+Bool W3DView::setViewFilterMode(enum FilterModes filterMode)
+{
+	FilterModes oldMode = m_viewFilterMode;	//save previous mode in case setup fails.
+
+	m_viewFilterMode = filterMode;
+	if (m_viewFilterMode != FM_NULL_MODE && 
+		m_viewFilter != FT_NULL_FILTER) {
+		if (!W3DShaderManager::filterSetup(m_viewFilter, m_viewFilterMode))
+		{	//setup failed so restore previous mode.
+			m_viewFilterMode = oldMode;
+			return FALSE;
+		}
+	}
+	return TRUE;
+}
+//-------------------------------------------------------------------------------------------------
+/** Sets the view filter. */
+//-------------------------------------------------------------------------------------------------
+Bool W3DView::setViewFilter(enum FilterTypes filter)
+{
+	LOGIC_CENSUS( CENSUS_TACTICALVIEW );
+	FilterTypes oldFilter = m_viewFilter;	//save previous filter in case setup fails.
+
+	m_viewFilter = filter;
+	if (m_viewFilterMode != FM_NULL_MODE && 
+		m_viewFilter != FT_NULL_FILTER) {
+		if (!W3DShaderManager::filterSetup(m_viewFilter, m_viewFilterMode))
+		{	//setup failed so restore previous mode.
+			m_viewFilter = oldFilter;
+			return FALSE;
+		};
+	}
+	return TRUE;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Calculates how many pixels we scrolled since last frame for motion blur calculations. */
+//-------------------------------------------------------------------------------------------------
+void W3DView::calcDeltaScroll(Coord2D &screenDelta)
+{
+	screenDelta.x = 0;
+	screenDelta.y = 0;
+	Vector3 prevPos(m_previousLookAtPosition.x,m_previousLookAtPosition.y, m_groundLevel);
+	Vector3 prevScreen;
+	if (m_3DCamera->Project( prevScreen, prevPos ) != CameraClass::INSIDE_FRUSTUM)
+	{
+		return;
+	}
+	Vector3 pos(m_pos.x,m_pos.y, m_groundLevel);
+	Vector3 screen;
+	if (m_3DCamera->Project( screen, pos ) != CameraClass::INSIDE_FRUSTUM)
+	{
+		return;
+	}
+	screenDelta.x = screen.X-prevScreen.X;
+	screenDelta.y = screen.Y-prevScreen.Y;
+}
+
+
+//-------------------------------------------------------------------------------------------------
+/** One world-space segment, projected and clipped to the screen. The AI path overlay above spells
+	* this out by hand; the lane overlay below draws hundreds of segments a frame and wants it once. */
+//-------------------------------------------------------------------------------------------------
+static void drawWorldLine( View *view, IRegion2D *clipRegion, const Coord3D *a, const Coord3D *b,
+													 UnsignedInt color )
+{
+	ICoord2D start, end, clipStart, clipEnd;
+	Bool onScreenA = view->worldToScreen( a, &start );
+	Bool onScreenB = view->worldToScreen( b, &end );
+	if( !onScreenA && !onScreenB )
+		return;
+
+	if( ClipLine2D( &start, &end, &clipStart, &clipEnd, clipRegion ) )
+		TheDisplay->drawLine( clipStart.x, clipStart.y, clipEnd.x, clipEnd.y, 1.0f, color );
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Draw member for the W3D window, this will literally draw the window
+  * for this view */
+//-------------------------------------------------------------------------------------------------
+void W3DView::drawView( void )
+{
+	DRAW();
+}
+
+DECLARE_PERF_TIMER(W3DView_drawView)
+
+#ifdef DEBUG_LOGGING
+extern Real ThePostChainMS;
+extern Real TheIconDrawMS;
+static Real viewElapsedMS( const Int64 &from, const Int64 &to )
+{
+	Int64 freq;
+	freq = Clock_Ticks_Per_Second();
+	if( freq < 1 )
+		return 0.0f;
+	return (Real)((double)(to - from) * 1000.0 / (double)freq);
+}
+#endif
+
+//-------------------------------------------------------------------------------------------------
+/** LOGIC-THREAD.md phase 3.  The post draw over the finished world - health bars, ranks, ammo, the
+	* capture clock, captions, group numbers - asks each object what to show, so it runs here, at the
+	* sync point before the render, and records what it draws; draw replays it where it always went.
+	* The view's camera is the one updateViews left, which the render draws with. */
+//-------------------------------------------------------------------------------------------------
+void W3DView::recordPostDraw( void )
+{
+	// a view filter draws the camera's locked object on its own, over the filtered scene (draw)
+	const Object *cameraLockObj = getCameraLock() != INVALID_ID ? TheGameLogic->findObjectByID( getCameraLock() ) : NULL;
+	m_cameraLockDrawForDraw = cameraLockObj ? cameraLockObj->getDrawable() : NULL;
+
+	Region3D axisAlignedRegion;
+	getAxisAlignedViewRegion(axisAlignedRegion);
+
+	TheGameClient->resetRenderedObjectCount();
+	// the post draw is where health bars are drawn, and each one records where it landed
+	TheGameClient->clearHealthBarPickRegions();
+#ifdef DEBUG_LOGGING
+	Int64 tIconStart = Clock_Ticks();
+#endif
+	TheDisplay->beginRecording( &m_postDraw, &m_postDrawLate );
+	// (G182) what wears nothing is passed over (Drawable::mayHaveIcons); with one of these on, everything is looked at
+	static UnsignedInt s_pictures = 0;
+	{	// (G274) the helpers ask the camera where things are on the screen: whatever it still has to work out, it works out here
+		Coord3D place;
+		ICoord2D at;
+		getPosition( &place );
+		worldToScreenTriReturn( &place, &at );
+	}
+	const Bool lookAtAll = CinemaDirector_hidesHud() || TheGlobalData->m_showTerrainNormals || getFXPitch() < 0.0f;
+	s_poolRecords = !lookAtAll && ( TheDrawingAsBefore2 & DRAWING2_AS_BEFORE_ICONS ) == 0;		// (G451)
+	if( s_poolRecords )
+	{
+		const Int room = TheGameClient->roomForAsked();
+		if( s_poolIcons.size() < (size_t)room )
+			s_poolIcons.resize( room );
+		if( s_poolCalls.size() < (size_t)( room / GameClient::ASKED_A_CLAIM + 1 ) )
+			s_poolCalls.resize( room / GameClient::ASKED_A_CLAIM + 1 );
+		// what these make ready the first time, or for this frame, is made here
+		if( TheTerrainLogic )
+			(void)TheTerrainLogic->isUnderwater( 0.0f, 0.0f );
+		if( ThePlayerList )
+			(void)clientPlayerColor( ThePlayerList->getNeutralPlayer() );
+	}
+	if( lookAtAll )
+		TheGameClient->iterateDrawablesInRegion( &axisAlignedRegion, drawablePostDraw, this );
+	else if( ( ++s_pictures & 63 ) == 0 )
+	{
+		s_askedCalls = &m_postDraw;
+		TheGameClient->iterateDrawablesInRegion( &axisAlignedRegion, drawablePostDrawChecked, this );
+		s_askedCalls = NULL;
+		if( ( s_pictures & 2047 ) == 0 )
+		{
+			DEBUG_LOG(( "ICONS ASKED frame %u: of %u in view a picture %u may wear something, %u do; %u were wrongly passed over\n", TheGameLogic->getFrame(),
+				s_askedAll / 32, s_askedYes / 32, s_askedDrawn / 32, s_askedWrong ));
+			const UnsignedInt *w = s_askedWhy, *d = s_askedWhyDrawn;
+			DEBUG_LOG(( "ICONS ASKED for: a kept string %u (%u drew), a kept picture %u (%u), selected or being built %u (%u), the player's own %u (%u), sticky bomb %u (%u), a dock's cash %u (%u), a factory's work %u (%u), a plane's line %u (%u), hurt %u (%u), healing %u (%u), disabled or bonus %u (%u), seats %u (%u), rank %u (%u), a capture %u (%u) in 32 pictures\n",
+				w[1], d[1], w[2], d[2], w[3], d[3], w[4], d[4], w[5], d[5], w[6], d[6], w[7], d[7], w[8], d[8], w[9], d[9], w[10], d[10], w[11], d[11], w[12], d[12], w[13], d[13], w[14], d[14] ));
+			DEBUG_LOG(( "ICONS ASKED: since the last such line the pool recorded what %u drawables wear and left %u it had begun with to the main thread\n",
+				s_poolTried.exchange( 0 ), s_poolRefused.exchange( 0 ) ));
+			s_askedAll = s_askedYes = s_askedDrawn = s_askedWrong = 0;
+			memset( s_askedWhy, 0, sizeof( s_askedWhy ) );
+			memset( s_askedWhyDrawn, 0, sizeof( s_askedWhyDrawn ) );
+		}
+	}
+	else
+		TheGameClient->incrementRenderedObjectCount( TheGameClient->iterateDrawablesAsked( &axisAlignedRegion, drawablePostDraw, this, askPostDraw,
+			s_poolRecords ? takePoolIcons : NULL ) );
+	TheGameClient->flushTextBearingDrawables();
+	TheDisplay->endRecording();
+
+	// a picture drawn again beside the tick (phase 4) moves this list with its camera, by how far
+	// the ground under the camera moved on the screen
+	getPosition( &m_postDrawAnchor );
+	m_postDrawAnchor.z = cameraGroundHeight( m_postDrawAnchor.x, m_postDrawAnchor.y );
+	m_postDrawAnchorProjected = worldToScreenTriReturn( &m_postDrawAnchor, &m_postDrawAnchorAt ) != WTS_INVALID;
+	m_postDrawAnchorDepth = postDrawAnchorDepth();		// (G297)
+#ifdef DEBUG_LOGGING
+	TheIconDrawMS = viewElapsedMS( tIconStart, Clock_Ticks() );
+#endif
+}
+
+/// (G377) what the scene does while it waits for the plan of its units: see Display::layAhead
+void W3DView::layPostDrawAhead( void *view )
+{
+	W3DView *const it = (W3DView *)view;
+	Real scale = 1.0f;
+	const ICoord2D shift = it->overlayShift( &scale );
+	it->m_postDrawLaid = TheDisplay->layAhead( it->m_postDraw, it->m_postDrawLate, shift.x, shift.y, scale );
+	W3DInGameUI *const interface2D = static_cast<W3DInGameUI *>( TheInGameUI );
+	interface2D->dropOverWorldAhead();		// it went with the last one's
+	if( it->m_postDrawLaid && it == TheTacticalView && ( TheDrawingAsBefore & DRAWING_AS_BEFORE_2D ) == 0 && ( TheDrawingAsBefore2 & DRAWING2_AS_BEFORE_OVER_WORLD ) == 0 )
+		interface2D->layOverWorldAhead( shift, scale );		// (G414)
+	if( it->m_postDrawLaid )
+		TheDisplay->joinAhead();		// (G416)
+}
+
+/* LOGIC-THREAD.md phase 3, step 3b: the locked drawable is left out of a filtered scene and drawn alone
+	 over it by hiding its render objects.  It used to go through Drawable::setDrawableHidden, which writes
+	 a field the tick writes beside the render and deselected the unit for the frame; shown again, the
+	 render objects take the drawable's own look. */
+static void hideLockedDrawable( Drawable *draw, Bool hide )
+{
+	for( DrawModule **dm = draw->getDrawModulesNonDirty(); *dm; ++dm )
+	{
+		ObjectDrawInterface *di = (*dm)->getObjectDrawInterface();
+		if( di )
+			di->setHidden( hide );
+	}
+}
+
+void W3DView::draw( void )
+{
+	USE_PERF_TIMER(W3DView_drawView)
+	Bool skipRender = false;
+	Bool doExtraRender = false;
+	CustomScenePassModes customScenePassMode  = SCENE_PASS_DEFAULT;
+	Bool preRenderResult = false;
+
+	if (m_viewFilterMode && 
+			m_viewFilter > FT_NULL_FILTER && 
+			m_viewFilter < FT_MAX)
+	{	
+		// Most likely will redirect rendering to a texture.
+		preRenderResult=W3DShaderManager::filterPreRender(m_viewFilter, skipRender, customScenePassMode);
+		if (!skipRender && m_cameraLockDrawForDraw)
+			hideLockedDrawable( m_cameraLockDrawForDraw, TRUE );
+	}
+
+	static_cast<W3DInGameUI *>( TheInGameUI )->dropOverWorldAhead();		// (G414) what an earlier picture laid by and never drew
+	if (!skipRender) 
+	{
+		// Render 3D scene from our camera
+		W3DDisplay::m_3DScene->setCustomPassMode(customScenePassMode);
+		if (m_isWireFrameEnabled)
+			W3DDisplay::m_3DScene->Set_Extra_Pass_Polygon_Mode(SceneClass::EXTRA_PASS_CLEAR_LINE);
+		if( TheBatchedPostDraw && !m_postDraw.empty()
+				&& ( TheDrawingAsBefore2 & ( DRAWING2_AS_BEFORE_JOINED | DRAWING2_AS_BEFORE_MEANWHILE ) ) == 0 )
+			W3DDisplay::m_3DScene->setMeanwhile( layPostDrawAhead, this );		// (G377)
+		W3DDisplay::m_3DScene->doRender( m_3DCamera );
+		W3DDisplay::m_3DScene->setMeanwhile( NULL, NULL );
+		W3DDisplay::m_3DScene->Set_Extra_Pass_Polygon_Mode(SceneClass::EXTRA_PASS_DISABLE);
+		m_isWireFrameEnabled = m_nextWireFrameEnabled;
+	}
+
+	if (m_viewFilterMode && 
+			m_viewFilter > FT_NULL_FILTER && 
+			m_viewFilter < FT_MAX)
+	{	
+		Coord2D deltaScroll;
+		calcDeltaScroll(deltaScroll);
+		Bool continueTheEffect = false;
+		if (preRenderResult)	//if prerender passed, do the post render.
+			continueTheEffect = W3DShaderManager::filterPostRender(m_viewFilter, m_viewFilterMode, deltaScroll,doExtraRender);
+
+		//
+		// A filter that took the scene into a texture and then failed to put it back leaves the
+		// world black under a live UI - the smudge/bloom filter runs on any frame with heat haze
+		// in it, so this is a frame the player sees, not a corner case. Name the filter, rate
+		// limited, so the log says what the eyes only saw.
+		//
+		if (preRenderResult && !continueTheEffect && !skipRender)
+		{
+			static UnsignedInt lastFilterComplaintMs = 0;
+			const UnsignedInt nowMs = Clock_Milliseconds();
+			if (lastFilterComplaintMs == 0 || nowMs - lastFilterComplaintMs >= 1000)
+			{
+				lastFilterComplaintMs = nowMs;
+				DEBUG_LOG(("ViewFilter %d mode %d: postRender failed, the scene may not have reached the screen\n",
+									 (Int)m_viewFilter, (Int)m_viewFilterMode));
+			}
+		}
+		if (!skipRender && m_cameraLockDrawForDraw)
+		{
+			{
+				Drawable *drawable = m_cameraLockDrawForDraw;
+				hideLockedDrawable( drawable, drawable->isDrawableEffectivelyHidden() );
+				RenderInfoClass rinfo(*m_3DCamera);
+				// Apply the camera and viewport (including depth range)
+				m_3DCamera->Apply();
+				TheDX8MeshRenderer.Set_Camera(&rinfo.Camera);
+				W3DDisplay::m_3DScene->renderSpecificDrawables(rinfo, 1, &drawable);
+				WW3D::Flush(rinfo);
+			}
+		}
+		if (!continueTheEffect) 
+		{
+			// shut it down.
+			m_viewFilter = FT_VIEW_DEFAULT;
+			m_viewFilterMode = FM_VIEW_DEFAULT;
+		}
+	}
+
+	//Some effects require that we render a modified version of the scene into a texture but also require
+	//an unaltered version in the framebuffer.  So we re-render again into framebuffer after texture rendering
+	//was turned off by filterPostRender().
+	if (doExtraRender)
+	{
+		//Reset to normal scene rendering.
+		//The pass that rendered into a texture may have left the z-buffer in a weird state
+		//so clear it before rendering normal scene.
+		///@todo: Don't clear z-buffer unless shader uses z-bias or anything else that would cause <= z to fail on normal render.
+		DX8Wrapper::Clear(false, true, Vector3(0.0f,0.0f,0.0f), TheWaterTransparency->m_minWaterOpacity);	// Clear z but not color
+		W3DDisplay::m_3DScene->setCustomPassMode(SCENE_PASS_DEFAULT);
+		W3DDisplay::m_3DScene->doRender( m_3DCamera );
+		Coord2D deltaScroll;
+		W3DShaderManager::filterPostRender(m_viewFilter, m_viewFilterMode, deltaScroll, doExtraRender);
+	}
+
+	if( TheGlobalData->m_debugAI )
+	{
+		if (TheAI->pathfinder()->getDebugPath())
+		{
+			// setup screen clipping region
+			IRegion2D clipRegion;
+			clipRegion.lo.x = 0;
+			clipRegion.lo.y = 0;
+			clipRegion.hi.x = getWidth();
+			clipRegion.hi.y = getHeight();
+
+			UnsignedInt color = 0xFFFFFF00;  //0xAARRGGBB
+			ICoord2D start, end;
+			PathNode *prevNode = TheAI->pathfinder()->getDebugPath()->getFirstNode();
+
+			if (worldToScreen( prevNode->getPosition(), &start )) {
+				TheDisplay->drawLine( start.x-3, start.y-3, start.x+3, start.y-3, 1.0f, color );
+				TheDisplay->drawLine( start.x+3, start.y-3, start.x+3, start.y+3, 1.0f, color );
+				TheDisplay->drawLine( start.x+3, start.y+3, start.x-3, start.y+3, 1.0f, color );
+				TheDisplay->drawLine( start.x-3, start.y+3, start.x-3, start.y-3, 1.0f, color );
+			}
+			for( PathNode *node = prevNode->getNext(); node; node = node->getNext() )
+			{
+				Int k;
+				Coord3D s, e;
+				Coord3D delta;
+				s = *node->getPosition();
+				e = *prevNode->getPosition();
+				delta.x = e.x-s.x;
+				delta.y = e.y-s.y;
+				delta.z = e.z-s.z;
+				for (k = 0; k<10; k++) {
+					Real factor1 = (k)/10.0;
+					Real factor2 = (k+1)/10.0;
+					s = *node->getPosition();
+					e = *node->getPosition();
+					s.x += delta.x*factor1;
+					s.y += delta.y*factor1;
+					s.z += delta.z*factor1;
+					e.x += delta.x*factor2;
+					e.y += delta.y*factor2;
+					e.z += delta.z*factor2;
+					Bool onScreen1 = worldToScreen( &e, &end );
+					Bool onScreen2 = worldToScreen( &s, &start );
+					if (!onScreen1 && !onScreen2) {
+						continue; // neither point visible.
+					}
+					ICoord2D clipStart, clipEnd;
+
+					if( ClipLine2D( &start, &end, &clipStart, &clipEnd, &clipRegion ) ) {
+						TheDisplay->drawLine( clipStart.x, clipStart.y, clipEnd.x, clipEnd.y, 1.0f, color );
+					}
+				}
+				prevNode = node;
+				if (node->getNext()) {
+					if (worldToScreen( node->getPosition(), &start )) {
+ 						TheDisplay->drawLine( start.x-4, start.y, start.x+3, start.y, 1.0f, color );
+					}
+				}
+			}
+			if (prevNode && worldToScreen( prevNode->getPosition(), &start )) {
+ 				TheDisplay->drawLine( start.x-4, start.y, start.x+3, start.y, 1.0f, color );
+				TheDisplay->drawLine( start.x, start.y-4, start.x, start.y+3, 1.0f, color );
+			}
+			color = 0xFFFF0000;  //0xAARRGGBB
+			if (worldToScreen( TheAI->pathfinder()->getDebugPathPosition(), &start )) {
+				TheDisplay->drawLine( start.x-3, start.y, start.x+3, start.y, 1.0f, color );
+				TheDisplay->drawLine( start.x, start.y-3, start.x, start.y+3, 1.0f, color );
+			}
+		}
+
+	}  // end if, show debug AI
+
+	/* -showlanes: the band, drawn on the ground.
+
+		 Three things per moving unit, and the point of separating them is that two different failures
+		 look identical from the camera - a unit that was never handed a lane, and a unit that was
+		 handed one and then had it refused.
+
+		 blue     its route, so twenty units sent to the same place show whether they were even given
+						  twenty different routes;
+		 yellow   from the unit, sideways across its route, the lane it holds - length is how far off
+						  centre that lane sits, and the side is which side. No yellow means no lane;
+		 green    from the centre line of the route to the point the unit is actually steering at,
+						  which is the offset that survived the passability check and the taper. Yellow
+						  with no green is a lane that was measured and thrown away.
+
+		 It draws every unit on the map, not the selected ones: a group's shape is the thing being
+		 looked at and half a group is not a shape. Client-side only, and it reads nothing the logic
+		 does not already have - closestPointAndDir does no query and no caching. */
+	if( TheGlobalData->m_showLanes )
+	{
+		IRegion2D clipRegion;
+		clipRegion.lo.x = 0;
+		clipRegion.lo.y = 0;
+		clipRegion.hi.x = getWidth();
+		clipRegion.hi.y = getHeight();
+
+		for( Object *obj = TheGameLogic->getFirstObject(); obj; obj = obj->getNextObject() )
+		{
+			AIUpdateInterface *ai = obj->getAIUpdateInterface();
+			if( ai == NULL )
+				continue;
+
+			Path *path = ai->getPath();
+			if( path == NULL )
+				continue;
+
+			const Coord3D *unitPos = obj->getPosition();
+
+			// the route itself
+			PathNode *prevNode = path->getFirstNode();
+			for( PathNode *node = (prevNode ? prevNode->getNext() : NULL); node; node = node->getNext() )
+			{
+				drawWorldLine( this, &clipRegion, prevNode->getPosition(), node->getPosition(), 0xFF3060C0 );
+				prevNode = node;
+			}
+
+			Coord3D centre;
+			Coord2D dir;
+			if( !path->closestPointAndDir( *unitPos, &centre, &dir ) )
+				continue;
+
+			// the lane this unit holds, drawn sideways from the unit itself. 120 feet at the edge of
+			// the band, which is about a tank and a half - long enough to read at normal zoom.
+			if( ai->hasLaneFraction() )
+			{
+				Real off = (ai->getLaneFraction() - 0.5f) * 120.0f;
+				Coord3D tip = *unitPos;
+				tip.x += -dir.y * off;
+				tip.y +=  dir.x * off;
+				tip.z = TheTerrainLogic->getGroundHeight( tip.x, tip.y );
+				drawWorldLine( this, &clipRegion, unitPos, &tip, 0xFFFFFF00 );
+			}
+
+			// and the offset it actually kept
+			if( path->hasCachedPointOnPath() )
+			{
+				Coord3D steer;
+				path->peekCachedPointOnPath( steer );
+				drawWorldLine( this, &clipRegion, &centre, &steer, 0xFF00FF00 );
+
+				ICoord2D s;
+				if( worldToScreen( &steer, &s ) )
+				{
+					TheDisplay->drawLine( s.x-3, s.y, s.x+3, s.y, 1.0f, 0xFF00FF00 );
+					TheDisplay->drawLine( s.x, s.y-3, s.x, s.y+3, 1.0f, 0xFF00FF00 );
+				}
+			}
+		}
+	}  // end if, show lanes
+
+#if defined(_DEBUG) || defined(_INTERNAL)
+	if( TheGlobalData->m_debugCamera )
+	{
+		UnsignedInt c = 0xaaffffff;
+		Coord3D worldPos = *getPosition();
+		worldPos.z = TheTerrainLogic->getGroundHeight(worldPos.x, worldPos.y);
+
+		Coord3D p1, p2;
+		ICoord2D s1, s2;
+		p1 = worldPos;
+		p1.x += TERRAIN_SAMPLE_SIZE;
+		p1.y += TERRAIN_SAMPLE_SIZE;
+		p1.z = TheTerrainLogic->getGroundHeight(p1.x, p1.y);
+		p2 = worldPos;
+		p2.x += TERRAIN_SAMPLE_SIZE;
+		p2.y -= TERRAIN_SAMPLE_SIZE;
+		p2.z = TheTerrainLogic->getGroundHeight(p2.x, p2.y);
+		worldToScreen( &p1, &s1 );
+		worldToScreen( &p2, &s2 );
+		TheDisplay->drawLine(s1.x, s1.y, s2.x, s2.y, 1.0f, c);
+
+		p1 = worldPos;
+		p1.x += TERRAIN_SAMPLE_SIZE;
+		p1.y -= TERRAIN_SAMPLE_SIZE;
+		p1.z = TheTerrainLogic->getGroundHeight(p1.x, p1.y);
+		p2 = worldPos;
+		p2.x -= TERRAIN_SAMPLE_SIZE;
+		p2.y -= TERRAIN_SAMPLE_SIZE;
+		p2.z = TheTerrainLogic->getGroundHeight(p2.x, p2.y);
+		worldToScreen( &p1, &s1 );
+		worldToScreen( &p2, &s2 );
+		TheDisplay->drawLine(s1.x, s1.y, s2.x, s2.y, 1.0f, c);
+
+		p1 = worldPos;
+		p1.x -= TERRAIN_SAMPLE_SIZE;
+		p1.y -= TERRAIN_SAMPLE_SIZE;
+		p1.z = TheTerrainLogic->getGroundHeight(p1.x, p1.y);
+		p2 = worldPos;
+		p2.x -= TERRAIN_SAMPLE_SIZE;
+		p2.y += TERRAIN_SAMPLE_SIZE;
+		p2.z = TheTerrainLogic->getGroundHeight(p2.x, p2.y);
+		worldToScreen( &p1, &s1 );
+		worldToScreen( &p2, &s2 );
+		TheDisplay->drawLine(s1.x, s1.y, s2.x, s2.y, 1.0f, c);
+
+		p1 = worldPos;
+		p1.x -= TERRAIN_SAMPLE_SIZE;
+		p1.y += TERRAIN_SAMPLE_SIZE;
+		p1.z = TheTerrainLogic->getGroundHeight(p1.x, p1.y);
+		p2 = worldPos;
+		p2.x += TERRAIN_SAMPLE_SIZE;
+		p2.y += TERRAIN_SAMPLE_SIZE;
+		p2.z = TheTerrainLogic->getGroundHeight(p2.x, p2.y);
+		worldToScreen( &p1, &s1 );
+		worldToScreen( &p2, &s2 );
+		TheDisplay->drawLine(s1.x, s1.y, s2.x, s2.y, 1.0f, c);
+
+	}
+
+  if ( TheGlobalData->m_showAudioLocations )
+  {
+    // Draw audio radii for ALL drawables, not just those on screen
+    const Drawable * drawable = TheGameClient->getDrawableList();
+
+    while ( drawable != NULL )
+    {
+      drawAudioRadii( drawable );
+      drawable = drawable->getNextDrawable();
+    }
+  }
+#endif // DEBUG or INTERNAL
+
+	//
+	// The world is finished here and everything below this line is drawn over it: health bars,
+	// veterancy chevrons, unit names, the 2D scene.  So this is where -dx11post's chain runs, and
+	// the reason it is here rather than at the end of the frame is a health bar.  Its border is one
+	// pixel of dark blue and an edge filter cannot tell a one pixel line from the edge of something
+	// bigger: run FXAA over it and the border is blended into the fill at one end and into the
+	// grass at the other, which reads as a bar with a frayed edge.  The same argument moved it off
+	// the command bar first, where it was doubling the strokes of the font.
+	//
+	// Nothing happens here unless a chain was asked for, and only the first view of a frame runs it.
+#ifdef DEBUG_LOGGING
+	Int64 tPostChainStart, tPostChainEnd;
+	tPostChainStart = Clock_Ticks();
+#endif
+	updateScreenDistortions();
+	Direct3D11_Finish_Scene();
+#ifdef DEBUG_LOGGING
+	tPostChainEnd = Clock_Ticks();
+	ThePostChainMS = viewElapsedMS( tPostChainStart, tPostChainEnd );
+#endif
+
+	// the health bars and the rest of the post draw, recorded at the sync point by recordPostDraw.  A
+	// picture drawn again beside the tick has a camera that scrolled since, so the list moves with
+	// the ground under the camera.  ponytail: one shift for the whole screen, so on a scroll a bar
+	// near the camera or far from it is off by the perspective difference for one picture, and a
+	// rotation or zoom keeps the sync point's layout; recording world anchors per entry fixes both
+	if( m_postDrawLaid )		// (G377) put together already
+	{
+		m_postDrawLaid = FALSE;
+		Render2DClass::Open_Queue_Over_World();		// for the view it sets
+		Render2DClass::Close_Queue();
+		TheDisplay->drawAhead( m_postDraw );
+		W3DDisplay::m_2DScene->doRender( m_2DCamera );
+		return;
+	}
+	Real overlayScale = 1.0f;
+	const ICoord2D shift = overlayShift( &overlayScale );
+	// (Multi-Core 18) As one 2D batch: an aircraft's line to the ground and its ring were forty-odd
+	// lines each, every one a draw call of its own, and the bars and frames of a few hundred units
+	// as many again.  A batch only joins calls that draw with the same image and the same state, a
+	// string lets out what is waiting before it draws (W3DDisplayString::draw), and a draw call
+	// blends its triangles in the order they were added, so every pixel comes out as it did.
+	// (G373) and through the interface's queue: one lock for all of it, and a run of the same texture wherever the order leaves one
+	const Bool queued = TheBatchedPostDraw && ( TheDrawingAsBefore2 & DRAWING2_AS_BEFORE_JOINED ) == 0;
+	if( TheBatchedPostDraw )
+		TheDisplay->beginBatch2D();
+	if( queued )
+		Render2DClass::Open_Queue_Over_World();
+	TheDisplay->replayShifted( m_postDraw, shift.x, shift.y, overlayScale );
+	if( TheBatchedPostDraw )
+		TheDisplay->endBatch2D();
+	if( queued )
+		Render2DClass::Close_Queue();
+
+	// Render 2D scene
+	W3DDisplay::m_2DScene->doRender( m_2DCamera );
+}
+
+// ------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------
+void W3DView::setCameraLock(ObjectID id)
+{		 
+	// If we're disabling camera movements, don't lock onto the object.
+	if (TheGlobalData->m_disableCameraMovement && id!=INVALID_ID) {
+		return;
+	}
+	View::setCameraLock(id);
+	m_doingScriptedCameraLock = FALSE;
+}
+
+// ------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------
+void W3DView::setSnapMode( CameraLockType lockType, Real lockDist )
+{
+	View::setSnapMode(lockType, lockDist);
+	m_doingScriptedCameraLock = TRUE;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Scroll the view by the given delta in SCREEN COORDINATES, this interface 
+	* assumes we will be scrolling along the X,Y plane */
+//-------------------------------------------------------------------------------------------------
+void W3DView::scrollBy( Coord2D *delta )
+{
+	// Sample every render tick, including zero movement. Measuring only nonzero scrolls
+	// includes all the idle time in the first move and produces a jump on every restart.
+	const Real scrollDtFactor = m_scrollClock.sample(PictureClock::milliseconds(), CAMERA_STEP_MSEC);		// (G297)
+	if (delta)
+		m_scrollAmount = *delta;
+
+	if( delta && (delta->x != 0 || delta->y != 0) )
+	{
+		const Real SCROLL_RESOLUTION = 250.0f;
+
+		Vector3 world, worldStart, worldEnd;
+		Vector2 screen, start, end;
+
+		screen.X = delta->x;
+		screen.Y = delta->y;
+													  
+		start.X = getWidth();
+		start.Y = getHeight();
+		Real aspect = getWidth()/getHeight();
+		end.X = start.X + delta->x * SCROLL_RESOLUTION;
+		end.Y = start.Y + delta->y * SCROLL_RESOLUTION*aspect;
+
+		m_3DCamera->Device_To_World_Space( start, &worldStart );
+		m_3DCamera->Device_To_World_Space( end, &worldEnd );
+
+		world.X = (worldEnd.X - worldStart.X) * scrollDtFactor;
+		world.Y = (worldEnd.Y - worldStart.Y) * scrollDtFactor;
+		world.Z = (worldEnd.Z - worldStart.Z) * scrollDtFactor;
+
+		// the step is measured on the view plane, which a 4 degree cone makes 13 times smaller
+		if (m_isometricApplied)
+		{
+			const Real coneScale = tan(perspectiveHorizontalFov(getWidth()) * 0.5f)
+				/ tan(m_3DCamera->Get_Horizontal_FOV() * 0.5f);
+			world.X *= coneScale;
+			world.Y *= coneScale;
+		}
+
+		// scroll by delta
+		Coord3D pos = *getPosition();
+		pos.x += world.X;
+		pos.y += world.Y;
+		//DEBUG_LOG(("Delta %.2f, %.2f\n", world.X, world.Z));
+		// no change to z
+		setPosition(&pos);
+
+		//m_cameraConstraintValid = false;	// pos change does NOT invalidate cam constraints
+
+		m_doingRotateCamera = false;
+		m_recalcCamera = true;
+
+	}  // end if
+
+}  // end scrollBy
+
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+void W3DView::forceRedraw()
+{
+	m_recalcCamera = true;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Rotate the view around the up axis to the given angle. */
+//-------------------------------------------------------------------------------------------------
+void W3DView::setAngle( Real angle )
+{
+	// Normalize to +-PI.
+	normAngle(angle);
+	// call our base class, we are adding functionality
+	View::setAngle( angle );
+
+
+	stopDoingScriptedCamera();
+	m_recalcCamera = true;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Rotate the view around the horizontal (X) axis to the given angle. */
+//-------------------------------------------------------------------------------------------------
+void W3DView::setPitch( Real angle )
+{
+	// call our base class, we are extending functionality
+	View::setPitch( angle );
+
+	// how close to the map edge the camera may come depends on the pitch - pitched up it sees
+	// further, so the same position shows more of the world past the border
+	m_cameraConstraintValid = false;
+
+
+	stopDoingScriptedCamera();
+	m_recalcCamera = true;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Set the view angle & pitch back to default */
+//-------------------------------------------------------------------------------------------------
+void W3DView::setAngleAndPitchToDefault( void )
+{ 
+	// call our base class, we are adding functionality
+	View::setAngleAndPitchToDefault();
+
+	this->m_FXPitch = 1.0;
+
+	m_recalcCamera = true;
+}
+
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+void W3DView::setDefaultView(Real pitch, Real angle, Real maxHeight)
+{
+	// MDC - we no longer want to rotate maps (design made all of them right to begin with)
+	//	m_defaultAngle = angle * M_PI/180.0f;
+	m_defaultPitchAngle = pitch;
+	m_maxHeightAboveGround = TheGlobalData->m_maxCameraHeight*maxHeight;
+	if (m_minHeightAboveGround > m_maxHeightAboveGround)
+		m_maxHeightAboveGround = m_minHeightAboveGround;
+}
+
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+void W3DView::setHeightAboveGround(Real z)
+{
+	const Real previousHeightAboveGround = m_heightAboveGround;
+	m_heightAboveGround = z;
+
+  // if our zoom is limited, we will stay within a predefined distance from the terrain
+	if( m_zoomLimited )
+	{
+
+		if (m_heightAboveGround < m_minHeightAboveGround)
+			m_heightAboveGround = m_minHeightAboveGround;
+
+		if (m_heightAboveGround > m_maxHeightAboveGround * ZOOM_OUT_LIMIT_FACTOR)
+			m_heightAboveGround = m_maxHeightAboveGround * ZOOM_OUT_LIMIT_FACTOR;
+
+	}  // end if
+
+	// A fast scroll does not settle the zoom on the terrain, so it would not move towards this height
+	// either; update() eases the wheel's part of it on its own until the scroll ends.
+	if (TheInGameUI->isScrolling())
+		m_scrollWheelHeight += m_heightAboveGround - previousHeightAboveGround;
+
+	stopDoingScriptedCamera();
+	m_cameraConstraintValid = false; // recalc it.
+	m_recalcCamera = true;
+}
+
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+// TheSuperHackers @bugfix setZoom is no longer clamped by a min and max zoom; the camera height is
+// clamped in setHeightAboveGround instead. A zoom clamp fought camera playback in a replay, where a
+// rise in the terrain under the camera could not raise the camera with it.
+void W3DView::setZoom(Real z)
+{
+	View::setZoom(z);
+	m_zoomAnchorValid = false;	// a saved view or a script set this zoom, not the wheel
+
+	stopDoingScriptedCamera();
+	m_cameraConstraintValid = false; // recalc it.
+	m_recalcCamera = true;
+}
+
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+void W3DView::setZoomToHeight( Real heightAboveGround )
+{
+	// terrain height + desired height offset == cameraOffset * actual zoom
+	// find best approximation of max terrain height we can see
+	Real terrainHeightMax = getHeightAroundPos(m_pos.x, m_pos.y);
+
+	Real desiredHeight = (terrainHeightMax + heightAboveGround);
+	Real desiredZoom = desiredHeight / m_cameraOffset.z;
+
+	//DEBUG_LOG(("W3DView::setZoomToHeight() Current zoom: %g  Desired zoom: %g\n", m_zoom, desiredZoom));
+
+	m_zoom = desiredZoom;
+	m_heightAboveGround = heightAboveGround;
+
+	stopDoingScriptedCamera();
+	m_cameraConstraintValid = false; // recalc it.
+	m_recalcCamera = true;
+}
+
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+Real W3DView::getZoomForHeight( Real heightAboveGround )
+{
+	return (getHeightAroundPos(m_pos.x, m_pos.y) + heightAboveGround) / m_cameraOffset.z;
+}
+
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+void W3DView::setZoomToDefault( void )
+{
+	// default zoom has to be max, otherwise players will just zoom to max always
+	setZoomToHeight( m_maxHeightAboveGround );
+}
+
+//-------------------------------------------------------------------------------------------------
+/** As far out as the wheel itself may go: the manual limit stretches the map's own maximum by
+ZOOM_OUT_LIMIT_FACTOR, and this is where a game opens when StartAtMaxZoom is on. */
+//-------------------------------------------------------------------------------------------------
+void W3DView::setZoomToMax( void )
+{
+	setZoomToHeight( m_zoomLimited ? m_maxHeightAboveGround * ZOOM_OUT_LIMIT_FACTOR
+														 : m_maxHeightAboveGround );
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Set the horizontal field of view angle */
+//-------------------------------------------------------------------------------------------------
+void W3DView::setFieldOfView( Real angle )
+{
+	View::setFieldOfView( angle );
+
+	// a wider field of view sees further past the map edge from the same place
+	m_cameraConstraintValid = false;
+
+#if defined(_DEBUG) || defined(_INTERNAL)
+	// this is only for testing, and recalculating the
+	// camera every frame is wasteful
+	m_recalcCamera = true;
+#endif
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Using the W3D camera translate the world coordinate to a screen coord.
+	Screen coordinates returned in absolute values relative to full display resolution.  
+  Returns if the point is on screen, off screen, or not transformable */
+//-------------------------------------------------------------------------------------------------
+View::WorldToScreenReturn W3DView::worldToScreenTriReturn( const Coord3D *w, ICoord2D *s )
+{
+	// sanity
+	if( w == NULL || s == NULL )
+    return WTS_INVALID;
+
+	if( m_3DCamera )
+	{
+		Vector3 world;
+		Vector3 screen;
+
+		world.Set( w->x, w->y, w->z );
+		enum CameraClass::ProjectionResType projection = m_3DCamera->Project( screen, world );
+		if (projection != CameraClass::INSIDE_FRUSTUM && projection!=CameraClass::OUTSIDE_FRUSTUM)
+		{
+			// Can't get a valid number if it's beyond the clip planes.  jba
+			s->x = 0;
+			s->y = 0;
+      return WTS_INVALID;
+		}
+
+		//
+		// note that the screen coord returned from the project W3D camera 
+		// gave us a screen coords that range from (-1,-1) bottom left to
+		// (1,1) top right ... we are turning that into (0,0) upper left
+		// coords now
+		//
+		W3DLogicalScreenToPixelScreen( screen.X, screen.Y,
+																	 &s->x, &s->y,
+																	 getWidth(), getHeight());
+		s->x += m_originX;	//convert viewport coordinates to full screen coordinates
+		s->y += m_originY;
+
+//		s->x = (getWidth()  * (screen.X + 1.0f)) / 2.0f;
+//		s->y = (getHeight() * (-screen.Y + 1.0f)) / 2.0f;
+		if (projection != CameraClass::INSIDE_FRUSTUM)
+		{
+      return WTS_OUTSIDE_FRUSTUM;
+		}
+
+    return WTS_INSIDE_FRUSTUM;
+
+	}  // end if
+
+  return WTS_INVALID;
+}  // end worldToScreenTriReturn
+
+//-------------------------------------------------------------------------------------------------
+/** (2026-11-30) See View::worldToScreenAtDepth.  The camera's own projection gives the point's
+	* place and its depth, in the -1 to 1 range the W3D camera works in; the device's depth is the same
+	* value taken to 0 to 1 (CameraClass::Get_D3D_Projection_Matrix moves the range exactly so) and then
+	* into the camera's z-buffer range, as its viewport does.  A world unit along the camera's own right
+	* is a world unit square to it, so the span is measured that way: a card standing square to the
+	* camera is exactly that many pixels a unit wide at any distance, and its whole face lies at the one
+	* depth, the camera's plane being parallel to it. */
+//-------------------------------------------------------------------------------------------------
+Bool W3DView::worldToScreenAtDepth( const Coord3D *w, ICoord2D *s, Real *depth, Real *pixelsPerUnit )
+{
+	if( w == NULL || s == NULL || depth == NULL || pixelsPerUnit == NULL || m_3DCamera == NULL )
+		return FALSE;
+
+	const Vector3 world( w->x, w->y, w->z );
+	Vector3 screen;
+	const CameraClass::ProjectionResType projection = m_3DCamera->Project( screen, world );
+	if( projection != CameraClass::INSIDE_FRUSTUM && projection != CameraClass::OUTSIDE_FRUSTUM )
+		return FALSE;
+
+	Vector3 across;
+	const Vector3 right = m_3DCamera->Get_Transform().Get_X_Vector();
+	const CameraClass::ProjectionResType acrossProjection = m_3DCamera->Project( across, world + right );
+	if( acrossProjection != CameraClass::INSIDE_FRUSTUM && acrossProjection != CameraClass::OUTSIDE_FRUSTUM )
+		return FALSE;
+
+	W3DLogicalScreenToPixelScreen( screen.X, screen.Y, &s->x, &s->y, getWidth(), getHeight() );
+	s->x += m_originX;
+	s->y += m_originY;
+
+	float zMin, zMax;
+	m_3DCamera->Get_Zbuffer_Range( zMin, zMax );
+	*depth = zMin + ( zMax - zMin ) * ( screen.Z + 1.0f ) * 0.5f;
+	*pixelsPerUnit = fabs( across.X - screen.X ) * 0.5f * (Real)getWidth();
+	return TRUE;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Using the W3D camera translate the screen coord to world coord */
+//-------------------------------------------------------------------------------------------------
+void W3DView::screenToWorld( const ICoord2D *s, Coord3D *w )
+{
+
+	// sanity
+	if( s == NULL || w == NULL )
+		return;
+
+	if( m_3DCamera )
+	{
+		DEBUG_CRASH(("implement me"));
+	}  // end if
+
+}  // end screenToWorld
+
+//-------------------------------------------------------------------------------------------------
+/** all the drawables in the view, that fall within the 2D screen region
+	* will call the callback function.  The number of drawables that passed
+	* the test are returned.
+	Screen coordinates assumed in absolute values relative to full display resolution. */
+//-------------------------------------------------------------------------------------------------
+Int W3DView::iterateDrawablesInRegion( IRegion2D *screenRegion,
+																			 Bool (*callback)( Drawable *draw, void *userData ),
+																			 void *userData )
+{
+	Bool inside = FALSE;
+	Int count = 0;
+	Drawable *draw;
+	Vector3 screen, world;
+	Coord3D pos;
+	Region2D normalizedRegion;
+
+	/** @todo we need to have partitions of which drawables are in the
+	view so we don't have to march through the whole list */
+
+	//
+	// to do this we are projecting the drawable centers onto the screen,
+	// the W3D camera->project method is used to do this and that method
+	// will return normalized screen coords from (-1,-1) bottom left to 
+	// (1,1) top right, normalize our screen region for comparison
+	//
+	/// @todo use fast int->real type casts here later
+
+	Bool regionIsPoint = FALSE;
+
+	if( screenRegion )
+	{
+		if (screenRegion->height() == 0 && screenRegion->width() == 0)
+		{
+			regionIsPoint = TRUE;
+		} 
+
+		normalizedRegion.lo.x = ((Real)(screenRegion->lo.x - m_originX) / (Real)getWidth()) * 2.0f - 1.0f;
+		normalizedRegion.lo.y = -(((Real)(screenRegion->hi.y - m_originY) / (Real)getHeight()) * 2.0f - 1.0f);
+		normalizedRegion.hi.x = ((Real)(screenRegion->hi.x - m_originX) / (Real)getWidth()) * 2.0f - 1.0f;
+		normalizedRegion.hi.y = -(((Real)(screenRegion->lo.y - m_originY) / (Real)getHeight()) * 2.0f - 1.0f);
+
+	}  // end if
+
+
+	Drawable *onlyDrawableToTest = NULL;
+	if (regionIsPoint)
+	{
+		// Allow all drawables to be picked.
+		onlyDrawableToTest = pickDrawable(&screenRegion->lo, TRUE, (PickType) getPickTypesForContext(TheInGameUI->isForceFireOn()));
+
+		//
+		// Nothing under the cursor in the scene, so a health bar is allowed to answer for its owner.
+		// Every bar is on in this fork, which makes a unit's bar the one part of it that is never
+		// hidden behind a building or lost in a crowd - and infantry at full zoom out is a handful of
+		// pixels of model under a bar that is easier to hit than the man.  Fallback order matters: a
+		// bar hangs in the air above its own unit and so overlaps whatever stands behind it, so it may
+		// only answer a click that would otherwise have missed everything.
+		//
+		if (onlyDrawableToTest == NULL)
+			onlyDrawableToTest = TheGameClient->pickDrawableByHealthBar(&screenRegion->lo);
+
+		if (onlyDrawableToTest == NULL) {
+			return 0;
+		}
+	}
+
+	for( draw = TheGameClient->firstDrawable();
+			 draw;
+			 draw = draw->getNextDrawable() )
+	{
+		if (onlyDrawableToTest)
+		{
+		 draw = onlyDrawableToTest;
+		 inside = TRUE;
+		}
+		else
+		{
+
+			// not inside	
+			inside = FALSE;
+
+			// no screen region, means all drawbles
+			if( screenRegion == NULL )
+				inside = TRUE;
+			else
+			{
+
+				// project the center of the drawable to the screen
+				/// @todo use a real 3D position in the drawable
+				pos = *draw->getPosition();
+				world.X = pos.x;
+				world.Y = pos.y;
+				world.Z = pos.z;
+
+				// project the world point to the screen.  Near-clip returns 0,0,0 and is a miss.
+				// Far-clip still writes x,y, and those feet can sit in the 2D view: skipping them
+				// is why a double-click missed units that were on screen.
+				enum CameraClass::ProjectionResType projection = m_3DCamera->Project( screen, world );
+				if( projection != CameraClass::OUTSIDE_NEAR_CLIP &&
+						screen.X >= normalizedRegion.lo.x && 
+						screen.X <= normalizedRegion.hi.x &&
+						screen.Y >= normalizedRegion.lo.y && 
+						screen.Y <= normalizedRegion.hi.y )
+				{
+
+					inside = TRUE;
+
+				}  // end if
+			}
+	
+		}  //end else
+
+		// if inside do the callback and count up
+		if( inside )
+		{
+			
+			if( callback( draw, userData ) )
+				++count;
+
+		}  // end if
+
+		// If onlyDrawableToTest, then we should bail out now.
+		if (onlyDrawableToTest != NULL)
+			break;
+
+	}  // end for draw
+
+	return count;
+
+}  // end iterateDrawablesInRegion
+
+//-------------------------------------------------------------------------------------------------
+/** cast a ray from the screen coords into the scene and return a drawable
+  * there if present. Screen coordinates assumed in absolute values relative
+  * to full display resolution. */
+//-------------------------------------------------------------------------------------------------
+Drawable *W3DView::pickDrawable( const ICoord2D *screen, Bool forceAttack, PickType pickType )
+{
+	RenderObjClass *renderObj = NULL;
+	Drawable *draw = NULL;
+	DrawableInfo *drawInfo = NULL;
+
+	// sanity
+	if( screen == NULL )
+		return NULL;
+
+	// don't pick a drawable if there is a window under the cursor
+	GameWindow *window = NULL;
+	if (TheWindowManager)
+		window = TheWindowManager->getWindowUnderCursor(screen->x, screen->y);
+
+	while (window)
+	{
+		// check to see if it or any of its parents are opaque.  If so, we can't select anything.
+		if (!BitTest( window->winGetStatus(), WIN_STATUS_SEE_THRU ))
+			return NULL;
+
+		window = window->winGetParent();
+	}
+
+	Vector3 rayStart,rayEnd;
+	getPickRay(screen,&rayStart,&rayEnd);
+
+	LineSegClass lineseg;
+	lineseg.Set(rayStart,rayEnd);
+
+	CastResultStruct result;
+
+	if (forceAttack) 
+		result.ComputeContactPoint = true;
+
+	//Don't check against translucent or hidden objects
+	RayCollisionTestClass raytest(lineseg,&result,COLL_TYPE_ALL,false,false);
+
+	if( W3DDisplay::m_3DScene->castRay( raytest, false, (Int)pickType ) )
+		renderObj = raytest.CollidedRenderObj;
+
+	// for right now there is no drawable data in a render object which is			 	// if we've found a render object, return our drawable associated with it,
+
+	// the terrain, therefore the userdata is NULL
+	/// @todo terrain and picking!
+	if( renderObj )
+		drawInfo = (DrawableInfo *)renderObj->Get_User_Data();
+	if (drawInfo)
+		draw=drawInfo->m_drawable;
+
+	return draw;
+
+}  // end pickDrawable
+
+#ifdef DEBUG_LOGGING
+/// (G379) a test run ("900030"): both ways of asking the ground, for pixels all over the screen
+void W3DView::testRays( void )
+{
+	extern Bool GameLogic_autoTestCode( Int code, std::vector<UnsignedInt> *values );
+	static Int s_wanted = -1;
+	if( s_wanted < 0 )
+		s_wanted = getenv( "ZH_REPLAY_AUTOTEST" ) != NULL && GameLogic_autoTestCode( 900030, NULL ) ? 1 : 0;
+	if( s_wanted == 0 )
+		return;
+	static UnsignedInt s_seed = 12345, s_rays = 0, s_other = 0, s_hits = 0;
+	static Real s_before = 0.0f, s_along = 0.0f;
+	for( Int i = 0; i < 12; ++i )
+	{
+		s_seed = s_seed * 1664525 + 1013904223;
+		ICoord2D pixel;
+		pixel.x = m_originX + (Int)( ( s_seed >> 8 ) % (UnsignedInt)getWidth() );
+		s_seed = s_seed * 1664525 + 1013904223;
+		pixel.y = m_originY + (Int)( ( s_seed >> 8 ) % (UnsignedInt)getHeight() );
+		Vector3 from, to;
+		getPickRay( &pixel, &from, &to );
+		LineSegClass line;
+		line.Set( from, to );
+		CastResultStruct one, other;
+		RayCollisionTestClass first( line, &one ), second( line, &other );
+		const Int64 start = Clock_Ticks();
+		const Bool hitBefore = TheTerrainRenderObject->Cast_Ray( first );
+		const Int64 middle = Clock_Ticks();
+		const Bool hitAlong = TheTerrainRenderObject->Cast_Ray_Along( second );
+		s_along += (Real)( ( Clock_Ticks() - middle ) * 1000.0 / Clock_Ticks_Per_Second() );
+		s_before += (Real)( ( middle - start ) * 1000.0 / Clock_Ticks_Per_Second() );
+		++s_rays;
+		s_hits += hitBefore ? 1 : 0;
+		if( hitBefore != hitAlong || ( hitBefore && ( one.ContactPoint - other.ContactPoint ).Length() > 0.01f ) )
+		{
+			if( ++s_other <= 20 )
+				DEBUG_LOG(( "RAYS: pixel %d %d: before %d at %.2f %.2f %.2f, along %d at %.2f %.2f %.2f\n", pixel.x, pixel.y, hitBefore, one.ContactPoint.X,
+					one.ContactPoint.Y, one.ContactPoint.Z, hitAlong, other.ContactPoint.X, other.ContactPoint.Y, other.ContactPoint.Z ));
+		}
+		if( s_rays % 360 == 0 )
+			DEBUG_LOG(( "RAYS: %u asked both ways, %u met the ground, %u with another answer; %.3f ms each before, %.3f along\n", s_rays, s_hits, s_other,
+				s_before / s_rays, s_along / s_rays ));
+	}
+}
+#endif
+
+//-------------------------------------------------------------------------------------------------
+/** convert a pixel (x,y) to a location in the world on the terrain.
+	Screen coordinates assumed in absolute values relative to full display resolution.  */
+//-------------------------------------------------------------------------------------------------
+Bool W3DView::screenToTerrain( const ICoord2D *screen, Coord3D *world )
+{
+	// sanity
+	if( screen == NULL || world == NULL || TheTerrainRenderObject == NULL )
+		return FALSE;
+
+	if (m_cameraHasMovedSinceRequest) {
+		m_locationRequests.clear();
+		m_cameraHasMovedSinceRequest = false;
+	}
+
+	if (m_locationRequests.size() > MAX_REQUEST_CACHE_SIZE) {
+		m_locationRequests.erase(m_locationRequests.begin(), m_locationRequests.begin() + 10);
+	}
+
+
+	// We insert them at the end for speed (no copies needed), but using the princ of locality, we should 
+	// start searching where we most recently inserted
+	for (int i = m_locationRequests.size() - 1; i >= 0; --i) {
+		if (m_locationRequests[i].first.x == screen->x && m_locationRequests[i].first.y == screen->y) {
+			(*world) = m_locationRequests[i].second;
+			return TRUE;
+		}
+	}
+
+	Vector3 rayStart,rayEnd;
+	LineSegClass lineseg;
+	CastResultStruct result;
+	Vector3 intersection(0,0,0);
+
+	getPickRay(screen,&rayStart,&rayEnd);
+
+	lineseg.Set(rayStart,rayEnd);
+
+	RayCollisionTestClass raytest(lineseg,&result);
+
+	Bool hit = FALSE;
+#ifdef DEBUG_LOGGING
+	testRays();
+#endif
+
+	/* (G379) Cast_Ray goes through every triangle of the rectangle between the ray's ends, twice.  From the height of the usual view that is a
+		 few cells; with a big map in view and the camera tilted it was a million of them, six to fourteen milliseconds, for every
+		 picture of a zoom about the mouse and once a second for the sound's line in the log.  Cast_Ray_Along (G212) has the same answer from
+		 the cells the ray passes over. */
+	if( TheTerrainRenderObject->Cast_Ray_Along(raytest) )
+	{
+		// get the point of intersection according to W3D
+		intersection = result.ContactPoint;
+		hit = TRUE;
+
+	}  // end if
+
+	// Pick bridges.
+	Vector3 bridgePt;
+	Drawable *bridge = TheTerrainLogic->pickBridge(rayStart, rayEnd, &bridgePt);
+	if (bridge && bridgePt.Z > intersection.Z) {
+		intersection = bridgePt;
+		hit = TRUE;
+	}
+
+	//
+	// A ray aimed above the horizon reaches no ground at all, and this used to hand the caller
+	// (0,0,0) without a word - a real place, the corner of the map, which is why the radius cursor
+	// and the building ghost jumped there.  The out parameter still gets that value so the callers
+	// that ignore the answer behave exactly as before; the answer is now available to the ones that
+	// should not draw anything at all.
+	//
+	world->x = intersection.X;
+	world->y = intersection.Y;
+	world->z = intersection.Z;
+
+	if (!hit)
+		return FALSE;
+
+	PosRequest req;
+	req.first = (*screen);
+	req.second = (*world);
+	m_locationRequests.push_back(req);	// Insert this request at the end, requires no extra copies
+
+	return TRUE;
+
+}  // end screenToTerrain
+
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+void W3DView::lookAt( const Coord3D *o )
+{
+	LOGIC_CENSUS( CENSUS_TACTICALVIEW );
+	Coord3D pos = *o;
+
+
+// no, don't call the super-lookAt, since it will munge our coords
+// as for a 2d view. just call setPosition.
+//View::lookAt(&pos);
+
+	if (o->z > PATHFIND_CELL_SIZE_F+TheTerrainLogic->getGroundHeight(pos.x, pos.y)) {
+		// Pos.z is not used, so if we want to look at something off the ground, 
+		// we have to look at the spot on the ground such that the object intersects
+		// with the look at vector in the center of the screen.  jba.
+		Vector3 rayStart,rayEnd;
+		LineSegClass lineseg;
+		CastResultStruct result;
+		Vector3 intersection(0,0,0);
+
+		rayEnd = viewDirectionThrough(*m_3DCamera, 0.0f, 0.0f);
+		rayEnd *= m_3DCamera->Get_Depth();	//adjust length to reach far clip plane
+		rayStart.Set(pos.x, pos.y, pos.z);
+		rayEnd += rayStart;	//get point on far clip plane along ray from camera.
+		lineseg.Set(rayStart,rayEnd);
+
+		RayCollisionTestClass raytest(lineseg,&result);
+
+		if( TheTerrainRenderObject->Cast_Ray(raytest) )
+		{
+			// get the point of intersection according to W3D
+			pos.x = result.ContactPoint.X;
+			pos.y = result.ContactPoint.Y;
+			
+		}  // end if
+	}			 
+	pos.z = 0;
+	setPosition(&pos);
+	stopDoingScriptedCamera();
+	// a jump across the map mid-zoom goes where it was sent, not back to the ground the wheel was on
+	m_zoomAnchorValid = false;
+
+	m_recalcCamera = true;
+
+}
+
+//-------------------------------------------------------------------------------------------------
+/** ZoomToCursor.  The wheel only moves the height the camera settles towards, and update() eases the
+	* real zoom there over the frames that follow, so the ground the wheel was spun over is held under
+	* its pixel by holdZoomAnchor for as long as that easing lasts.  A pixel over no ground has nothing
+	* to hold: screenToTerrain hands back the map corner for it, and holding that ran the camera off to
+	* the edge of the map. */
+//-------------------------------------------------------------------------------------------------
+void W3DView::anchorZoomAt( const ICoord2D *pixel )
+{
+	m_zoomAnchorPixel = *pixel;
+	m_zoomAnchorValid = screenToTerrain( pixel, &m_zoomAnchorWorld );
+	m_zoomAnchorTerrainHeight = getHeightAroundPos( m_pos.x, m_pos.y );
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Runs inside update(), after the zoom has eased and before the frame's camera is built.  The pin
+	* used to run in the message stream, after the frame was already drawn, so every frame showed the
+	* ground sliding off the cursor and the next one pulled it back; the last correction landed after
+	* the zoom had stopped and read as a snap towards the cursor. */
+//-------------------------------------------------------------------------------------------------
+void W3DView::holdZoomAnchor( Bool zoomMoved )
+{
+	if (!zoomMoved || TheInGameUI->isScrolling())
+	{
+		m_zoomAnchorValid = false;
+		return;
+	}
+
+	setCameraTransform();
+	Coord3D world;
+	if (!screenToTerrain( &m_zoomAnchorPixel, &world ))
+	{
+		m_zoomAnchorValid = false;
+		return;
+	}
+
+	Coord3D pos = *getPosition();
+	pos.x += m_zoomAnchorWorld.x - world.x;
+	pos.y += m_zoomAnchorWorld.y - world.y;
+	setPosition( &pos );
+}
+
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+void W3DView::initHeightForMap( void ) 
+{
+	m_groundLevel = TheTerrainLogic->getGroundHeight(m_pos.x, m_pos.y);
+	const Real MAX_GROUND_LEVEL = 120.0; // jba - starting ground level can't exceed this height.
+	if (m_groundLevel>MAX_GROUND_LEVEL) {
+		m_groundLevel = MAX_GROUND_LEVEL;
+	}
+
+	m_cameraOffset.z = m_groundLevel+TheGlobalData->m_cameraHeight;
+	m_cameraOffset.y = -(m_cameraOffset.z / tan(TheGlobalData->m_cameraPitch * (PI / 180.0)));
+	m_cameraOffset.x = -(m_cameraOffset.y * tan(TheGlobalData->m_cameraYaw * (PI / 180.0)));
+	m_cameraConstraintValid = false;	// possible ground level change invalidates cam constraints
+	m_recalcCamera = true;
+
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Move camera to in an interesting fashion.  Sets up parameters that get
+ * evaluated in draw(). */
+//-------------------------------------------------------------------------------------------------
+void W3DView::moveCameraTo(const Coord3D *o, Int milliseconds, Int shutter, Bool orient, Real easeIn, Real easeOut)
+{
+	if (tourCurveOwnsCamera() && (View *)this == TheTacticalView)
+		return;		// (G75) the tour's curves have the camera
+	LOGIC_CENSUS( CENSUS_TACTICALVIEW );
+	m_mcwpInfo.waypoints[0] = *getPosition();	
+	m_mcwpInfo.cameraAngle[0] = getAngle();	
+	m_mcwpInfo.waySegLength[0] = 0;	
+
+	m_mcwpInfo.waypoints[1] = *getPosition();	
+	m_mcwpInfo.waySegLength[1] = 0;	
+
+	m_mcwpInfo.waypoints[2] = *o;	
+	m_mcwpInfo.waySegLength[2] = 0;	
+
+	m_mcwpInfo.numWaypoints = 2;
+	if (milliseconds<1) milliseconds = 1;
+	m_mcwpInfo.totalTimeMilliseconds = milliseconds;
+	m_mcwpInfo.shutter = 1;
+	m_mcwpInfo.ease.setEaseTimes(easeIn/milliseconds, easeOut/milliseconds);
+	m_mcwpInfo.curSegment = 1;
+	m_mcwpInfo.curSegDistance = 0;
+	m_mcwpInfo.totalDistance = 0;
+
+	setupWaypointPath(orient);
+	if (m_mcwpInfo.totalTimeMilliseconds==1) {
+		// do it instantly.
+		moveAlongWaypointPath(1);
+		m_doingMoveCameraOnWaypointPath = true;
+		m_CameraArrivedAtWaypointOnPathFlag = false;
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Rotate the camera */
+//-------------------------------------------------------------------------------------------------
+void W3DView::rotateCamera(Real rotations, Int milliseconds, Real easeIn, Real easeOut)
+{
+	if (tourCurveOwnsCamera() && (View *)this == TheTacticalView)
+		return;		// (G75) the tour's curves have the camera
+	m_rcInfo.numHoldFrames = 0;
+	m_rcInfo.trackObject = FALSE;
+
+	if (milliseconds<1) milliseconds = 1;
+	m_rcInfo.numFrames = milliseconds/CAMERA_STEP_MSEC;
+	if (m_rcInfo.numFrames < 1) {
+		m_rcInfo.numFrames = 1;
+	}
+	m_rcInfo.curFrame = 0;
+	m_doingRotateCamera = true;
+	m_rcInfo.angle.startAngle = m_angle;
+	m_rcInfo.angle.endAngle = m_angle + 2*PI*rotations;
+	m_rcInfo.startTimeMultiplier = m_timeMultiplier;
+	m_rcInfo.endTimeMultiplier = m_timeMultiplier;
+	m_rcInfo.ease.setEaseTimes(easeIn/milliseconds, easeOut/milliseconds);
+
+	m_doingMoveCameraOnWaypointPath = false;
+	m_CameraArrivedAtWaypointOnPathFlag = false;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Rotate the camera to follow a unit */
+//-------------------------------------------------------------------------------------------------
+void W3DView::rotateCameraTowardObject(ObjectID id, Int milliseconds, Int holdMilliseconds, Real easeIn, Real easeOut)
+{
+	m_rcInfo.trackObject = TRUE;
+	if (holdMilliseconds<1) holdMilliseconds = 0;
+	m_rcInfo.numHoldFrames = holdMilliseconds/CAMERA_STEP_MSEC;
+	if (m_rcInfo.numHoldFrames < 1) {
+		m_rcInfo.numHoldFrames = 0;
+	}
+
+	if (milliseconds<1) milliseconds = 1;
+	m_rcInfo.numFrames = milliseconds/CAMERA_STEP_MSEC;
+	if (m_rcInfo.numFrames < 1) {
+		m_rcInfo.numFrames = 1;
+	}
+	m_rcInfo.curFrame = 0;
+	m_doingRotateCamera = true;
+	m_rcInfo.target.targetObjectID = id;
+	m_rcInfo.startTimeMultiplier = m_timeMultiplier;
+	m_rcInfo.endTimeMultiplier = m_timeMultiplier;
+	m_rcInfo.ease.setEaseTimes(easeIn/milliseconds, easeOut/milliseconds);
+
+	m_doingMoveCameraOnWaypointPath = false;
+	m_CameraArrivedAtWaypointOnPathFlag = false;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Rotate camera to face a location */
+//-------------------------------------------------------------------------------------------------
+void W3DView::rotateCameraTowardPosition(const Coord3D *pLoc, Int milliseconds, Real easeIn, Real easeOut, Bool reverseRotation)
+{
+	m_rcInfo.numHoldFrames = 0;
+	m_rcInfo.trackObject = FALSE;
+
+	if (milliseconds<1) milliseconds = 1;
+	m_rcInfo.numFrames = milliseconds/CAMERA_STEP_MSEC;
+	if (m_rcInfo.numFrames < 1) {
+		m_rcInfo.numFrames = 1;
+	}
+	Coord3D curPos = *getPosition();
+	Vector2 dir(pLoc->x-curPos.x, pLoc->y-curPos.y);
+	const Real dirLength = dir.Length();
+	if (dirLength<0.1f) return;
+	Real angle = WWMath::Acos(dir.X/dirLength);
+	if (dir.Y<0.0f) {
+		angle = -angle;
+	}
+	// Default camera is rotated 90 degrees, so match.
+	angle -= PI/2;
+	normAngle(angle);
+
+	if (reverseRotation) {
+		if (m_angle < angle) {
+			angle -= 2.0f*WWMATH_PI;
+		} else {
+			angle += 2.0f*WWMATH_PI;
+		}
+	}
+
+	m_rcInfo.curFrame = 0;
+	m_doingRotateCamera = true;
+	m_rcInfo.angle.startAngle = m_angle;
+	m_rcInfo.angle.endAngle = angle;
+	m_rcInfo.startTimeMultiplier = m_timeMultiplier;
+	m_rcInfo.endTimeMultiplier = m_timeMultiplier;
+	m_rcInfo.ease.setEaseTimes(easeIn/milliseconds, easeOut/milliseconds);
+
+	m_doingMoveCameraOnWaypointPath = false;
+	m_CameraArrivedAtWaypointOnPathFlag = false;
+}
+
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+void W3DView::zoomCamera( Real finalZoom, Int milliseconds, Real easeIn, Real easeOut )
+{
+	if (tourCurveOwnsCamera() && (View *)this == TheTacticalView)
+		return;		// (G75) the tour's curves have the camera
+	if (milliseconds<1) milliseconds = 1;
+	m_zcInfo.numFrames = milliseconds/CAMERA_STEP_MSEC;
+	if (m_zcInfo.numFrames < 1) {
+		m_zcInfo.numFrames = 1;
+	}
+	m_zcInfo.curFrame = 0;
+	m_doingZoomCamera = TRUE;
+	m_zcInfo.startZoom = m_zoom;
+	m_zcInfo.endZoom = finalZoom;
+	m_zcInfo.ease.setEaseTimes(easeIn/milliseconds, easeOut/milliseconds);
+}
+
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+void W3DView::pitchCamera( Real finalPitch, Int milliseconds, Real easeIn, Real easeOut )
+{
+	if (tourCurveOwnsCamera() && (View *)this == TheTacticalView)
+		return;		// (G75) the tour's curves have the camera
+	if (milliseconds<1) milliseconds = 1;
+	m_pcInfo.numFrames = milliseconds/CAMERA_STEP_MSEC;
+	if (m_pcInfo.numFrames < 1) {
+		m_pcInfo.numFrames = 1;
+	}
+	m_pcInfo.curFrame = 0;
+	m_doingPitchCamera = TRUE;
+	m_pcInfo.startPitch = m_FXPitch;
+	m_pcInfo.endPitch = finalPitch;
+	m_pcInfo.ease.setEaseTimes(easeIn/milliseconds, easeOut/milliseconds);
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Sets the final zoom for a camera movement. */
+//-------------------------------------------------------------------------------------------------
+void W3DView::cameraModFinalZoom( Real finalZoom, Real easeIn, Real easeOut ) 
+{
+	if (tourCurveOwnsCamera() && (View *)this == TheTacticalView)
+		return;		// (G75) the tour's curves have the camera
+
+	if (m_doingRotateCamera) 
+	{
+		Real terrainHeightMax = getHeightAroundPos(m_pos.x, m_pos.y);
+		Real maxHeight = (terrainHeightMax + W3DView_scriptedMaxHeight(m_maxHeightAboveGround));
+		Real maxZoom = maxHeight / m_cameraOffset.z;
+
+		Real time = (m_rcInfo.numFrames + m_rcInfo.numHoldFrames - m_rcInfo.curFrame)*CAMERA_STEP_MSEC;
+		zoomCamera( finalZoom*maxZoom, time, time*easeIn, time*easeOut );
+	}
+	if (m_doingMoveCameraOnWaypointPath) 
+	{
+		Coord3D pos = m_mcwpInfo.waypoints[m_mcwpInfo.numWaypoints];
+		Real terrainHeightMax = getHeightAroundPos(pos.x, pos.y);
+		Real maxHeight = (terrainHeightMax + W3DView_scriptedMaxHeight(m_maxHeightAboveGround));
+		Real maxZoom = maxHeight / m_cameraOffset.z;
+
+		Real time = m_mcwpInfo.totalTimeMilliseconds - m_mcwpInfo.elapsedTimeMilliseconds;
+		zoomCamera( finalZoom*maxZoom, time, time*easeIn, time*easeOut );
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Sets the final zoom for a camera movement. */
+//-------------------------------------------------------------------------------------------------
+void W3DView::cameraModFreezeAngle(void) 
+{
+	if (m_doingRotateCamera) {
+		if (m_rcInfo.trackObject) {
+			m_rcInfo.target.targetObjectID = INVALID_ID;
+		} else {
+			m_rcInfo.angle.startAngle = m_rcInfo.angle.endAngle = m_angle; // Silly, but consistent.
+		}
+	}
+	if (m_doingMoveCameraOnWaypointPath) {
+		Int i;
+//		Real curDistance = 0;
+		for (i=0; i<m_mcwpInfo.numWaypoints; i++) {
+			m_mcwpInfo.cameraAngle[i+1] = m_mcwpInfo.cameraAngle[0];
+		}
+	}
+}
+
+// ------------------------------------------------------------------------------------------------
+/** Sets the look toward point for a camera movement. */
+// ------------------------------------------------------------------------------------------------
+void W3DView::cameraModLookToward(Coord3D *pLoc) 
+{
+	if (tourCurveOwnsCamera() && (View *)this == TheTacticalView)
+		return;		// (G75) the tour's curves have the camera
+	if (m_doingRotateCamera) {
+		return; // Doesn't apply to rotate about a point.
+	}
+	if (m_doingMoveCameraOnWaypointPath) {
+		Int i;
+//		Real curDistance = 0;
+		for (i=2; i<=m_mcwpInfo.numWaypoints; i++) {
+			Coord3D start, mid, end;
+			Real factor = 0.5;
+			start = m_mcwpInfo.waypoints[i-1];
+			start.x += m_mcwpInfo.waypoints[i].x;
+			start.y += m_mcwpInfo.waypoints[i].y;
+			start.x /= 2;
+			start.y /= 2;
+			mid = m_mcwpInfo.waypoints[i];
+			end = m_mcwpInfo.waypoints[i];
+			end.x += m_mcwpInfo.waypoints[i+1].x;
+			end.y += m_mcwpInfo.waypoints[i+1].y;
+			end.x /= 2;
+			end.y /= 2;
+			Coord3D result = start;
+			result.x += factor*(end.x-start.x);
+			result.y += factor*(end.y-start.y);
+			result.x += (1-factor)*factor*(mid.x-end.x + mid.x-start.x);
+			result.y += (1-factor)*factor*(mid.y-end.y + mid.y-start.y);
+			result.z = 0;
+			Vector2 dir(pLoc->x-result.x, pLoc->y-result.y);
+			const Real dirLength = dir.Length();
+			if (dirLength<0.1f) continue;
+			Real angle = WWMath::Acos(dir.X/dirLength);
+			if (dir.Y<0.0f) {
+				angle = -angle;
+			}
+			// Default camera is rotated 90 degrees, so match.
+			angle -= PI/2;
+			normAngle(angle);
+			m_mcwpInfo.cameraAngle[i] = angle;
+		}
+		if (m_mcwpInfo.totalTimeMilliseconds==1) {
+			// do it instantly.
+			moveAlongWaypointPath(1);
+			m_doingMoveCameraOnWaypointPath = true;
+			m_CameraArrivedAtWaypointOnPathFlag = false;
+		}
+	}
+}
+
+// ------------------------------------------------------------------------------------------------
+/** Sets the look toward point for the end of a camera movement. */
+// ------------------------------------------------------------------------------------------------
+void W3DView::cameraModFinalMoveTo(Coord3D *pLoc) 
+{
+	if (m_doingRotateCamera) {
+		return; // Doesn't apply to rotate about a point.
+	}
+	if (m_doingMoveCameraOnWaypointPath) {
+		Int i;
+		Coord3D start, delta;
+		start = m_mcwpInfo.waypoints[m_mcwpInfo.numWaypoints];
+		delta.x = pLoc->x - start.x;
+		delta.y = pLoc->y - start.y;
+		for (i=2; i<=m_mcwpInfo.numWaypoints; i++) {
+			Coord3D result = m_mcwpInfo.waypoints[i];
+			result.x += delta.x;
+			result.y += delta.y;
+			m_mcwpInfo.waypoints[i] = result;
+		}
+	}
+}
+
+// ------------------------------------------------------------------------------------------------
+/** Sets the look toward point for the end of a camera movement. */
+// ------------------------------------------------------------------------------------------------
+void W3DView::cameraModFinalLookToward(Coord3D *pLoc) 
+{
+	if (tourCurveOwnsCamera() && (View *)this == TheTacticalView)
+		return;		// (G75) the tour's curves have the camera
+	if (m_doingRotateCamera) {
+		return; // Doesn't apply to rotate about a point.
+	}
+	if (m_doingMoveCameraOnWaypointPath) {
+		Int i;
+		Int min = m_mcwpInfo.numWaypoints-1;
+		if (min<2) min=2;
+//		Real curDistance = 0;
+		for (i=min; i<=m_mcwpInfo.numWaypoints; i++) {
+			Coord3D start, mid, end;
+			Real factor = 0.5;
+			start = m_mcwpInfo.waypoints[i-1];
+			start.x += m_mcwpInfo.waypoints[i].x;
+			start.y += m_mcwpInfo.waypoints[i].y;
+			start.x /= 2;
+			start.y /= 2;
+			mid = m_mcwpInfo.waypoints[i];
+			end = m_mcwpInfo.waypoints[i];
+			end.x += m_mcwpInfo.waypoints[i+1].x;
+			end.y += m_mcwpInfo.waypoints[i+1].y;
+			end.x /= 2;
+			end.y /= 2;
+			Coord3D result = start;
+			result.x += factor*(end.x-start.x);
+			result.y += factor*(end.y-start.y);
+			result.x += (1-factor)*factor*(mid.x-end.x + mid.x-start.x);
+			result.y += (1-factor)*factor*(mid.y-end.y + mid.y-start.y);
+			result.z = 0;
+			Vector2 dir(pLoc->x-result.x, pLoc->y-result.y);
+			const Real dirLength = dir.Length();
+			if (dirLength<0.1f) continue;
+			Real angle = WWMath::Acos(dir.X/dirLength);
+			if (dir.Y<0.0f) {
+				angle = -angle;
+			}
+			// Default camera is rotated 90 degrees, so match.
+			angle -= PI/2;
+			normAngle(angle);
+			if (i==m_mcwpInfo.numWaypoints) { 
+				m_mcwpInfo.cameraAngle[i] = angle;
+			} else {
+				Real deltaAngle = angle - m_mcwpInfo.cameraAngle[i];
+				normAngle(deltaAngle);
+				angle = m_mcwpInfo.cameraAngle[i] + deltaAngle/2;
+				normAngle(angle);
+				m_mcwpInfo.cameraAngle[i] = angle;
+			}
+		}
+	}
+}
+
+// ------------------------------------------------------------------------------------------------
+/** Sets the final time multiplier for a camera movement. */
+// ------------------------------------------------------------------------------------------------
+void W3DView::cameraModFinalTimeMultiplier(Int finalMultiplier) 
+{
+	if (m_doingZoomCamera)
+		m_zcInfo.endTimeMultiplier = finalMultiplier;
+	if (m_doingPitchCamera)
+		m_pcInfo.endTimeMultiplier = finalMultiplier;
+	if (m_doingRotateCamera) {
+		m_rcInfo.endTimeMultiplier = finalMultiplier;
+	} else if (m_doingMoveCameraOnWaypointPath) {
+		Int i;
+		Real curDistance = 0;
+		for (i=0; i<m_mcwpInfo.numWaypoints; i++) {
+			curDistance += m_mcwpInfo.waySegLength[i];
+			Real factor2 = curDistance / m_mcwpInfo.totalDistance;
+			Real factor1 = 1.0-factor2;
+			m_mcwpInfo.timeMultiplier[i+1] = REAL_TO_INT_FLOOR(0.5+m_mcwpInfo.timeMultiplier[i+1]*factor1 + finalMultiplier*factor2);
+		}
+	} else {
+		// If we aren't doing a camera movement, just set the time.
+		m_timeMultiplier = finalMultiplier;
+	}
+}
+
+// ------------------------------------------------------------------------------------------------
+/** Sets the number of frames to average motion for a camera movement */
+// ------------------------------------------------------------------------------------------------
+void W3DView::cameraModRollingAverage(Int framesToAverage) 
+{
+	if (framesToAverage < 1) framesToAverage = 1;
+	m_mcwpInfo.rollingAverageFrames = framesToAverage;
+}
+ 
+// ------------------------------------------------------------------------------------------------
+/** Sets the final pitch for a camera movement. */
+// ------------------------------------------------------------------------------------------------
+void W3DView::cameraModFinalPitch(Real finalPitch, Real easeIn, Real easeOut) {
+	if (tourCurveOwnsCamera() && (View *)this == TheTacticalView)
+		return;		// (G75) the tour's curves have the camera
+	if (m_doingRotateCamera) {
+		Real time = (m_rcInfo.numFrames + m_rcInfo.numHoldFrames - m_rcInfo.curFrame)*CAMERA_STEP_MSEC;
+		pitchCamera( finalPitch, time, time*easeIn, time*easeOut );
+	}
+	if (m_doingMoveCameraOnWaypointPath) {
+		Real time = m_mcwpInfo.totalTimeMilliseconds - m_mcwpInfo.elapsedTimeMilliseconds;
+		pitchCamera( finalPitch, time, time*easeIn, time*easeOut );
+	}
+}
+
+// ------------------------------------------------------------------------------------------------
+/** Move camera to a waypoint, resetting the default angle, pitch & zoom along the way.. */
+// ------------------------------------------------------------------------------------------------
+void W3DView::resetCamera(const Coord3D *location, Int milliseconds, Real easeIn, Real easeOut)
+{
+	moveCameraTo(location, milliseconds, 0, false, easeIn, easeOut);
+	m_mcwpInfo.cameraAngle[2] = 0.0; // default angle.
+	// m_mcwpInfo.cameraAngle[2] = m_defaultAngle;
+	m_angle = m_mcwpInfo.cameraAngle[0];
+
+	// terrain height + desired height offset == cameraOffset * actual zoom
+	// find best approximation of max terrain height we can see
+	//Real terrainHeightMax = getHeightAroundPos(m_pos.x, m_pos.y);
+	Real terrainHeightMax = getHeightAroundPos(location->x, location->y);
+	Real desiredHeight = (terrainHeightMax + W3DView_scriptedMaxHeight(m_maxHeightAboveGround));
+	Real desiredZoom = desiredHeight / m_cameraOffset.z;
+
+	zoomCamera( desiredZoom, milliseconds, easeIn, easeOut );	// this isn't right... or is it?
+
+	pitchCamera( 1.0, milliseconds, easeIn, easeOut );
+	// pitchCamera( m_defaultPitchAngle, milliseconds, easeIn, easeOut );
+	//DEBUG_LOG(("W3DView::resetCamera() Current zoom: %g  Desired zoom: %g  Current pitch: %g  Desired pitch: %g\n",
+	//	m_zoom, desiredZoom, m_pitchAngle, m_defaultPitchAngle));
+}
+
+// ------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------
+Bool W3DView::isCameraMovementFinished(void)
+{
+	LOGIC_CENSUS( CENSUS_CLIENT_READ );
+	return isCameraMotionBlurring() || !isCameraMoving();
+}
+
+// ------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------
+Bool W3DView::isCameraMotionBlurring(void)
+{
+	// Several of the motion blur effects are similar to camera movements.
+	return m_viewFilter == FT_VIEW_MOTION_BLUR_FILTER &&
+		(m_viewFilterMode == FM_VIEW_MB_IN_AND_OUT_ALPHA ||
+		 m_viewFilterMode == FM_VIEW_MB_IN_AND_OUT_SATURATE ||
+		 m_viewFilterMode == FM_VIEW_MB_IN_ALPHA ||
+		 m_viewFilterMode == FM_VIEW_MB_OUT_ALPHA ||
+		 m_viewFilterMode == FM_VIEW_MB_IN_SATURATE ||
+		 m_viewFilterMode == FM_VIEW_MB_OUT_SATURATE);
+}
+
+
+Bool W3DView::isCameraMovementAtWaypointAlongPath(void)
+{
+	// WWDEBUG_SAY((( "MBL: Polling W3DView::isCameraMovementAtWaypointAlongPath\n" )));
+	
+	Bool return_value = m_CameraArrivedAtWaypointOnPathFlag;
+	#pragma message( "MBL: Clearing variable after polling - for scripting - see Adam.\n" )
+	m_CameraArrivedAtWaypointOnPathFlag = false;
+	return( return_value );
+}
+
+// ------------------------------------------------------------------------------------------------
+/** Move camera along a waypoint path in an interesting fashion.  Sets up parameters that get
+ * evaluated in draw(). */
+ // ------------------------------------------------------------------------------------------------
+void W3DView::moveCameraAlongWaypointPath(Waypoint *pWay, Int milliseconds, Int shutter, Bool orient, Real easeIn, Real easeOut)
+{
+	if (tourCurveOwnsCamera() && (View *)this == TheTacticalView)
+		return;		// (G75) the tour's curves have the camera
+	const Real MIN_DELTA = MAP_XY_FACTOR;
+
+	m_mcwpInfo.waypoints[0] = *getPosition();	
+	m_mcwpInfo.cameraAngle[0] = getAngle();	
+	m_mcwpInfo.waySegLength[0] = 0;	
+	m_mcwpInfo.waypoints[1] = *getPosition();	
+	m_mcwpInfo.numWaypoints = 1;
+	if (milliseconds<1) milliseconds = 1;
+	m_mcwpInfo.totalTimeMilliseconds = milliseconds;
+	m_mcwpInfo.shutter = shutter/CAMERA_STEP_MSEC;
+	if (m_mcwpInfo.shutter<1) m_mcwpInfo.shutter = 1;
+	m_mcwpInfo.ease.setEaseTimes(easeIn/milliseconds, easeOut/milliseconds);
+
+	while (pWay && m_mcwpInfo.numWaypoints <MAX_WAYPOINTS) {
+		m_mcwpInfo.numWaypoints++;
+		m_mcwpInfo.waypoints[m_mcwpInfo.numWaypoints] = *pWay->getLocation();
+		if (pWay->getNumLinks()>0) {
+			pWay = pWay->getLink(0);
+		} else {
+			pWay = NULL;
+		}	
+		Vector2 dir(m_mcwpInfo.waypoints[m_mcwpInfo.numWaypoints].x-m_mcwpInfo.waypoints[m_mcwpInfo.numWaypoints-1].x, m_mcwpInfo.waypoints[m_mcwpInfo.numWaypoints].y-m_mcwpInfo.waypoints[m_mcwpInfo.numWaypoints-1].y);
+		if (dir.Length()<MIN_DELTA) {
+			if (pWay) {
+				m_mcwpInfo.numWaypoints--; // drop this one.
+			} else {
+				m_mcwpInfo.waypoints[m_mcwpInfo.numWaypoints-1] = m_mcwpInfo.waypoints[m_mcwpInfo.numWaypoints];
+				m_mcwpInfo.numWaypoints--; // Push this one back.
+			}
+		}
+	}
+	setupWaypointPath(orient);
+}
+
+// ------------------------------------------------------------------------------------------------
+/** Calculates angles and distances for moving along a waypoint path.  Sets up parameters that get
+ * evaluated in draw(). */
+// ------------------------------------------------------------------------------------------------
+void W3DView::setupWaypointPath(Bool orient)
+{
+	m_mcwpInfo.curSegment = 1;
+	m_mcwpInfo.curSegDistance = 0;
+	m_mcwpInfo.totalDistance = 0;
+	m_mcwpInfo.rollingAverageFrames = 1;
+	Int i;
+	Real angle = getAngle();
+	for (i=1; i<m_mcwpInfo.numWaypoints; i++) {
+		Vector2 dir(m_mcwpInfo.waypoints[i+1].x-m_mcwpInfo.waypoints[i].x, m_mcwpInfo.waypoints[i+1].y-m_mcwpInfo.waypoints[i].y);
+		m_mcwpInfo.waySegLength[i] = dir.Length();
+		m_mcwpInfo.totalDistance += m_mcwpInfo.waySegLength[i];
+		if (orient) {
+			angle = WWMath::Acos(dir.X/m_mcwpInfo.waySegLength[i]);
+			if (dir.Y<0.0f) {
+				angle = -angle;
+			}
+
+			// Default camera is rotated 90 degrees, so match.
+			angle -= PI/2;
+			normAngle(angle);
+		}
+		//DEBUG_LOG(("Original Index %d, angle %.2f\n", i, angle*180/PI));
+		m_mcwpInfo.cameraAngle[i] = angle;
+	}
+	m_mcwpInfo.cameraAngle[1] = getAngle();	
+	m_mcwpInfo.cameraAngle[m_mcwpInfo.numWaypoints] = m_mcwpInfo.cameraAngle[m_mcwpInfo.numWaypoints-1];	
+	for (i=m_mcwpInfo.numWaypoints-1; i>1; i--) {
+		m_mcwpInfo.cameraAngle[i] = (m_mcwpInfo.cameraAngle[i] + m_mcwpInfo.cameraAngle[i-1]) / 2;  
+	}
+	m_mcwpInfo.waySegLength[m_mcwpInfo.numWaypoints+1] = m_mcwpInfo.waySegLength[m_mcwpInfo.numWaypoints];	
+
+	// Prevent a possible divide by zero.
+	if (m_mcwpInfo.totalDistance<1.0) {
+		m_mcwpInfo.waySegLength[m_mcwpInfo.numWaypoints-1] += 1.0-m_mcwpInfo.totalDistance;
+		m_mcwpInfo.totalDistance = 1.0;
+	}
+
+	Real curDistance = 0;
+	Coord3D finalPos = m_mcwpInfo.waypoints[m_mcwpInfo.numWaypoints];
+	Real newGround = TheTerrainLogic->getGroundHeight(finalPos.x, finalPos.y);
+	for (i=0; i<=m_mcwpInfo.numWaypoints+1; i++) {
+		Real factor2 = curDistance / m_mcwpInfo.totalDistance;
+		Real factor1 = 1.0-factor2;
+		m_mcwpInfo.timeMultiplier[i] = m_timeMultiplier;
+		m_mcwpInfo.groundHeight[i] = m_groundLevel*factor1 + newGround*factor2;
+		curDistance += m_mcwpInfo.waySegLength[i];
+		//DEBUG_LOG(("New Index %d, angle %.2f\n", i, m_mcwpInfo.cameraAngle[i]*180/PI));
+	}
+
+	// Pad the end.
+	m_mcwpInfo.waypoints[m_mcwpInfo.numWaypoints+1] = m_mcwpInfo.waypoints[m_mcwpInfo.numWaypoints];
+	Coord3D cur = m_mcwpInfo.waypoints[m_mcwpInfo.numWaypoints];
+	Coord3D prev = m_mcwpInfo.waypoints[m_mcwpInfo.numWaypoints-1];
+	m_mcwpInfo.waypoints[m_mcwpInfo.numWaypoints+1].x += cur.x-prev.x;
+	m_mcwpInfo.waypoints[m_mcwpInfo.numWaypoints+1].y += cur.y-prev.y;
+	m_mcwpInfo.cameraAngle[m_mcwpInfo.numWaypoints+1] = m_mcwpInfo.cameraAngle[m_mcwpInfo.numWaypoints];	
+	m_mcwpInfo.groundHeight[m_mcwpInfo.numWaypoints+1] = newGround;	
+
+
+	cur = m_mcwpInfo.waypoints[2];
+	prev = m_mcwpInfo.waypoints[1];
+	m_mcwpInfo.waypoints[0].x -= cur.x-prev.x;
+	m_mcwpInfo.waypoints[0].y -= cur.y-prev.y;
+
+	m_doingMoveCameraOnWaypointPath = m_mcwpInfo.numWaypoints>1;
+	m_CameraArrivedAtWaypointOnPathFlag = false;
+	m_doingRotateCamera = false;
+
+	m_mcwpInfo.elapsedTimeMilliseconds = 0;
+	m_mcwpInfo.curShutter = m_mcwpInfo.shutter;
+}
+
+// ------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------
+static Real makeQuadraticS(Real t) 
+{
+	// for t = linear 0-1, convert to quadratic s where 0==0, 0.5==0.5 && 1.0 == 1.0.
+	Real tPrime = t;
+	if (t<0.5) {
+		tPrime = 0.5 * (2*t*2*t);
+	} else {
+		tPrime = (t-0.5)*2;
+		tPrime = WWMath::Sqrt(tPrime);
+		tPrime = 0.5 + 0.5*(tPrime);
+	}
+	return tPrime*0.5 + t*0.5;
+}
+
+// ------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------
+void W3DView::rotateCameraOneFrame(void)
+{
+	m_rcInfo.curFrame++;
+	if (TheGlobalData->m_disableCameraMovement) {
+		if (m_rcInfo.curFrame >= m_rcInfo.numFrames + m_rcInfo.numHoldFrames) {
+			m_doingRotateCamera = false;
+			m_freezeTimeForCameraMovement = false;
+		}
+		return;
+	}
+
+	if (m_rcInfo.trackObject)
+	{
+		if (m_rcInfo.curFrame <= m_rcInfo.numFrames + m_rcInfo.numHoldFrames)
+		{
+			const Object *obj = TheGameLogic->findObjectByID(m_rcInfo.target.targetObjectID);
+			if (obj)
+			{
+				// object has not been destroyed
+				m_rcInfo.target.targetObjectPos = *obj->getPosition();
+			}
+
+			const Vector2 dir(m_rcInfo.target.targetObjectPos.x - m_pos.x, m_rcInfo.target.targetObjectPos.y - m_pos.y);
+			const Real dirLength = dir.Length();
+			if (dirLength>=0.1f)
+			{
+				Real angle = WWMath::Acos(dir.X/dirLength);
+				if (dir.Y<0.0f) {
+					angle = -angle;
+				}
+				// Default camera is rotated 90 degrees, so match.
+				angle -= PI/2;
+				normAngle(angle);
+
+				if (m_rcInfo.curFrame <= m_rcInfo.numFrames)
+				{
+					Real factor = m_rcInfo.ease(((Real)m_rcInfo.curFrame)/m_rcInfo.numFrames);
+					Real angleDiff = angle - m_angle;
+					normAngle(angleDiff);
+					angleDiff *= factor;
+					m_angle += angleDiff;
+					normAngle(m_angle);
+					m_timeMultiplier = m_rcInfo.startTimeMultiplier + REAL_TO_INT_FLOOR(0.5 + (m_rcInfo.endTimeMultiplier-m_rcInfo.startTimeMultiplier)*factor);
+				}
+				else
+				{
+					m_angle = angle;
+				}
+			}
+		}
+	}
+	else if (m_rcInfo.curFrame <= m_rcInfo.numFrames)
+	{
+		Real factor = m_rcInfo.ease(((Real)m_rcInfo.curFrame)/m_rcInfo.numFrames);
+		m_angle = WWMath::Lerp(m_rcInfo.angle.startAngle, m_rcInfo.angle.endAngle, factor);
+		normAngle(m_angle);
+		m_timeMultiplier = m_rcInfo.startTimeMultiplier + REAL_TO_INT_FLOOR(0.5 + (m_rcInfo.endTimeMultiplier-m_rcInfo.startTimeMultiplier)*factor);
+	}
+
+
+	if (m_rcInfo.curFrame >= m_rcInfo.numFrames + m_rcInfo.numHoldFrames) {
+		m_doingRotateCamera = false;
+		m_freezeTimeForCameraMovement = false;
+		if (! m_rcInfo.trackObject)
+		{
+			m_angle = m_rcInfo.angle.endAngle;
+		}
+	}
+}
+
+// ------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------
+void W3DView::zoomCameraOneFrame(void)
+{
+	m_zcInfo.curFrame++;
+	if (TheGlobalData->m_disableCameraMovement) {
+		if (m_zcInfo.curFrame >= m_zcInfo.numFrames) {
+			m_doingZoomCamera = false;
+		}
+		return;
+	}
+	if (m_zcInfo.curFrame <= m_zcInfo.numFrames)
+	{
+		// not just holding; do the camera adjustment
+		Real factor = m_zcInfo.ease(((Real)m_zcInfo.curFrame)/m_zcInfo.numFrames);
+		m_zoom = WWMath::Lerp(m_zcInfo.startZoom, m_zcInfo.endZoom, factor);
+	}
+
+	if (m_zcInfo.curFrame >= m_zcInfo.numFrames) {
+		m_doingZoomCamera = false;
+		m_zoom = m_zcInfo.endZoom;
+	}
+
+	//DEBUG_LOG(("W3DView::zoomCameraOneFrame() - m_zoom = %g\n", m_zoom));
+}
+
+// ------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------
+void W3DView::pitchCameraOneFrame(void)
+{
+	m_pcInfo.curFrame++;
+	if (TheGlobalData->m_disableCameraMovement) {
+		if (m_pcInfo.curFrame >= m_pcInfo.numFrames) {
+			m_doingPitchCamera = false;
+		}
+		return;
+	}
+	if (m_pcInfo.curFrame <= m_pcInfo.numFrames)
+	{
+		// not just holding; do the camera adjustment
+		Real factor = m_pcInfo.ease(((Real)m_pcInfo.curFrame)/m_pcInfo.numFrames);
+		m_FXPitch = WWMath::Lerp(m_pcInfo.startPitch, m_pcInfo.endPitch, factor);
+	}
+
+	if (m_pcInfo.curFrame >= m_pcInfo.numFrames) {
+		m_doingPitchCamera = false;
+		m_FXPitch = m_pcInfo.endPitch;
+	}
+}
+
+// ------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------
+void W3DView::moveAlongWaypointPath(Int milliseconds)
+{
+	m_mcwpInfo.elapsedTimeMilliseconds += milliseconds;
+	if (TheGlobalData->m_disableCameraMovement) {
+		if (m_mcwpInfo.elapsedTimeMilliseconds>m_mcwpInfo.totalTimeMilliseconds) {
+			m_doingMoveCameraOnWaypointPath = false;
+			m_freezeTimeForCameraMovement = false;
+		}
+		return;
+	}
+	if (m_mcwpInfo.elapsedTimeMilliseconds>m_mcwpInfo.totalTimeMilliseconds) {
+		m_doingMoveCameraOnWaypointPath = false;
+		m_CameraArrivedAtWaypointOnPathFlag = false;
+
+		m_freezeTimeForCameraMovement = false;
+		m_angle = m_mcwpInfo.cameraAngle[m_mcwpInfo.numWaypoints];
+
+		m_groundLevel = m_mcwpInfo.groundHeight[m_mcwpInfo.numWaypoints];
+		/////////////////////m_cameraOffset.z = m_groundLevel+TheGlobalData->m_cameraHeight;
+		m_cameraOffset.y = -(m_cameraOffset.z / tan(TheGlobalData->m_cameraPitch * (PI / 180.0)));
+		m_cameraOffset.x = -(m_cameraOffset.y * tan(TheGlobalData->m_cameraYaw * (PI / 180.0)));
+
+		Coord3D pos = m_mcwpInfo.waypoints[m_mcwpInfo.numWaypoints];
+		pos.z = 0;
+		setPosition(&pos);
+		// Note - assuming that the scripter knows what he is doing, we adjust the constraints so that
+		// the scripted action can occur.
+		m_cameraConstraint.lo.x = minf(m_cameraConstraint.lo.x, pos.x);
+		m_cameraConstraint.hi.x = maxf(m_cameraConstraint.hi.x, pos.x);
+		m_cameraConstraint.lo.y = minf(m_cameraConstraint.lo.y, pos.y);
+		m_cameraConstraint.hi.y = maxf(m_cameraConstraint.hi.y, pos.y);
+		return;
+	}
+
+	const Real totalTime = m_mcwpInfo.totalTimeMilliseconds;
+	const Real deltaTime = m_mcwpInfo.ease(m_mcwpInfo.elapsedTimeMilliseconds/totalTime) -
+		m_mcwpInfo.ease((m_mcwpInfo.elapsedTimeMilliseconds - milliseconds)/totalTime);
+	m_mcwpInfo.curSegDistance += deltaTime*m_mcwpInfo.totalDistance;
+	while (m_mcwpInfo.curSegDistance >= m_mcwpInfo.waySegLength[m_mcwpInfo.curSegment]) {
+
+		if ( m_doingMoveCameraOnWaypointPath )
+		{
+			//WWDEBUG_SAY(( "MBL TEST: Camera waypoint along path reached!\n" ));
+			m_CameraArrivedAtWaypointOnPathFlag = true;
+		}
+
+		m_mcwpInfo.curSegDistance -= m_mcwpInfo.waySegLength[m_mcwpInfo.curSegment];
+		m_mcwpInfo.curSegment++;
+		if (m_mcwpInfo.curSegment >= m_mcwpInfo.numWaypoints) { 
+			m_mcwpInfo.totalTimeMilliseconds = 0; // Will end following next frame.
+			return;
+		}
+	}
+	Real avgFactor = 1.0/m_mcwpInfo.rollingAverageFrames;
+	m_mcwpInfo.curShutter--;
+	if (m_mcwpInfo.curShutter>0) {
+		return;
+	}
+	m_mcwpInfo.curShutter = m_mcwpInfo.shutter;
+	Real factor = m_mcwpInfo.curSegDistance / m_mcwpInfo.waySegLength[m_mcwpInfo.curSegment];
+	if (m_mcwpInfo.curSegment == m_mcwpInfo.numWaypoints-1) {
+		avgFactor = avgFactor + (1.0-avgFactor)*factor;
+	}
+	Real factor1;
+	Real factor2;
+	factor1 = 1.0-factor;
+	//factor1 = makeQuadraticS(factor1);
+	factor2 = 1.0-factor1;
+	Real angle1 = m_mcwpInfo.cameraAngle[m_mcwpInfo.curSegment];
+	Real angle2 = m_mcwpInfo.cameraAngle[m_mcwpInfo.curSegment+1];
+	if (angle2-angle1 > PI) angle1 += 2*PI;
+	if (angle2-angle1 < -PI) angle1 -= 2*PI;
+	Real angle = angle1 * (factor1) + angle2 * (factor2); 
+
+	normAngle(angle);
+	Real deltaAngle = angle-m_angle;
+	normAngle(deltaAngle);
+	if (fabs(deltaAngle) > PI/10) {
+		DEBUG_LOG(("Huh.\n"));
+	}
+	m_angle += avgFactor*(deltaAngle);
+	normAngle(m_angle);
+
+	Real timeMultiplier = m_mcwpInfo.timeMultiplier[m_mcwpInfo.curSegment]*factor1 + 
+			m_mcwpInfo.timeMultiplier[m_mcwpInfo.curSegment+1]*factor2;
+	m_timeMultiplier = REAL_TO_INT_FLOOR(0.5 + timeMultiplier);
+
+	m_groundLevel = m_mcwpInfo.groundHeight[m_mcwpInfo.curSegment]*factor1 + 
+			m_mcwpInfo.groundHeight[m_mcwpInfo.curSegment+1]*factor2;
+	//////////////m_cameraOffset.z = m_groundLevel+TheGlobalData->m_cameraHeight;
+	m_cameraOffset.y = -(m_cameraOffset.z / tan(TheGlobalData->m_cameraPitch * (PI / 180.0)));
+	m_cameraOffset.x = -(m_cameraOffset.y * tan(TheGlobalData->m_cameraYaw * (PI / 180.0)));
+
+	Coord3D start, mid, end;
+	if (factor<0.5) {
+		start = m_mcwpInfo.waypoints[m_mcwpInfo.curSegment-1];
+		start.x += m_mcwpInfo.waypoints[m_mcwpInfo.curSegment].x;
+		start.y += m_mcwpInfo.waypoints[m_mcwpInfo.curSegment].y;
+		start.x /= 2;
+		start.y /= 2;
+		mid = m_mcwpInfo.waypoints[m_mcwpInfo.curSegment];
+		end = m_mcwpInfo.waypoints[m_mcwpInfo.curSegment];
+		end.x += m_mcwpInfo.waypoints[m_mcwpInfo.curSegment+1].x;
+		end.y += m_mcwpInfo.waypoints[m_mcwpInfo.curSegment+1].y;
+		end.x /= 2;
+		end.y /= 2;
+		factor += 0.5;
+	} else {
+		start = m_mcwpInfo.waypoints[m_mcwpInfo.curSegment];
+		start.x += m_mcwpInfo.waypoints[m_mcwpInfo.curSegment+1].x;
+		start.y += m_mcwpInfo.waypoints[m_mcwpInfo.curSegment+1].y;
+		start.x /= 2;
+		start.y /= 2;
+		mid = m_mcwpInfo.waypoints[m_mcwpInfo.curSegment+1];
+		end = m_mcwpInfo.waypoints[m_mcwpInfo.curSegment+1];
+		end.x += m_mcwpInfo.waypoints[m_mcwpInfo.curSegment+2].x;
+		end.y += m_mcwpInfo.waypoints[m_mcwpInfo.curSegment+2].y;
+		end.x /= 2;
+		end.y /= 2;
+		factor -= 0.5;
+	}
+
+	Coord3D result = start;
+	result.x += factor*(end.x-start.x);
+	result.y += factor*(end.y-start.y);
+	result.x += (1-factor)*factor*(mid.x-end.x + mid.x-start.x);
+	result.y += (1-factor)*factor*(mid.y-end.y + mid.y-start.y);
+	result.z = 0;
+/*
+	static Real prevGround = 0;
+	DEBUG_LOG(("Dx %.2f, dy %.2f, DeltaANgle = %.2f, %.2f DeltaGround %.2f\n", m_pos.x-result.x, m_pos.y-result.y, deltaAngle, m_groundLevel, m_groundLevel-prevGround));
+	prevGround = m_groundLevel;
+*/
+	setPosition(&result);
+	// Note - assuming that the scripter knows what he is doing, we adjust the constraints so that
+	// the scripted action can occur.
+	m_cameraConstraint.lo.x = minf(m_cameraConstraint.lo.x, result.x);
+	m_cameraConstraint.hi.x = maxf(m_cameraConstraint.hi.x, result.x);
+	m_cameraConstraint.lo.y = minf(m_cameraConstraint.lo.y, result.y);
+	m_cameraConstraint.hi.y = maxf(m_cameraConstraint.hi.y, result.y);
+
+}
+
+
+// ------------------------------------------------------------------------------------------------
+/** Add an impulse force to shake the camera.
+ * The camera shake is a simple simulation of an oscillating spring/damper.
+ * The idea is that some sort of shock has "pushed" the camera once, as an
+ * impluse, after which the camera vibrates back to its rest position.
+ * @todo This should be part of "View", not "W3DView". */
+// ------------------------------------------------------------------------------------------------
+void W3DView::shake( const Coord3D *epicenter, CameraShakeType shakeType )
+{
+	LOGIC_CENSUS( CENSUS_TACTICALVIEW );
+	if (!TheGlobalData->m_cameraShake)
+		return;
+
+	Real angle = GameClientRandomValueReal( 0, 2*PI );
+
+	m_shakeAngleCos = (Real)cos( angle );
+	m_shakeAngleSin = (Real)sin( angle );
+
+	Real intensity = 0.0f;
+	switch( shakeType )
+	{
+		case SHAKE_SUBTLE:
+			intensity = TheGlobalData->m_shakeSubtleIntensity;
+			break;
+
+		case SHAKE_NORMAL:
+			intensity = TheGlobalData->m_shakeNormalIntensity;
+			break;
+
+		case SHAKE_STRONG:
+			intensity = TheGlobalData->m_shakeStrongIntensity;
+			break;
+
+		case SHAKE_SEVERE:
+			intensity = TheGlobalData->m_shakeSevereIntensity;
+			break;
+		
+		case SHAKE_CINE_EXTREME:
+			intensity = TheGlobalData->m_shakeCineExtremeIntensity;
+			break;
+
+		case SHAKE_CINE_INSANE:
+			intensity = TheGlobalData->m_shakeCineInsaneIntensity;
+			break;
+	}
+
+	// intensity falls off with distance
+	const Coord3D *viewPos = getPosition();
+	Coord3D d;
+	d.x = epicenter->x - viewPos->x;
+	d.y = epicenter->y - viewPos->y;
+	/// @todo make this 3D once we have the real "lookat" spot
+	//d.z = epicenter->z - viewPos->z;
+
+	Real dist = (Real)sqrt( d.x*d.x + d.y*d.y );
+
+	// Every SEVERE shake (a nuke, a Scud warhead, a bomb truck) is a kick: three times the range, since
+	// at 150 units a nuke in plain view moved nothing at all, a third harder at the epicentre, up to
+	// MaxShakeIntensity, and no rumble after it.  Not under Classic or Direct3D 9.
+	const Bool kick = shakeType == SHAKE_SEVERE && !TheGlobalData->m_classicGraphics && Direct3D11_Present_Is_Enabled();
+	const Real range = TheGlobalData->m_maxShakeRange * (kick ? 3.0f : 1.0f);
+	if (dist > range)
+		return;
+
+	// A square of the remaining distance rather than a straight line, and half as much again at the
+	// epicentre: a shell landing under the camera kicks it hard, one at the edge of the range barely
+	// moves it.  The two meet the old line at about a third of the range.
+	const Real SHAKE_NEAR_BOOST = 1.5f;
+	const Real nearness = 1.0f - (dist/range);
+	intensity *= SHAKE_NEAR_BOOST * nearness * nearness * (kick ? 1.33f : 1.0f);
+
+	// add intensity and clamp
+	m_shakeIntensity += intensity;
+	m_shakeKick = kick;
+
+	// Held at the ceiling.  EA's line put it back to 3.0 once the sum passed MaxShakeIntensity, so
+	// the hit that took a barrage over the top shook the camera less than the one before it.
+	if (m_shakeIntensity > TheGlobalData->m_maxShakeIntensity)
+		m_shakeIntensity = TheGlobalData->m_maxShakeIntensity;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** A blast that bends the picture.  Only the Direct3D 11 post chain draws it: under Direct3D 9 the
+	* warps are handed over all the same and no pass reads them, and off Windows the list is dropped
+	* at the next draw.  A fifth blast on a full list pushes the oldest off. */
+//-------------------------------------------------------------------------------------------------
+void W3DView::addScreenDistortion( const Coord3D *epicenter, const ScreenDistortionInfo &info )
+{
+	// A Scud Storm missile plays its detonation FX twice, once from the missile and once from the
+	// damage weapon it fires, and the Chemical general's adds a Scud launcher's on top.  One blast
+	// in one place on one frame bends the picture once: the first to arrive is kept.
+	const UnsignedInt now = TheGameClient->getFrame();
+	for (Int i = 0; i < m_distortionCount; ++i)
+	{
+		const ScreenDistortion &other = m_distortions[i];
+		const Real dx = other.m_epicenter.x - epicenter->x;
+		const Real dy = other.m_epicenter.y - epicenter->y;
+		const Real sameSpot = 0.25f * other.m_info.m_radius;
+		if (now - other.m_startFrame <= LOGICFRAMES_PER_RETAIL_FRAME && dx * dx + dy * dy < sameSpot * sameSpot)
+			return;
+	}
+
+	if (m_distortionCount == MAX_SCREEN_DISTORTIONS)
+	{
+		for (Int i = 1; i < MAX_SCREEN_DISTORTIONS; ++i)
+			m_distortions[i - 1] = m_distortions[i];
+		--m_distortionCount;
+	}
+	ScreenDistortion &added = m_distortions[m_distortionCount++];
+	added.m_epicenter = *epicenter;
+	added.m_startFrame = now;
+	added.m_info = info;
+}
+
+static const Real MAX_DISTORTION_SCREEN_RADIUS = 0.35f;	///< fraction of the screen's height
+
+/** How far past the radius the ring runs.  Stopping at the radius it spent most of its strength
+	* under the fireball, where nothing behind it shows the bend; carried half as far again it rolls
+	* out over open ground while it still has the strength to be seen. */
+static const Real RING_TRAVEL = 1.5f;
+
+static Real distortionEase( Real x )
+{
+	return x * x * (3.0f - 2.0f * x);
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Ages the blasts on client frames, so a paused game holds the ring where it is, and blends into
+	* the next frame the way smooth motion blends the units, so at 120 fps the ring grows every frame
+	* rather than in thirtieths of a second.  The pull rises over the first 70% of its time and lets
+	* go over the rest, then the ring runs out past the radius, decelerating and widening, its
+	* strength falling off in a straight line so it is still there when it reaches clear ground.
+	* The world radius becomes a screen one by projecting the blast and a point a radius away along
+	* the camera's right vector, which is square to the line of sight and so gives the same size
+	* whichever way the camera is turned. */
+//-------------------------------------------------------------------------------------------------
+void W3DView::updateScreenDistortions( void )
+{
+#if defined(_WIN32)
+	DX11PostWarp warps[MAX_SCREEN_DISTORTIONS];
+	Int warpCount = 0;
+	const Real displayWidth = (Real)TheDisplay->getWidth();
+	const Real displayHeight = (Real)TheDisplay->getHeight();
+	const UnsignedInt frame = TheGameClient->getFrame();
+
+	Int kept = 0;
+	for (Int i = 0; i < m_distortionCount; ++i)
+	{
+		const ScreenDistortion &blast = m_distortions[i];
+		const ScreenDistortionInfo &info = blast.m_info;
+		const Real pullFrames = (Real)info.m_pullFrames;
+		const Real waveFrames = (Real)info.m_waveFrames;
+		Real age = (Real)(frame - blast.m_startFrame) + TheSmoothMotionAlpha - 1.0f;
+		if (age < 0.0f)
+			age = 0.0f;
+		if (age >= pullFrames + waveFrames)
+			continue;		// spent, or from a game before this one
+		m_distortions[kept++] = blast;
+
+		Real pull = 0.0f;
+		Real ringReach = 0.0f;
+		Real ringWidth = info.m_waveWidth;
+		Real ringStrength = 0.0f;
+		if (age < pullFrames)
+		{
+			const Real s = age / pullFrames;
+			pull = info.m_pullStrength * (s < 0.7f ? distortionEase(s / 0.7f) : 1.0f - distortionEase((s - 0.7f) / 0.3f));
+		}
+		else
+		{
+			const Real u = (age - pullFrames) / waveFrames;
+			const Real left = 1.0f - u;
+			ringReach = RING_TRAVEL * (1.0f - left * left);
+			ringWidth = info.m_waveWidth * (0.5f + u);
+			ringStrength = info.m_waveStrength * left * (u < 0.06f ? u / 0.06f : 1.0f);
+		}
+
+		ICoord2D centre;
+		if (worldToScreenTriReturn(&blast.m_epicenter, &centre) == WTS_INVALID)
+			continue;
+		const Vector3 right = m_3DCamera->Get_Transform().Get_X_Vector();
+		Coord3D edge = blast.m_epicenter;
+		edge.x += right.X * info.m_radius;
+		edge.y += right.Y * info.m_radius;
+		edge.z += right.Z * info.m_radius;
+		ICoord2D edgeScreen;
+		if (worldToScreenTriReturn(&edge, &edgeScreen) == WTS_INVALID)
+			continue;
+		const Real dx = (Real)(edgeScreen.x - centre.x);
+		const Real dy = (Real)(edgeScreen.y - centre.y);
+		const Real screenRadius = sqrtf(dx * dx + dy * dy);
+		if (screenRadius < 1.0f)
+			continue;
+
+		// The dome's footprint on the ground toward the camera: a radius along the camera's
+		// backward direction laid flat, which the pitch shortens on screen.  Looking straight down
+		// there is no such direction and the footprint is as deep as it is wide.
+		Real squash = 1.0f;
+		const Vector3 back = m_3DCamera->Get_Transform().Get_Z_Vector();
+		const Real flatLength = sqrtf(back.X * back.X + back.Y * back.Y);
+		if (flatLength > 0.01f)
+		{
+			Coord3D front = blast.m_epicenter;
+			front.x += back.X / flatLength * info.m_radius;
+			front.y += back.Y / flatLength * info.m_radius;
+			ICoord2D frontScreen;
+			if (worldToScreenTriReturn(&front, &frontScreen) != WTS_INVALID)
+			{
+				const Real fx = (Real)(frontScreen.x - centre.x);
+				const Real fy = (Real)(frontScreen.y - centre.y);
+				squash = sqrtf(fx * fx + fy * fy) / screenRadius;
+				if (squash > 1.0f)
+					squash = 1.0f;
+			}
+		}
+
+		DX11PostWarp &warp = warps[warpCount++];
+		warp.CentreX = (Real)centre.x / displayWidth;
+		warp.CentreY = (Real)centre.y / displayHeight;
+		// Zoomed in, a nuke's radius is wider than the screen and the pull moved the whole picture;
+		// held to about a third of the height it stays a blast in the frame rather than the frame.
+		warp.Radius = screenRadius / displayHeight;
+		if (warp.Radius > MAX_DISTORTION_SCREEN_RADIUS)
+			warp.Radius = MAX_DISTORTION_SCREEN_RADIUS;
+		warp.Pull = pull;
+		warp.RingRadius = warp.Radius * ringReach;
+		warp.RingWidth = warp.Radius * ringWidth;
+		warp.RingStrength = ringStrength;
+		warp.RingSquash = squash;
+	}
+	m_distortionCount = kept;
+	DX11Post_Set_Warps(warps, (unsigned)warpCount);
+#else
+	m_distortionCount = 0;
+#endif
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Transformt he screen pixel coord passed in, to a world coordinate at the specified
+	* z value */
+//-------------------------------------------------------------------------------------------------
+void W3DView::screenToWorldAtZ( const ICoord2D *s, Coord3D *w, Real z )
+{
+	Vector3 rayStart, rayEnd;
+	
+	getPickRay( s, &rayStart, &rayEnd );
+	w->x = Vector3::Find_X_At_Z( z, rayStart, rayEnd );
+	w->y = Vector3::Find_Y_At_Z( z, rayStart, rayEnd );
+	w->z = z;
+
+}  // end screenToWorldAtZ
+
+void W3DView::cameraEnableSlaveMode(const AsciiString & objectName, const AsciiString & boneName)
+{
+	m_isCameraSlaved = true;
+	m_cameraSlaveObjectName = objectName;
+	m_cameraSlaveObjectBoneName = boneName;
+}
+
+void W3DView::cameraDisableSlaveMode(void)	
+{
+	m_isCameraSlaved = false;
+}
+
+void W3DView::cameraEnableRealZoomMode(void) //WST added 10/18/2002
+{
+	m_useRealZoomCam = true;
+	m_FXPitch = 1.0f;	//Reset to default
+	//m_zoom = 1.0f;
+	updateView();
+}
+
+void W3DView::cameraDisableRealZoomMode(void) //WST added 10/18/2002
+{
+	m_useRealZoomCam = false;
+	m_FXPitch = 1.0f;	//Reset to default
+	//m_zoom = 1.0f;
+	m_FOV = 50.0f * PI/180.0f;
+	m_recalcCamera = true;
+	updateView();
+}
+
+void W3DView::Add_Camera_Shake (const Coord3D & position,float radius,float duration,float power) //WST added 11/13/02
+{
+	if (!TheGlobalData->m_cameraShake)
+		return;
+
+	Vector3 vpos;
+
+	vpos.X = position.x;
+	vpos.Y = position.y;
+	vpos.Z = position.z;
+
+
+	CameraShakerSystem.Add_Camera_Shake(vpos,radius,duration,power);
+}
+

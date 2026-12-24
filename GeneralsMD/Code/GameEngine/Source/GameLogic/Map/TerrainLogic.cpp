@@ -1,0 +1,3633 @@
+/*
+**	Command & Conquer Generals Zero Hour(tm)
+**	Copyright 2025 Electronic Arts Inc.
+**
+**	This program is free software: you can redistribute it and/or modify
+**	it under the terms of the GNU General Public License as published by
+**	the Free Software Foundation, either version 3 of the License, or
+**	(at your option) any later version.
+**
+**	This program is distributed in the hope that it will be useful,
+**	but WITHOUT ANY WARRANTY; without even the implied warranty of
+**	MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+**	GNU General Public License for more details.
+**
+**	You should have received a copy of the GNU General Public License
+**	along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+// Modified 2025-2026 by Olcay Seygan for Zero Hour Reforged; see the git history.
+// Modified 2026 by İlyas Akın for the macOS/Linux port; see NOTICE.md and the git history.
+// Modified for Zero Hour Classic +, December 2026, by Criteria with Claude (AI by Anthropic)
+
+////////////////////////////////////////////////////////////////////////////////
+//																																						//
+//  (c) 2001-2003 Electronic Arts Inc.																				//
+//																																						//
+////////////////////////////////////////////////////////////////////////////////
+
+// FILE: TerrainLogic.cpp /////////////////////////////////////////////////////////////////////////
+// Logical terrain representation for the game logic side
+// Author: Colin Day, April 2001
+///////////////////////////////////////////////////////////////////////////////////////////////////
+
+#include "PreRTS.h"	// This must go first in EVERY cpp file int the GameEngine
+
+
+#include "Common/DataChunk.h"
+#include "Common/GameState.h"
+#include "Common/LogicThread.h"		// (G115u) getWaterHandle: the logic asks the area grid
+#include "Common/MapObject.h"
+#include "Common/Radar.h"
+#include "Common/ThingFactory.h"
+#include "Common/ThingTemplate.h"
+#include "Common/WellKnownKeys.h"
+#include "Common/Xfer.h"
+
+#include "GameClient/TerrainVisual.h"
+
+#include "GameLogic/AI.h"
+#include "GameLogic/AIPathfind.h"
+#include "GameLogic/GameLogic.h"
+#include "GameLogic/Damage.h"
+#include "GameLogic/Object.h"
+#include "GameLogic/PartitionManager.h"
+#include "GameLogic/PolygonTrigger.h"
+#include "GameLogic/Scripts.h"
+#include "GameLogic/SidesList.h"
+#include "GameLogic/TerrainLogic.h"
+#include "GameLogic/WorldHeightMapData.h"		// (G91) the air floor
+#include "GameNetwork/GameInfo.h"		// (G91) RULES_GENERATION_G91
+#include "GameLogic/Module/AIUpdate.h"		// (tide)
+#include "GameLogic/Module/BodyModule.h"
+#include "GameLogic/Module/ContainModule.h"		// (tide)
+#include "GameLogic/Module/BridgeBehavior.h"
+#include "GameLogic/Module/BridgeTowerBehavior.h"
+#include "GameLogic/GhostObject.h"
+
+#include "WWMath/plane.h"
+#include "WWMath/tri.h"
+
+#ifdef _INTERNAL
+// for occasional debugging...
+//#pragma optimize("", off)
+//#pragma MESSAGE("************************************** WARNING, optimization disabled for debugging purposes")
+#endif
+
+// GLOBALS ////////////////////////////////////////////////////////////////////////////////////////
+TerrainLogic *TheTerrainLogic = NULL;
+
+// STATIC /////////////////////////////////////////////////////////////////////////////////////////
+WaterHandle TerrainLogic::m_gridWaterHandle;
+static const Int GRID_WATER_TRIGGER_ID = -1;	///< the save's trigger ID for the grid, which has no polygon; map IDs start at 0
+
+// Waypoint ///////////////////////////////////////////////////////////////////////////////////////
+
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+Waypoint::Waypoint(WaypointID id, AsciiString name, const Coord3D *pLoc, AsciiString label1, AsciiString label2, 
+									 AsciiString label3, Bool biDirectional) :
+m_name(name),
+m_pNext(NULL),
+m_location(*pLoc),
+m_id(id),
+m_pathLabel1(label1),
+m_pathLabel2(label2),
+m_pathLabel3(label3),
+m_numLinks(0),
+m_biDirectional(biDirectional)
+{
+	Int i;
+	for (i=0; i<MAX_LINKS; i++) {
+		m_links[i] = NULL;
+	}
+}  // end Waypoint
+
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+Waypoint::~Waypoint()
+{
+
+}  // end ~Waypoint
+
+// Bridge ////////////////////////////////////////////////////////////////////////////////////////
+
+// ------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------
+BridgeInfo::BridgeInfo()
+{
+
+	from.zero();
+	to.zero();
+	bridgeWidth = 0.0f;
+	fromLeft.zero();
+	fromRight.zero();
+	toLeft.zero();
+	toRight.zero();
+  bridgeIndex = 0;
+	curDamageState = BODY_PRISTINE;
+	damageStateChanged = FALSE;
+	bridgeObjectID = INVALID_ID;
+	for( Int i = 0; i < BRIDGE_MAX_TOWERS; ++i )
+		towerObjectID[ i ] = INVALID_ID;
+
+}
+
+// ------------------------------------------------------------------------------------------------
+/** Create a tower object for the bridge of the specified type (and therefore position) */
+// ------------------------------------------------------------------------------------------------
+Object *Bridge::createTower( Coord3D *worldPos,
+														 BridgeTowerType towerType, 
+														 const ThingTemplate *towerTemplate, 
+														 Object *bridge )
+{
+
+	// sanity
+	if( towerTemplate == NULL || bridge == NULL )
+	{
+
+		DEBUG_CRASH(( "Bridge::createTower(): Invalid params\n" ));
+		return NULL;
+
+	}  // end if
+
+	// create the tower object
+	Object *tower = TheThingFactory->newObject( towerTemplate, bridge->getTeam() );
+
+	// location information
+	Real angle = 0;
+	switch( towerType )
+	{
+		
+		// --------------------------------------------------------------------------------------------
+		case BRIDGE_TOWER_FROM_LEFT:
+			angle = bridge->getOrientation() + PI;
+			break;
+
+		// --------------------------------------------------------------------------------------------
+		case BRIDGE_TOWER_FROM_RIGHT:
+			angle = bridge->getOrientation() + PI;
+			break;
+
+		// --------------------------------------------------------------------------------------------
+		case BRIDGE_TOWER_TO_LEFT:
+			angle = bridge->getOrientation();
+			break;
+
+		// --------------------------------------------------------------------------------------------
+		case BRIDGE_TOWER_TO_RIGHT:
+			angle = bridge->getOrientation();
+			break;
+
+		// --------------------------------------------------------------------------------------------
+		default:
+			DEBUG_CRASH(( "Bridge::createTower - Unknown bridge tower type '%d'\n", towerType )); 
+			return NULL;
+
+	}  // end switch
+
+	// set the position and angle
+	tower->setPosition( worldPos );
+	tower->setOrientation( angle );
+
+	// tie it to the bridge
+	BridgeBehaviorInterface *bridgeInterface = BridgeBehavior::getBridgeBehaviorInterfaceFromObject( bridge );
+	DEBUG_ASSERTCRASH( bridgeInterface != NULL, ("Bridge::createTower - no 'BridgeBehaviorInterface' found\n") );
+	if( bridgeInterface )
+		bridgeInterface->setTower( towerType, tower );
+
+	// tie the bridge to us
+	BridgeTowerBehaviorInterface *bridgeTowerInterface = BridgeTowerBehavior::getBridgeTowerBehaviorInterfaceFromObject( tower );
+	DEBUG_ASSERTCRASH( bridgeTowerInterface != NULL, ("Bridge::createTower - no 'BridgeTowerBehaviorInterface' found\n") );
+	if( bridgeTowerInterface )
+	{
+
+		// set bridge object
+		bridgeTowerInterface->setBridge( bridge );
+
+		// save our position type
+		bridgeTowerInterface->setTowerType( towerType );
+
+	}  // end if
+
+	// if the bridge is indestructible, so is this tower
+	BodyModuleInterface *bridgeBody = bridge->getBodyModule();
+	if( bridgeBody->isIndestructible() )
+	{
+		BodyModuleInterface *towerBody = tower->getBodyModule();
+
+		towerBody->setIndestructible( TRUE );
+
+	}  // end if
+
+	// return the newly created tower
+	return tower;
+
+}  // end createTower
+
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+Bridge::Bridge(BridgeInfo &theInfo, Dict *props, AsciiString bridgeTemplateName) :
+m_bridgeInfo(theInfo)
+{
+
+	// save the template name
+	m_templateName = bridgeTemplateName;
+
+	//Coord3D fromLeft, fromRight, toLeft, toRight; /// The 4 corners of the rectangle that the bridge covers.
+	m_bounds.lo.x = m_bridgeInfo.fromLeft.x;
+	m_bounds.lo.y = m_bridgeInfo.fromLeft.y;
+	m_bounds.hi = m_bounds.lo;
+	if (m_bounds.lo.x > m_bridgeInfo.fromRight.x) m_bounds.lo.x = m_bridgeInfo.fromRight.x;
+	if (m_bounds.lo.y > m_bridgeInfo.fromRight.y) m_bounds.lo.y = m_bridgeInfo.fromRight.y;
+	if (m_bounds.hi.x < m_bridgeInfo.fromRight.x) m_bounds.hi.x = m_bridgeInfo.fromRight.x;
+	if (m_bounds.hi.y < m_bridgeInfo.fromRight.y) m_bounds.hi.y = m_bridgeInfo.fromRight.y;
+	if (m_bounds.lo.x > m_bridgeInfo.toLeft.x) m_bounds.lo.x = m_bridgeInfo.toLeft.x;
+	if (m_bounds.lo.y > m_bridgeInfo.toLeft.y) m_bounds.lo.y = m_bridgeInfo.toLeft.y;
+	if (m_bounds.hi.x < m_bridgeInfo.toLeft.x) m_bounds.hi.x = m_bridgeInfo.toLeft.x;
+	if (m_bounds.hi.y < m_bridgeInfo.toLeft.y) m_bounds.hi.y = m_bridgeInfo.toLeft.y;
+	if (m_bounds.lo.x > m_bridgeInfo.toRight.x) m_bounds.lo.x = m_bridgeInfo.toRight.x;
+	if (m_bounds.lo.y > m_bridgeInfo.toRight.y) m_bounds.lo.y = m_bridgeInfo.toRight.y;
+	if (m_bounds.hi.x < m_bridgeInfo.toRight.x) m_bounds.hi.x = m_bridgeInfo.toRight.x;
+	if (m_bounds.hi.y < m_bridgeInfo.toRight.y) m_bounds.hi.y = m_bridgeInfo.toRight.y;
+
+	m_bridgeInfo.curDamageState = BODY_PRISTINE;
+
+
+	static const ThingTemplate* genericBridgeTemplate = TheThingFactory->findTemplate("GenericBridge");
+	if (!genericBridgeTemplate) {
+		DEBUG_LOG(("*** GenericBridge template not found."));
+		return;
+	}
+	Object *bridge = TheThingFactory->newObject(genericBridgeTemplate, NULL);
+	Coord3D center;
+	center.x = (m_bridgeInfo.fromLeft.x + m_bridgeInfo.toRight.x)/2.0f;
+	center.y = (m_bridgeInfo.fromLeft.y + m_bridgeInfo.toRight.y)/2.0f;
+	center.z = (m_bridgeInfo.fromLeft.z + m_bridgeInfo.toRight.z)/2.0f;
+	bridge->setPosition(&center);
+	m_bridgeInfo.bridgeObjectID = bridge->getID();
+	bridge->updateObjValuesFromMapProperties(props);
+
+	//
+	// we'll say the angle of this object representing the bridge is from the 'from' side
+	// to the 'to' side.
+	//
+	Coord2D v;
+	v.x = m_bridgeInfo.toLeft.x - m_bridgeInfo.fromLeft.x;
+	v.y = m_bridgeInfo.toLeft.y - m_bridgeInfo.fromLeft.y;
+	bridge->setOrientation( v.toAngle() );
+
+	v.x = m_bridgeInfo.toLeft.x - m_bridgeInfo.toRight.x;
+	v.y = m_bridgeInfo.toLeft.y - m_bridgeInfo.toRight.y;
+	v.normalize();
+
+	// get the template of the bridge
+	TerrainRoadType *bridgeTemplate = TheTerrainRoads->findBridge( bridgeTemplateName );
+	if( bridgeTemplate == NULL ) {
+		DEBUG_LOG(( "*** Bridge Template Not Found '%s'.", bridgeTemplateName.str() ));
+		return;
+	}
+
+#define no_BRIDGE_TOWERS // since they aren't destructable, don't need towers.
+#if BRIDGE_TOWERS
+	// initialize each of the tower positions to that of the bridge info bounding rect
+	Coord3D towerPos[ BRIDGE_MAX_TOWERS ];
+	towerPos[ BRIDGE_TOWER_FROM_LEFT ] = m_bridgeInfo.fromLeft;
+	towerPos[ BRIDGE_TOWER_FROM_RIGHT ] = m_bridgeInfo.fromRight;
+	towerPos[ BRIDGE_TOWER_TO_LEFT ] = m_bridgeInfo.toLeft;
+	towerPos[ BRIDGE_TOWER_TO_RIGHT ] = m_bridgeInfo.toRight;
+
+	// create objects targetable objects for the 4 tower pieces
+	const ThingTemplate *towerTemplate;
+	BridgeTowerType type;
+	Object *tower;
+	Real offset = PATHFIND_CELL_SIZE_F/2.0f;
+	for( Int i = 0; i < BRIDGE_MAX_TOWERS; ++i )
+	{
+
+		// create the tower
+		type = (BridgeTowerType)i;
+		towerTemplate = TheThingFactory->findTemplate( bridgeTemplate->getTowerObjectName( type ) );
+		if (towerTemplate) {
+			offset = towerTemplate->getTemplateGeometryInfo().getMajorRadius();
+		}
+		Coord3D pos = towerPos[type];
+		switch( type )
+		{
+			case BRIDGE_TOWER_FROM_LEFT:
+			case BRIDGE_TOWER_TO_LEFT:
+				pos.x += v.x*offset;
+				pos.y += v.y*offset;
+				break;
+			case BRIDGE_TOWER_FROM_RIGHT:
+			case BRIDGE_TOWER_TO_RIGHT:
+				pos.x -= v.x*offset;
+				pos.y -= v.y*offset;
+				break;
+
+		}  // end switch
+		tower = createTower( &pos, type, towerTemplate, bridge );
+		
+		// store the tower object ID
+		m_bridgeInfo.towerObjectID[ i ] = tower->getID();
+
+	}  // end for, i
+#endif
+	
+	m_next = NULL;
+}  // end Bridge
+
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+Bridge::Bridge(Object *bridgeObj) 
+{
+
+	// save the template name
+	m_templateName = bridgeObj->getTemplate()->getName();
+
+	DEBUG_ASSERTLOG( bridgeObj->getGeometryInfo().getGeomType()==GEOMETRY_BOX, ("Bridges need to be rectangles.\n"));
+
+	const Coord3D *pos = bridgeObj->getPosition();
+	Real angle = bridgeObj->getOrientation();
+
+	Real halfsizeX = bridgeObj->getGeometryInfo().getMajorRadius();
+	Real halfsizeY = bridgeObj->getGeometryInfo().getMinorRadius();
+	m_bridgeInfo.bridgeWidth = 2*halfsizeY;
+
+	Real c = (Real)Cos(angle);
+	Real s = (Real)Sin(angle);
+
+	m_bridgeInfo.fromLeft.set(pos->x-halfsizeX*c-halfsizeY*s, pos->y + halfsizeY*c - halfsizeX*s, pos->z);
+	m_bridgeInfo.toLeft.set(pos->x+halfsizeX*c-halfsizeY*s, pos->y + halfsizeY*c + halfsizeX*s, pos->z);
+	m_bridgeInfo.fromRight.set(pos->x-halfsizeX*c+halfsizeY*s, pos->y - halfsizeY*c - halfsizeX*s, pos->z);
+	m_bridgeInfo.toRight.set(pos->x+halfsizeX*c+halfsizeY*s, pos->y - halfsizeY*c + halfsizeX*s, pos->z);
+
+	m_bridgeInfo.from.x = (m_bridgeInfo.fromLeft.x + m_bridgeInfo.fromRight.x)/2.0f;
+	m_bridgeInfo.from.y = (m_bridgeInfo.fromLeft.y + m_bridgeInfo.fromRight.y)/2.0f;
+	m_bridgeInfo.from.z = (m_bridgeInfo.fromLeft.z + m_bridgeInfo.fromRight.z)/2.0f;
+
+	m_bridgeInfo.to.x = (m_bridgeInfo.toLeft.x + m_bridgeInfo.toRight.x)/2.0f;
+	m_bridgeInfo.to.y = (m_bridgeInfo.toLeft.y + m_bridgeInfo.toRight.y)/2.0f;
+	m_bridgeInfo.to.z = (m_bridgeInfo.toLeft.z + m_bridgeInfo.toRight.z)/2.0f;
+
+	//Coord3D fromLeft, fromRight, toLeft, toRight; /// The 4 corners of the rectangle that the bridge covers.
+	m_bounds.lo.x = m_bridgeInfo.fromLeft.x;
+	m_bounds.lo.y = m_bridgeInfo.fromLeft.y;
+	m_bounds.hi = m_bounds.lo;
+	if (m_bounds.lo.x > m_bridgeInfo.fromRight.x) m_bounds.lo.x = m_bridgeInfo.fromRight.x;
+	if (m_bounds.lo.y > m_bridgeInfo.fromRight.y) m_bounds.lo.y = m_bridgeInfo.fromRight.y;
+	if (m_bounds.hi.x < m_bridgeInfo.fromRight.x) m_bounds.hi.x = m_bridgeInfo.fromRight.x;
+	if (m_bounds.hi.y < m_bridgeInfo.fromRight.y) m_bounds.hi.y = m_bridgeInfo.fromRight.y;
+	if (m_bounds.lo.x > m_bridgeInfo.toLeft.x) m_bounds.lo.x = m_bridgeInfo.toLeft.x;
+	if (m_bounds.lo.y > m_bridgeInfo.toLeft.y) m_bounds.lo.y = m_bridgeInfo.toLeft.y;
+	if (m_bounds.hi.x < m_bridgeInfo.toLeft.x) m_bounds.hi.x = m_bridgeInfo.toLeft.x;
+	if (m_bounds.hi.y < m_bridgeInfo.toLeft.y) m_bounds.hi.y = m_bridgeInfo.toLeft.y;
+	if (m_bounds.lo.x > m_bridgeInfo.toRight.x) m_bounds.lo.x = m_bridgeInfo.toRight.x;
+	if (m_bounds.lo.y > m_bridgeInfo.toRight.y) m_bounds.lo.y = m_bridgeInfo.toRight.y;
+	if (m_bounds.hi.x < m_bridgeInfo.toRight.x) m_bounds.hi.x = m_bridgeInfo.toRight.x;
+	if (m_bounds.hi.y < m_bridgeInfo.toRight.y) m_bounds.hi.y = m_bridgeInfo.toRight.y;
+
+	m_bridgeInfo.curDamageState = BODY_PRISTINE;
+
+	m_bridgeInfo.bridgeObjectID = bridgeObj->getID();
+
+	// get the template of the bridge
+	AsciiString bridgeTemplateName = bridgeObj->getTemplate()->getName();
+	TerrainRoadType *bridgeTemplate = TheTerrainRoads->findBridge( bridgeTemplateName );
+	if( bridgeTemplate == NULL ) {
+		DEBUG_LOG(( "*** Bridge Template Not Found '%s'.", bridgeTemplateName.str() ));
+		return;
+	}
+
+	Coord2D v;
+	v.x = m_bridgeInfo.toLeft.x - m_bridgeInfo.toRight.x;
+	v.y = m_bridgeInfo.toLeft.y - m_bridgeInfo.toRight.y;
+	v.normalize();
+
+	// initialize each of the tower positions to that of the bridge info bounding rect
+	Coord3D towerPos[ BRIDGE_MAX_TOWERS ];
+	towerPos[ BRIDGE_TOWER_FROM_LEFT ] = m_bridgeInfo.fromLeft;
+	towerPos[ BRIDGE_TOWER_FROM_RIGHT ] = m_bridgeInfo.fromRight;
+	towerPos[ BRIDGE_TOWER_TO_LEFT ] = m_bridgeInfo.toLeft;
+	towerPos[ BRIDGE_TOWER_TO_RIGHT ] = m_bridgeInfo.toRight;
+
+	Real offset = PATHFIND_CELL_SIZE_F/2.0f;
+	// create objects targetable objects for the 4 tower pieces
+	const ThingTemplate *towerTemplate;
+	BridgeTowerType type;
+	Object *tower;	
+	for( Int i = 0; i < BRIDGE_MAX_TOWERS; ++i )
+	{
+
+		type = (BridgeTowerType)i;
+		towerTemplate = TheThingFactory->findTemplate( bridgeTemplate->getTowerObjectName( type ) );
+		if (towerTemplate) {
+			offset = towerTemplate->getTemplateGeometryInfo().getMajorRadius();
+		}
+		Coord3D pos = towerPos[type];
+		switch( type )
+		{
+			case BRIDGE_TOWER_FROM_LEFT:
+			case BRIDGE_TOWER_TO_LEFT:
+				pos.x += v.x*offset;
+				pos.y += v.y*offset;
+				break;
+			case BRIDGE_TOWER_FROM_RIGHT:
+			case BRIDGE_TOWER_TO_RIGHT:
+				pos.x -= v.x*offset;
+				pos.y -= v.y*offset;
+				break;
+
+		}  // end switch
+		tower = createTower( &pos, type, towerTemplate, bridgeObj );
+		if( tower )
+		{
+			// store the tower object ID
+			m_bridgeInfo.towerObjectID[ i ] = tower->getID();
+		}
+
+	}  // end for, i
+
+	m_next = NULL;
+}  // end Bridge
+
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+Bridge::~Bridge()
+{
+
+}  // end ~Bridge
+
+
+//-------------------------------------------------------------------------------------------------
+/** isPointOnBridge - see if point is on bridge. */
+//-------------------------------------------------------------------------------------------------
+Bool Bridge::isPointOnBridge(const Coord3D *pLoc)
+{
+	if (pLoc->x < m_bounds.lo.x) return(false);
+	if (pLoc->x > m_bounds.hi.x) return(false);
+	if (pLoc->y < m_bounds.lo.y) return(false);
+	if (pLoc->y > m_bounds.hi.y) return(false);
+
+	Vector3 testPt(pLoc->x, pLoc->y, pLoc->z);
+	Vector3 left1(m_bridgeInfo.fromLeft.x, m_bridgeInfo.fromLeft.y, m_bridgeInfo.fromLeft.z);
+	Vector3 right1(m_bridgeInfo.fromRight.x, m_bridgeInfo.fromRight.y, m_bridgeInfo.fromRight.z);
+	Vector3 left2(m_bridgeInfo.toLeft.x, m_bridgeInfo.toLeft.y, m_bridgeInfo.toLeft.z);
+	Vector3 right2(m_bridgeInfo.toRight.x, m_bridgeInfo.toRight.y, m_bridgeInfo.toRight.z);
+
+	unsigned char flags;
+
+	if (Point_In_Triangle_2D(left1, right1, left2, testPt, 0, 1, flags)) {
+		return true;
+	}
+	if (Point_In_Triangle_2D(right1, left2, right2, testPt, 0, 1, flags)) {
+		return true;
+	}
+	return(false);
+}
+
+/*-------------------------------------------------------------------------------------------------
+/** Clip a floating point line to the region provided.  The source line runs from p1 to p2, and is clipped
+	* using the clipRegion.  
+	*
+	* Return values: 
+	*				TRUE  - Line intersects the region
+	*				FALSE - Line does not intersect the region
+	*/
+//-------------------------------------------------------------------------------------------------
+Bool LineInRegion( const Coord2D *p1, const Coord2D *p2, const Region2D *clipRegion )
+{
+	enum { CLIP_LEFT  = 0x01,
+				CLIP_RIGHT  = 0x02,
+				CLIP_BOTTOM = 0x04,
+				CLIP_TOP	  = 0x08 };
+	Real x1, y1, x2, y2;
+	Real clipLeft;
+	Real clipRight;
+	Real clipTop;
+	Real clipBottom;
+	Int clipCode1;
+	Int clipCode2;
+	Real diff;
+
+	// Use clip window that includes bottom right pixel
+	clipLeft = clipRegion->lo.x;
+	clipRight = clipRegion->hi.x;
+	clipTop = clipRegion->lo.y;
+	clipBottom = clipRegion->hi.y;
+
+	x1 = p1->x;
+	y1 = p1->y;
+	x2 = p2->x;
+	y2 = p2->y;
+		
+	// Test first point
+	clipCode1 = 0;
+
+	if (x1 < clipLeft)
+		clipCode1 = CLIP_LEFT;
+	else
+	if (x1 > clipRight)
+		clipCode1 = CLIP_RIGHT;
+
+	if (y1 < clipTop)
+		clipCode1 |= CLIP_TOP;
+	else
+	if (y1 > clipBottom)
+		clipCode1 |= CLIP_BOTTOM;
+
+
+	// Test second point
+	clipCode2 = 0;
+
+	if (x2 < clipLeft)
+		clipCode2 = CLIP_LEFT;
+	else
+	if (x2 > clipRight)
+		clipCode2 = CLIP_RIGHT;
+
+	if (y2 < clipTop)
+		clipCode2 |= CLIP_TOP;
+	else
+	if (y2 > clipBottom)
+		clipCode2 |= CLIP_BOTTOM;
+
+
+	// Both points inside window?
+	if ((clipCode1 | clipCode2) == 0)
+	{
+		return TRUE;
+	}  // end if
+
+	// Both points outside window?
+	if (clipCode1 & clipCode2)
+		return FALSE;
+
+	// First point outside window?
+	if (clipCode1)
+	{
+		if (clipCode1 & CLIP_TOP)
+		{
+			if ((diff = (y2 - y1)) == 0)
+				return FALSE;
+			x1 += (x2 - x1) * (clipTop - y1) / diff;
+			y1 = clipTop;
+		}
+		else
+		if (clipCode1 & CLIP_BOTTOM)
+		{
+			if ((diff = (y2 - y1)) == 0)
+				return FALSE;
+			x1 += (x2 - x1) * (clipBottom - y1) / diff;
+			y1 = clipBottom;
+		}
+
+		if (x1 > clipRight)
+		{
+			if ((diff = (x2 - x1)) == 0)
+				return FALSE;
+			y1 += (y2 - y1) * (clipRight - x1) / diff;
+			x1 = clipRight;
+		}
+		else
+		if (x1 < clipLeft)
+		{
+			if ((diff = (x2 - x1)) == 0)
+				return FALSE;
+			y1 += (y2 - y1) * (clipLeft - x1) / diff;
+			x1 = clipLeft;
+		}
+	}
+
+	// Second point outside window?
+	if (clipCode2)
+	{
+		if (clipCode2 & CLIP_TOP)
+		{
+			if ((diff = (y2 - y1)) == 0)
+				return FALSE;
+			x2 += (x2 - x1) * (clipTop - y2) / diff;
+			y2 = clipTop;
+		}
+		else
+		if (clipCode2 & CLIP_BOTTOM)
+		{
+			if ((diff = (y2 - y1)) == 0)
+				return FALSE;
+			x2 += (x2 - x1) * (clipBottom - y2) / diff;
+			y2 = clipBottom;
+		}
+
+		if (x2 > clipRight)
+		{
+			if ((diff = (x2 - x1)) == 0)
+				return FALSE;
+			y2 += (y2 - y1) * (clipRight - x2) / diff;
+			x2 = clipRight;
+		}
+		else
+		if (x2 < clipLeft)
+		{
+			if ((diff = (x2 - x1)) == 0)
+				return FALSE;
+			y2 += (y2 - y1) * (clipLeft - x2) / diff;
+			x2 = clipLeft;
+		}
+	}
+
+	// Line is visible
+	return (x1 >= clipLeft && x1 <= clipRight &&
+		    y1 >= clipTop && y1 <= clipBottom &&
+			x2 >= clipLeft && x2 <= clipRight &&
+			y2 >= clipTop && y2 <= clipBottom);
+
+}  // end LineInRegion
+
+static Bool PointInRegion2D( const Coord3D *pt, const Region2D *clipRegion )
+{
+	return (pt->x>=clipRegion->lo.x && 
+					pt->y>=clipRegion->lo.y &&
+					pt->x<=clipRegion->hi.x && 
+					pt->y<=clipRegion->hi.y);
+}
+
+
+//-------------------------------------------------------------------------------------------------
+/** isCellOnEnd - see if cell is on the end of the bridge. */
+//-------------------------------------------------------------------------------------------------
+Bool Bridge::isCellOnEnd(const Region2D *cell)
+{
+	Coord3D endVector;
+	endVector.x = m_bridgeInfo.fromRight.x - m_bridgeInfo.fromLeft.x;
+	endVector.y = m_bridgeInfo.fromRight.y - m_bridgeInfo.fromLeft.y;
+	endVector.z = m_bridgeInfo.fromRight.z - m_bridgeInfo.fromLeft.z;
+	endVector.normalize();
+	// Offset by 1 pathfind cell.
+	endVector.x *= PATHFIND_CELL_SIZE;
+	endVector.y *= PATHFIND_CELL_SIZE;
+
+	Coord3D fromLeft = m_bridgeInfo.fromLeft;
+	fromLeft.x += endVector.x;
+	fromLeft.y += endVector.y;
+
+	Coord3D fromRight = m_bridgeInfo.fromRight;
+	fromRight.x -= endVector.x;
+	fromRight.y -= endVector.y;
+
+	Coord3D toLeft = m_bridgeInfo.toLeft;
+	toLeft.x += endVector.x;
+	toLeft.y += endVector.y;
+
+	Coord3D toRight = m_bridgeInfo.toRight;
+	toRight.x -= endVector.x;
+	toRight.y -= endVector.y;
+
+/*	if (PointInRegion2D(&fromLeft, cell)) return false;
+	if (PointInRegion2D(&fromRight, cell)) return false;
+	if (PointInRegion2D(&toLeft, cell)) return false;
+	if (PointInRegion2D(&toRight, cell)) return false; */
+	Coord2D line1, line2;
+	line1.x = fromLeft.x; 
+	line1.y = fromLeft.y; 
+	line2.x = fromRight.x; 
+	line2.y = fromRight.y; 
+	if (LineInRegion(&line1, &line2, cell)) {
+		return true;
+	}
+	line1.x = toLeft.x; 
+	line1.y = toLeft.y; 
+	line2.x = toRight.x; 
+	line2.y = toRight.y; 
+	if (LineInRegion(&line1, &line2, cell)) {
+		return true;
+	}
+	return(false);
+}
+
+//-------------------------------------------------------------------------------------------------
+/** isCellOnSide - see if cell is on the end of the bridge. */
+//-------------------------------------------------------------------------------------------------
+Bool Bridge::isCellOnSide(const Region2D *cell)
+{
+	Coord3D endVector;
+	endVector.x = m_bridgeInfo.fromRight.x - m_bridgeInfo.fromLeft.x;
+	endVector.y = m_bridgeInfo.fromRight.y - m_bridgeInfo.fromLeft.y;
+	endVector.z = m_bridgeInfo.fromRight.z - m_bridgeInfo.fromLeft.z;
+	endVector.normalize();
+	// Offset by 1 pathfind cell.
+	endVector.x *= PATHFIND_CELL_SIZE*0.51f;
+	endVector.y *= PATHFIND_CELL_SIZE*0.51f;
+
+	Coord3D fromLeft = m_bridgeInfo.fromLeft;
+	fromLeft.x -= endVector.x;
+	fromLeft.y -= endVector.y;
+
+	Coord3D fromRight = m_bridgeInfo.fromRight;
+	fromRight.x += endVector.x;
+	fromRight.y += endVector.y;
+
+	Coord3D toLeft = m_bridgeInfo.toLeft;
+	toLeft.x -= endVector.x;
+	toLeft.y -= endVector.y;
+
+	Coord3D toRight = m_bridgeInfo.toRight;
+	toRight.x += endVector.x;
+	toRight.y += endVector.y;
+
+	Coord2D line1, line2;
+	line1.x = fromLeft.x; 
+	line1.y = fromLeft.y; 
+	line2.x = toLeft.x; 
+	line2.y = toLeft.y; 
+	if (LineInRegion(&line1, &line2, cell)) {
+		return true;
+	}
+	line1.x = fromRight.x; 
+	line1.y = fromRight.y; 
+	line2.x = toRight.x; 
+	line2.y = toRight.y; 
+	if (LineInRegion(&line1, &line2, cell)) {
+		return true;
+	}
+	fromLeft.x -= endVector.x;
+	fromLeft.y -= endVector.y;
+
+	fromRight.x += endVector.x;
+	fromRight.y += endVector.y;
+
+	toLeft.x -= endVector.x;
+	toLeft.y -= endVector.y;
+
+	toRight.x += endVector.x;
+	toRight.y += endVector.y;
+
+	line1.x = fromLeft.x; 
+	line1.y = fromLeft.y; 
+	line2.x = toLeft.x; 
+	line2.y = toLeft.y; 
+	if (LineInRegion(&line1, &line2, cell)) {
+		return true;
+	}
+	line1.x = fromRight.x; 
+	line1.y = fromRight.y; 
+	line2.x = toRight.x; 
+	line2.y = toRight.y; 
+	if (LineInRegion(&line1, &line2, cell)) {
+		return true;
+	}
+	return(false);
+}
+
+//-------------------------------------------------------------------------------------------------
+/** isCellEntryPoint - Is a pathfind cell a spot to move onto the bridge. */
+//-------------------------------------------------------------------------------------------------
+Bool Bridge::isCellEntryPoint(const Region2D *cell)
+{
+	Coord3D endVector;
+	endVector.x = m_bridgeInfo.fromRight.x - m_bridgeInfo.fromLeft.x;
+	endVector.y = m_bridgeInfo.fromRight.y - m_bridgeInfo.fromLeft.y;
+	endVector.z = m_bridgeInfo.fromRight.z - m_bridgeInfo.fromLeft.z;
+	endVector.normalize();
+	// Offset by 1 pathfind cell.
+	endVector.x *= PATHFIND_CELL_SIZE;
+	endVector.y *= PATHFIND_CELL_SIZE;
+	Coord3D bridgeVector;
+	bridgeVector.x = m_bridgeInfo.to.x - m_bridgeInfo.from.x;
+	bridgeVector.y = m_bridgeInfo.to.y - m_bridgeInfo.from.y;
+	bridgeVector.z = m_bridgeInfo.to.z - m_bridgeInfo.from.z;
+	bridgeVector.normalize();
+	// Offset by 1/2 pathfind cell.
+	bridgeVector.x *= PATHFIND_CELL_SIZE/2;
+	bridgeVector.y *= PATHFIND_CELL_SIZE/2;
+
+	Coord3D fromLeft = m_bridgeInfo.fromLeft;
+	fromLeft.x -= bridgeVector.x;
+	fromLeft.y -= bridgeVector.y;
+	fromLeft.x += endVector.x;
+	fromLeft.y += endVector.y;
+
+	Coord3D fromRight = m_bridgeInfo.fromRight;
+	fromRight.x -= bridgeVector.x;
+	fromRight.y -= bridgeVector.y;
+	fromRight.x -= endVector.x;
+	fromRight.y -= endVector.y;
+
+	Coord3D toLeft = m_bridgeInfo.toLeft;
+	toLeft.x += bridgeVector.x;
+	toLeft.y += bridgeVector.y;
+ 	toLeft.x += endVector.x;
+	toLeft.y += endVector.y;
+
+	Coord3D toRight = m_bridgeInfo.toRight;
+	toRight.x += bridgeVector.x;
+	toRight.y += bridgeVector.y;
+ 	toRight.x -= endVector.x;
+	toRight.y -= endVector.y;
+
+/*	if (PointInRegion2D(&fromLeft, cell)) return false;
+	if (PointInRegion2D(&fromRight, cell)) return false;
+	if (PointInRegion2D(&toLeft, cell)) return false;
+	if (PointInRegion2D(&toRight, cell)) return false;
+	*/
+	Coord2D line1, line2;
+	line1.x = fromLeft.x; 
+	line1.y = fromLeft.y; 
+	line2.x = fromRight.x; 
+	line2.y = fromRight.y; 
+	if (LineInRegion(&line1, &line2, cell)) {
+		return true;
+	}
+	line1.x = toLeft.x; 
+	line1.y = toLeft.y; 
+	line2.x = toRight.x; 
+	line2.y = toRight.y; 
+	if (LineInRegion(&line1, &line2, cell)) {
+		return true;
+	}
+	return(false);
+
+}
+
+//-------------------------------------------------------------------------------------------------
+/** pickBridge - see if point is on bridge. */
+//-------------------------------------------------------------------------------------------------
+Drawable *Bridge::pickBridge(const Vector3 &from, const Vector3 &to, Vector3 *pos)
+{
+
+	Vector3 left1(m_bridgeInfo.fromLeft.x, m_bridgeInfo.fromLeft.y, m_bridgeInfo.fromLeft.z);
+	Vector3 right1(m_bridgeInfo.fromRight.x, m_bridgeInfo.fromRight.y, m_bridgeInfo.fromRight.z);
+	Vector3 left2(m_bridgeInfo.toLeft.x, m_bridgeInfo.toLeft.y, m_bridgeInfo.toLeft.z);
+
+	PlaneClass plane(left1, right1, left2);
+	Real t;
+	plane.Compute_Intersection(from, to, &t);
+	Vector3 intersectPos;
+	intersectPos = from + (to-from) * t;
+
+	Coord3D loc;
+	loc.x = intersectPos.X;
+	loc.y = intersectPos.Y;
+	loc.z = intersectPos.Z;
+
+	if (isPointOnBridge(&loc)) {
+		*pos = intersectPos;
+		//DEBUG_LOG(("Picked bridge %.2f, %.2f, %.2f\n", intersectPos.X, intersectPos.Y, intersectPos.Z));
+		Object *bridge = TheGameLogic->findObjectByID(m_bridgeInfo.bridgeObjectID);
+		if (bridge) {
+			return bridge->getDrawable();
+		}
+	}
+	return NULL;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** updateDamageState - Update the damage state. */
+//-------------------------------------------------------------------------------------------------
+void Bridge::updateDamageState( void )
+{
+	m_bridgeInfo.damageStateChanged = false;
+	if (m_bridgeInfo.bridgeObjectID==0) return;
+	Object *bridge = TheGameLogic->findObjectByID(m_bridgeInfo.bridgeObjectID);
+	if (bridge) {
+		// get object damage state
+		{
+			enum BodyDamageType damageState = bridge->getBodyModule()->getDamageState(); 
+			enum BodyDamageType curState = m_bridgeInfo.curDamageState;
+			if (damageState != curState) {
+				m_bridgeInfo.curDamageState = damageState;
+				if (damageState == BODY_RUBBLE) {
+					TheAI->pathfinder()->changeBridgeState(m_layer, false);
+					m_bridgeInfo.damageStateChanged = true;
+					Object *obj;
+					for (obj = TheGameLogic->getFirstObject(); obj; obj=obj->getNextObject()) {
+						if (obj->getLayer() == m_layer) {
+							// don't consider the bridge health, 'cuz it's already dead. (srj)
+							const Bool considerBridgeHealth = false;
+							if (TheTerrainLogic->objectInteractsWithBridgeLayer(obj, obj->getLayer(), considerBridgeHealth)) 
+							{
+								// srj sez: if we use this threshold, then stuff on the bridge apron doesn't die but
+								// might sink thru the eyecandy of bridge drbris, looking funny. so now we just indiscriminately
+								// kill everything that was on the bridge, regardless of height they might fall.
+								//Real deltaHeight = obj->getPosition()->z - TheTerrainLogic->getGroundHeight(obj->getPosition()->x, obj->getPosition()->y);
+								//if (deltaHeight>PATHFIND_CELL_SIZE_F * 0.5f) 
+								{
+									// The object fell off the bridge.
+									// Destroy it.
+									DamageInfo extraDamageInfo;
+									extraDamageInfo.in.m_damageType = DAMAGE_FALLING;
+									extraDamageInfo.in.m_deathType = DEATH_SPLATTED;
+									extraDamageInfo.in.m_sourceID = obj->getID();
+									extraDamageInfo.in.m_amount = HUGE_DAMAGE_AMOUNT;
+									obj->attemptDamage(&extraDamageInfo);
+								}
+							}
+						}
+					}
+				}
+				if (curState==BODY_RUBBLE) {
+
+					//
+					// we do not set the bridge as usable if scaffolding is up ... the scaffolding
+					// code will take care of that
+					//
+					BridgeBehaviorInterface *bbi = BridgeBehavior::getBridgeBehaviorInterfaceFromObject( bridge );
+					if( bbi == NULL || bbi->isScaffoldPresent() == FALSE )
+						TheAI->pathfinder()->changeBridgeState(m_layer, true);
+					m_bridgeInfo.damageStateChanged = true;
+				}
+			}
+		}
+	}	else {
+		m_bridgeInfo.bridgeObjectID = INVALID_ID;
+		DEBUG_CRASH(("Bridge object disappeared - unexpected. jba."));
+	}
+
+}
+
+
+//-------------------------------------------------------------------------------------------------
+/** getHeight - Get the height for an object on bridge.. */
+//-------------------------------------------------------------------------------------------------
+Real Bridge::getBridgeHeight(const Coord3D *pLoc, Coord3D* normal)
+{
+	Vector3 left1(m_bridgeInfo.fromLeft.x, m_bridgeInfo.fromLeft.y, m_bridgeInfo.fromLeft.z);
+	Vector3 right1(m_bridgeInfo.fromRight.x, m_bridgeInfo.fromRight.y, m_bridgeInfo.fromRight.z);
+	Vector3 left2(m_bridgeInfo.toLeft.x, m_bridgeInfo.toLeft.y, m_bridgeInfo.toLeft.z);
+	PlaneClass plane(left1, right1, left2);
+	const Real factor = 1000.0f;
+	Vector3 bottom(pLoc->x, pLoc->y, 0);
+	Vector3 top(pLoc->x, pLoc->y, factor);
+	Real t;
+	plane.Compute_Intersection(bottom, top, &t);
+	if (normal) {
+		normal->x = plane.N.X;
+		normal->y = plane.N.Y;
+		normal->z = plane.N.Z;
+	}
+
+	return t*factor;
+}
+
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+TerrainLogic::TerrainLogic()
+{
+	Int i;
+	
+	//Added By Sadullah Nader
+	//Initialization(s) inserted
+	m_activeBoundary = 0;
+	m_waterGridEnabled = FALSE;
+	//
+	for( i = 0; i < MAX_DYNAMIC_WATER; ++i )
+	{
+
+		m_waterToUpdate[ i ].waterTable = NULL;
+		m_waterToUpdate[ i ].changePerFrame = 0.0f;
+		m_waterToUpdate[ i ].targetHeight = 0.0f;
+		m_waterToUpdate[ i ].damageAmount = 0.0f;
+		m_waterToUpdate[ i ].currentHeight = 0.0f;
+
+	}  // end for i
+	m_numWaterToUpdate = 0;
+
+	m_waypointListHead = NULL;
+	m_bridgeListHead = NULL;
+	m_waypointIndexValid = FALSE;
+	m_triggerAreaIndexRevision = 0;
+	m_mapData = NULL;
+	m_bridgeDamageStatesChanged = FALSE;
+	m_bridgeStatesLoaded = FALSE;
+	m_mapDX = 0;
+	m_mapDY = 0;
+	m_tallMap = FALSE;
+	m_airFloorDX = 0;
+	m_airFloorDY = 0;
+	m_airFloorBorder = 0;
+	m_flightDX = 0;
+	m_flightDY = 0;
+	m_flightHighest = 0.0f;
+	m_killZonesDX = 0;
+	m_killZonesDY = 0;
+	m_killZonesBorder = 0;
+
+
+}  // end TerrainLogic
+
+//-------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------
+TerrainLogic::~TerrainLogic()
+{
+
+	reset(); // just in case
+
+}  // end ~TerrainLogic
+
+//-------------------------------------------------------------------------------------------------
+/** Init */
+//-------------------------------------------------------------------------------------------------
+void TerrainLogic::init( void )
+{
+
+	// the vertex animated water's index 0 settings, which W3DTerrainVisual::init gave the grid when
+	// the grid lived in the render object; they stand until a WaveGuide1 map picks its own
+	Int waterSettingIndex = 0;
+	m_waterGrid.setHeightClamps( TheGlobalData->m_vertexWaterHeightClampLow[ waterSettingIndex ],
+															 TheGlobalData->m_vertexWaterHeightClampHi[ waterSettingIndex ] );
+	m_waterGrid.setTransform( TheGlobalData->m_vertexWaterAngle[ waterSettingIndex ],
+														TheGlobalData->m_vertexWaterXPosition[ waterSettingIndex ],
+														TheGlobalData->m_vertexWaterYPosition[ waterSettingIndex ],
+														TheGlobalData->m_vertexWaterZPosition[ waterSettingIndex ] );
+	m_waterGrid.setResolution( TheGlobalData->m_vertexWaterXGridCells[ waterSettingIndex ],
+														 TheGlobalData->m_vertexWaterYGridCells[ waterSettingIndex ],
+														 TheGlobalData->m_vertexWaterGridSize[ waterSettingIndex ] );
+	m_waterGrid.setChangeAttenuationFactors( TheGlobalData->m_vertexWaterAttenuationA[ waterSettingIndex ],
+																					 TheGlobalData->m_vertexWaterAttenuationB[ waterSettingIndex ],
+																					 TheGlobalData->m_vertexWaterAttenuationC[ waterSettingIndex ],
+																					 TheGlobalData->m_vertexWaterAttenuationRange[ waterSettingIndex ] );
+
+}  // end init
+
+//-------------------------------------------------------------------------------------------------
+/** Reset */
+//-------------------------------------------------------------------------------------------------
+void TerrainLogic::reset( void )
+{
+
+	deleteWaypoints();
+	deleteBridges();
+	PolygonTrigger::deleteTriggers();
+	m_numWaterToUpdate = 0;
+	m_waterGrid.reset();	// zero the mesh; the flags and settings carry over, as they did in the render object
+	buildAirFloor( NULL );
+	buildKillZones( NULL );
+
+}  // end reset
+
+//-------------------------------------------------------------------------------------------------
+/** (G91, 2026-12-18, the Hotstepper rules: aircraft must not dip into the holes or the steep drops, so there is
+	an unseen floor under them).  A tall map's air floor: its heights closed by a square reaching AIR_FLOOR_FILL
+	samples each way - a hole, crack or gap narrower than the square fills up to the ground round it, while wider
+	low ground keeps its own height - then smoothed by two box passes reaching AIR_FLOOR_SMOOTH samples each way, so a
+	flyer climbs and sinks gently at a drop instead of following it.  Worked out once, from the heights as the map file
+	has them, in whole height steps: every machine gets the same floor, and a saved game reloads it the same. */
+//-------------------------------------------------------------------------------------------------
+enum { AIR_FLOOR_FILL = 32, AIR_FLOOR_SMOOTH = 8 };
+
+/// the largest (or smallest) of src over [p - r, p + r] clipped to the line, for every p (a sliding window kept
+/// as a queue of the positions that can still win)
+static void airFloorSlideLine( const Int *src, Int *dst, Int n, Int stride, Int r, Bool takeMax, Int *queue )
+{
+	Int head = 0, tail = 0, next = 0;
+	for (Int p = 0; p < n; ++p)
+	{
+		const Int hi = (p + r < n) ? p + r : n - 1;
+		for (; next <= hi; ++next)
+		{
+			const Int v = src[next * stride];
+			while (tail > head && (takeMax ? src[queue[tail - 1] * stride] <= v : src[queue[tail - 1] * stride] >= v))
+				--tail;
+			queue[tail++] = next;
+		}
+		while (queue[head] < p - r)
+			++head;
+		dst[p * stride] = src[queue[head] * stride];
+	}
+}
+
+/// the mean of src over [p - r, p + r] clipped to the line, rounded to the nearest step, for every p
+static void airFloorBoxLine( const Int *src, Int *dst, Int n, Int stride, Int r )
+{
+	Int sum = 0, lo = 0, hi = -1;
+	for (Int p = 0; p < n; ++p)
+	{
+		const Int wantHi = (p + r < n) ? p + r : n - 1;
+		const Int wantLo = (p - r > 0) ? p - r : 0;
+		while (hi < wantHi)
+			sum += src[(++hi) * stride];
+		while (lo < wantLo)
+			sum -= src[(lo++) * stride];
+		const Int count = hi - lo + 1;
+		dst[p * stride] = (sum + count / 2) / count;
+	}
+}
+
+void TerrainLogic::buildAirFloor( WorldHeightMapData *heights )
+{
+	m_airFloor.clear();
+	m_airFloorDX = 0;
+	m_airFloorDY = 0;
+	m_airFloorBorder = 0;
+	m_flightNear.clear();
+	m_flightWide.clear();
+	m_flightDX = 0;
+	m_flightDY = 0;
+	m_flightHighest = 0.0f;
+	if (heights == NULL || !heights->isTallMap())
+		return;
+
+	const Int dx = heights->getXExtent(), dy = heights->getYExtent();
+	if (dx < 2 || dy < 2)
+		return;
+	const Int count = dx * dy;
+	std::vector<Int> a( count ), b( count ), queue( dx > dy ? dx : dy );
+	const HeightSampleType *data = heights->getDataPtr();
+	if (data == NULL)
+		return;
+	for (Int k = 0; k < count; ++k)
+		a[k] = data[k];
+
+	/* (G309) the tops an aircraft looks for on its way (Locomotor::getFlightSurface): for each square of two samples each way the
+		 highest sample of its own three by three and of so many more round them, 3 (30 units) and 10 (100) */
+	m_flightDX = (dx + 1) / 2;
+	m_flightDY = (dy + 1) / 2;
+	std::vector<Int> line( dy ), widest( dy );
+	for (Int which = 0; which < 2; ++which)
+	{
+		std::vector<UnsignedShort> &tops = which == 0 ? m_flightNear : m_flightWide;
+		const Int reach = which == 0 ? 4 : 11;			// from the square's middle sample
+		tops.resize( m_flightDX * m_flightDY );
+		for (Int j = 0; j < dy; ++j)
+			airFloorSlideLine( &a[j * dx], &b[j * dx], dx, 1, reach, TRUE, &queue[0] );
+		for (Int cx = 0; cx < m_flightDX; ++cx)
+		{
+			const Int i = min( 2 * cx + 1, dx - 1 );
+			for (Int j = 0; j < dy; ++j)
+				line[j] = b[j * dx + i];
+			airFloorSlideLine( &line[0], &widest[0], dy, 1, reach, TRUE, &queue[0] );
+			for (Int cy = 0; cy < m_flightDY; ++cy)
+				tops[cy * m_flightDX + cx] = (UnsignedShort)widest[ min( 2 * cy + 1, dy - 1 ) ];
+		}
+	}
+	for (size_t k = 0; k < m_flightNear.size(); ++k)
+		m_flightHighest = max( m_flightHighest, (Real)m_flightNear[k] * MAP_HEIGHT_SCALE );
+
+	// rows, then columns: a square window either way
+	for (Int pass = 0; pass < 2; ++pass)
+	{
+		const Bool takeMax = (pass == 0);		// the fill: the largest round each sample, then the smallest of those
+		for (Int j = 0; j < dy; ++j)
+			airFloorSlideLine( &a[j * dx], &b[j * dx], dx, 1, AIR_FLOOR_FILL, takeMax, &queue[0] );
+		for (Int i = 0; i < dx; ++i)
+			airFloorSlideLine( &b[i], &a[i], dy, dx, AIR_FLOOR_FILL, takeMax, &queue[0] );
+	}
+	for (Int pass = 0; pass < 2; ++pass)
+	{
+		for (Int j = 0; j < dy; ++j)
+			airFloorBoxLine( &a[j * dx], &b[j * dx], dx, 1, AIR_FLOOR_SMOOTH );
+		for (Int i = 0; i < dx; ++i)
+			airFloorBoxLine( &b[i], &a[i], dy, dx, AIR_FLOOR_SMOOTH );
+	}
+
+	m_airFloor.resize( count );
+	for (Int k = 0; k < count; ++k)
+		m_airFloor[k] = (UnsignedShort)a[k];
+	m_airFloorDX = dx;
+	m_airFloorDY = dy;
+	m_airFloorBorder = heights->getBorderSizeInline();
+}
+
+//-------------------------------------------------------------------------------------------------
+void TerrainLogic::buildKillZones( WorldHeightMapData *map )
+{
+	m_killZones.clear();
+	m_killZonesDX = 0;
+	m_killZonesDY = 0;
+	m_killZonesBorder = 0;
+	if (map == NULL || !map->hasKillZones())
+		return;
+	m_killZonesDX = map->getXExtent();
+	m_killZonesDY = map->getYExtent();
+	m_killZonesBorder = map->getBorderSizeInline();
+	m_killZones.resize( m_killZonesDX * m_killZonesDY );
+	for (Int y = 0; y < m_killZonesDY; ++y)
+		for (Int x = 0; x < m_killZonesDX; ++x)
+			m_killZones[ y * m_killZonesDX + x ] = (UnsignedByte)( map->getKillZone( x, y ) &
+				~( WorldHeightMapData::KILL_ZONE_BLOCKED | WorldHeightMapData::KILL_ZONE_DEADLY_CORE ) );
+	// (G93e) a forbidden cell and the eight round it are blocked: the pathfinder keeps even a cliff climber, which may
+	// walk the cliff ring it lays round a forbidden area, a cell clear of it (Pathfinder::classifyMap)
+	for (Int y = 0; y < m_killZonesDY; ++y)
+		for (Int x = 0; x < m_killZonesDX; ++x)
+		{
+			if ((m_killZones[ y * m_killZonesDX + x ] & WorldHeightMapData::KILL_ZONE_FORBIDDEN) == 0)
+				continue;
+			for (Int by = max( y - 1, 0 ); by <= min( y + 1, m_killZonesDY - 1 ); ++by)
+				for (Int bx = max( x - 1, 0 ); bx <= min( x + 1, m_killZonesDX - 1 ); ++bx)
+					m_killZones[ by * m_killZonesDX + bx ] = (UnsignedByte)( m_killZones[ by * m_killZonesDX + bx ] | WorldHeightMapData::KILL_ZONE_BLOCKED );
+		}
+	// (G93f) the cells that kill: a deadly cell with deadly cells all round it.  A map's deadly cells are those any part
+	// of which lies in a hole, so a hole's edge row is half ground; a tank that slid a few units over the edge
+	// there in a crowd died on what looks like the bank.  One cell further in is the hole itself.
+	for (Int y = 0; y < m_killZonesDY; ++y)
+		for (Int x = 0; x < m_killZonesDX; ++x)
+		{
+			if ((m_killZones[ y * m_killZonesDX + x ] & WorldHeightMapData::KILL_ZONE_DEADLY) == 0)
+				continue;
+			Bool core = TRUE;
+			for (Int by = y - 1; by <= y + 1 && core; ++by)
+				for (Int bx = x - 1; bx <= x + 1; ++bx)
+				{
+					// past the map's last row or column counts as more of the same
+					const Int cy = min( max( by, 0 ), m_killZonesDY - 1 ), cx = min( max( bx, 0 ), m_killZonesDX - 1 );
+					if ((m_killZones[ cy * m_killZonesDX + cx ] & WorldHeightMapData::KILL_ZONE_DEADLY) == 0)
+					{
+						core = FALSE;
+						break;
+					}
+				}
+			if (core)
+				m_killZones[ y * m_killZonesDX + x ] = (UnsignedByte)( m_killZones[ y * m_killZonesDX + x ] | WorldHeightMapData::KILL_ZONE_DEADLY_CORE );
+		}
+}
+
+//-------------------------------------------------------------------------------------------------
+Bool TerrainLogic::hasKillZones( void ) const
+{
+	return !m_killZones.empty() && TheGameLogic != NULL && TheGameLogic->getRulesGeneration() >= RULES_GENERATION_G93;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** The cell under (x, y), as isCliffCell finds it: the point's cell counted from the border, held to the map. */
+void TerrainLogic::prefetchGround( const Coord3D *pos ) const
+{
+	if (m_killZones.empty())
+		return;
+	const Int ix = (Int)( pos->x / MAP_XY_FACTOR ) + m_killZonesBorder;
+	const Int iy = (Int)( pos->y / MAP_XY_FACTOR ) + m_killZonesBorder;
+	if (ix >= 0 && iy >= 0 && ix < m_killZonesDX && iy < m_killZonesDY)
+		OBJECT_PREFETCH( &m_killZones[ iy * m_killZonesDX + ix ] );
+}
+
+UnsignedByte TerrainLogic::getKillZoneAt( Real x, Real y ) const
+{
+	if (!hasKillZones())
+		return 0;
+	Int ix = REAL_TO_INT_FLOOR( x / MAP_XY_FACTOR ) + m_killZonesBorder;
+	Int iy = REAL_TO_INT_FLOOR( y / MAP_XY_FACTOR ) + m_killZonesBorder;
+	if (ix < 0) ix = 0;
+	if (iy < 0) iy = 0;
+	if (ix >= m_killZonesDX - 1) ix = m_killZonesDX - 2;
+	if (iy >= m_killZonesDY - 1) iy = m_killZonesDY - 2;
+	if (ix < 0 || iy < 0)
+		return 0;
+	return m_killZones[ iy * m_killZonesDX + ix ];
+}
+
+//-------------------------------------------------------------------------------------------------
+Real TerrainLogic::getFlightTop( Real x, Real y, Bool wide ) const
+{
+	const std::vector<UnsignedShort> &tops = wide ? m_flightWide : m_flightNear;
+	if (tops.empty())
+		return 0.0f;
+	Int ix = (REAL_TO_INT_FLOOR( x / MAP_XY_FACTOR ) + m_airFloorBorder) >> 1;
+	Int iy = (REAL_TO_INT_FLOOR( y / MAP_XY_FACTOR ) + m_airFloorBorder) >> 1;
+	if (ix < 0) ix = 0;
+	if (iy < 0) iy = 0;
+	if (ix >= m_flightDX) ix = m_flightDX - 1;
+	if (iy >= m_flightDY) iy = m_flightDY - 1;
+	return (Real)tops[iy * m_flightDX + ix] * MAP_HEIGHT_SCALE;
+}
+
+//-------------------------------------------------------------------------------------------------
+Bool TerrainLogic::getAirFloor( Real x, Real y, Real *floorZ ) const
+{
+	if (m_airFloor.empty() || TheGameLogic == NULL || TheGameLogic->getRulesGeneration() < RULES_GENERATION_G91)
+		return FALSE;
+	const Real gx = x / MAP_XY_FACTOR + (Real)m_airFloorBorder;
+	const Real gy = y / MAP_XY_FACTOR + (Real)m_airFloorBorder;
+	const Real fxf = floorf( gx ), fyf = floorf( gy );
+	const Int ix = (Int)fxf, iy = (Int)fyf;
+	if (ix < 0 || iy < 0 || ix >= m_airFloorDX - 1 || iy >= m_airFloorDY - 1)
+		return FALSE;
+	const Real fx = gx - fxf, fy = gy - fyf;
+	const UnsignedShort *at = &m_airFloor[iy * m_airFloorDX + ix];
+	const Real s0 = (Real)at[0], s1 = (Real)at[1], s2 = (Real)at[m_airFloorDX], s3 = (Real)at[m_airFloorDX + 1];
+	const Real lower = s0 + (s1 - s0) * fx, upper = s2 + (s3 - s2) * fx;
+	if (floorZ)
+		*floorZ = (lower + (upper - lower) * fy) * MAP_HEIGHT_SCALE;
+	return TRUE;
+}
+
+//-------------------------------------------------------------------------------------------------
+// (tide)
+// What the tide does to one thing that stands in the water.  For TerrainLogic.cpp, just before the comment "Update" over TerrainLogic::update.
+// 2026-12-23: the tide is no blow that kills everything at once.  A vehicle caught by
+// it loses its driver, as when Jarmen Kell has shot him, and a fifth of its health, and
+// whoever moves a soldier in has it again; soldiers drown, over about five seconds.
+//
+// ONLY ON A MAP THAT ASKS FOR IT: with an object named MapRuleTide in its map.ini (nothing is ever made of it).  Such an object
+// goes when the match ends, as everything a map.ini brings does, so on every other map the water does what it always did.
+//
+// share    = the damage number in the map's script, between 0 and 1: the part of its health a thing loses
+// depth    = the water over the ground under it
+// lastStep = the water has reached its new height (once per tide)
+
+static Bool isTideRule( Real damageAmount )
+{
+	return damageAmount > 0.0f && damageAmount <= 1.0f && TheThingFactory->findTemplate( AsciiString( "MapRuleTide" ), FALSE ) != NULL;
+}
+
+// Everybody who sits in it gets out, in a ring around it: a soldier drowns there in the next second, where one can see it, and a
+// hero puts his gear on and swims.  What an Overlord or a Helix carries on its back stays.  No random numbers.
+static void tideGetOut( Object *obj, ContainModuleInterface *contain )
+{
+	const ContainedItemsList *list = contain->getContainedItemsList();
+	if( list == NULL || list->empty() )
+		return;
+	const ContainedItemsList riders = *list;									// a copy: taking one out changes the list
+	const Coord3D at = *obj->getPosition();
+	const Real away = obj->getGeometryInfo().getBoundingCircleRadius() + 6.0f;
+	Real angle = obj->getOrientation() + PI;									// the first one behind it
+	for( ContainedItemsList::const_iterator it = riders.begin(); it != riders.end(); ++it )
+	{
+		Object *rider = *it;
+		if( rider == NULL || rider->isKindOf( KINDOF_PORTABLE_STRUCTURE ) )
+			continue;
+		contain->removeFromContain( rider );
+		Coord3D p;
+		p.x = at.x + away * Cos( angle );
+		p.y = at.y + away * Sin( angle );
+		p.z = TheTerrainLogic->getGroundHeight( p.x, p.y );
+		rider->setPosition( &p );
+		angle += 2.0f * PI / (Real)riders.size();
+	}
+}
+
+static void tideOnObject( Object *obj, Real waterZ, Real depth, Real share, Bool lastStep )
+{
+	const Real SOLDIER_DROWNS = 9.0f;			// his chin; the drowning pictures are made for this water line
+	const Real MOTOR_DROWNS = 8.0f;				// the driver's seat of a tank
+
+	if( obj->isEffectivelyDead() || obj->getContainedBy() != NULL || obj->isKindOf( KINDOF_PROJECTILE ) )
+		return;
+	if( obj->getPosition()->z >= waterZ )						// it flies over the water, or stands on a bridge
+		return;
+
+	// what can move on water does not mind: hovercraft, and the three heroes with their swimming gear
+	const AIUpdateInterface *ai = obj->getAI();
+	if( ai != NULL && ( ai->getLocomotorSet().getValidSurfaces() & LOCOMOTORSURFACE_WATER ) != 0 )
+		return;
+
+	if( obj->isKindOf( KINDOF_INFANTRY ) )
+	{
+		if( depth > SOLDIER_DROWNS )
+		{
+			obj->setModelConditionState( MODELCONDITION_FLOODED );		// first, so that "DYING FLOODED" is the picture he dies with
+			obj->kill( DAMAGE_WATER, DEATH_FLOODED );									// 5 seconds of swimming and drowning, then he sinks
+		}
+		return;
+	}
+
+	if( obj->isKindOf( KINDOF_VEHICLE ) )
+	{
+		if( depth <= MOTOR_DROWNS )
+			return;
+		if( obj->isKindOf( KINDOF_DRONE ) )									// nobody in it who could be lost
+		{
+			obj->kill( DAMAGE_WATER, DEATH_NORMAL );
+			return;
+		}
+		if( !obj->isDisabledByType( DISABLED_UNMANNED ) )
+		{
+			ContainModuleInterface *contain = obj->getContain();
+			if( contain != NULL )
+				tideGetOut( obj, contain );
+			if( contain != NULL && contain->isRiderChangeContain() )
+				return;																					// a combat bike falls over by itself when nobody is on it, as under Kell's shot
+
+			DamageInfo shot;																	// the driver: Jarmen Kell's own shot, so it is grey, nobody's, and free for the next soldier who gets in
+			shot.in.m_damageType = DAMAGE_KILLPILOT;
+			shot.in.m_deathType = DEATH_NORMAL;
+			shot.in.m_sourceID = INVALID_ID;
+			shot.in.m_amount = 1.0f;
+			obj->attemptDamage( &shot );
+		}
+	}
+
+	// once per tide: its share of the health, never the last point
+	if( lastStep && obj->getBodyModule() != NULL )
+	{
+		const Real loss = __min( share * obj->getBodyModule()->getMaxHealth(), obj->getBodyModule()->getHealth() - 1.0f );
+		if( loss > 0.0f )
+		{
+			DamageInfo water;
+			water.in.m_damageType = DAMAGE_UNRESISTABLE;
+			water.in.m_deathType = DEATH_NORMAL;
+			water.in.m_sourceID = INVALID_ID;
+			water.in.m_amount = loss;
+			obj->attemptDamage( &water );
+		}
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Update */
+//-------------------------------------------------------------------------------------------------
+void TerrainLogic::update( void )
+{
+
+	// bridge damage states have not changed this frame now
+	m_bridgeDamageStatesChanged = false;
+
+	// update any water tables that we need to
+	if( m_numWaterToUpdate )
+	{
+		const WaterHandle *water;
+		Real changePerFrame,
+				 damageAmount,
+				 targetHeight,
+				 currentHeight;
+		Bool finalTransition,
+				 doDamageThisFrame = (TheGameLogic->getFrame() % LOGICFRAMES_PER_SECOND) == 0;
+
+		for( Int i = m_numWaterToUpdate - 1; i >= 0; --i )
+		{
+			
+			// get the water info
+			water = m_waterToUpdate[ i ].waterTable;
+			changePerFrame = m_waterToUpdate[ i ].changePerFrame;
+			targetHeight = m_waterToUpdate[ i ].targetHeight;
+			damageAmount = m_waterToUpdate[ i ].damageAmount;
+			if( isTideRule( damageAmount ) && changePerFrame <= 0.0f )
+				damageAmount = 0.0f;		// (tide) only water that rises does anything
+			currentHeight = m_waterToUpdate[ i ].currentHeight;
+
+			//
+			// check to see if this change per frame will get us to our target height, if so
+			// we adjust the changePerFrame to make us be exactly at our target height, and after
+			// the change we will remove our entry from this update phase
+			//
+			finalTransition = FALSE;
+			if( changePerFrame > 0 )
+			{
+			
+				if( currentHeight + changePerFrame >= targetHeight )
+					finalTransition = TRUE;
+
+			}  // end if
+			else
+			{
+			
+				if( currentHeight + changePerFrame <= targetHeight )
+					finalTransition = TRUE;
+				
+			}  // end else
+
+			if( finalTransition == TRUE )
+			{
+
+				//
+				// make the final water height change, note we do damage on the final transition
+				// in all situations by passing a valid damage amount 
+				//
+				setWaterHeight( water, targetHeight, damageAmount, TRUE );
+
+				//
+				// remove our water entry from the per frame water list, we're processing this array
+				// backwards which makes cleanup easy, we just move everything after our index
+				// position up one
+				//
+				for( Int j = i; j < m_numWaterToUpdate; j++ )
+					m_waterToUpdate[ i ] = m_waterToUpdate[ j ];
+				m_numWaterToUpdate -= 1;
+
+			}  // end if
+			else
+			{
+
+				//
+				// we're not doing damage every frame (0 damage) from the water 
+				// because it's an expensive process
+				//
+				if( doDamageThisFrame == FALSE )
+					damageAmount = 0.0f;
+
+				//
+				// because some water implementation store the height as integers, some changes
+				// are too small to keep track of in the actual water data structures so we have to
+				// keep track of it outselves
+				//
+				currentHeight += changePerFrame;
+				m_waterToUpdate[ i ].currentHeight = currentHeight;
+
+				// update actual water
+				setWaterHeight( water, currentHeight, damageAmount, FALSE );
+
+			}  // end else
+
+		}  // end for i
+
+	}  // end if
+
+}  // end update
+
+//-------------------------------------------------------------------------------------------------
+/** newMap */
+//-------------------------------------------------------------------------------------------------
+void TerrainLogic::newMap( Bool saveGame )
+{
+
+	// Set waypoint's z value, now that the height map is loaded.
+	for( Waypoint *way = m_waypointListHead; way; way = way->getNext() ) 
+	{
+		const Coord3D* loc = way->getLocation();
+		way->setLocationZ(getGroundHeight(loc->x, loc->y));
+	}
+	//
+	// until we have a real way to specify different water planes in the map, we will check
+	// for a special waypoint name that we will put in maps that we want to have a 
+	// water grid
+	/// @todo Mark W, remove this when you have water plane placements in the map done (Colin)
+	//
+	Waypoint *waypoint = getWaypointByName( "WaveGuide1" );
+	Bool enable = FALSE;
+	if( waypoint )
+		enable = TRUE;
+	enableWaterGrid( enable );
+
+}  // end newMap
+
+// ------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------
+void TerrainLogic::enableWaterGrid( Bool enable )
+{
+
+	// set our internal variable we can query
+	m_waterGridEnabled = enable;
+
+	//
+	// set the vertex animated water properties, that is, the clamps, the water position,
+	// the grid resolution etc ...
+	//
+	if( enable == TRUE )
+	{
+
+		/** @todo we should have this stuff stored with the map and have a real interface for
+		design to edit such things so that people can put gridded water in any map without all
+		this hard coded nasty stuff, but this is what "they" want for now */
+
+		Int waterSettingIndex = -1;
+		for( Int i = 0; i < GlobalData::MAX_WATER_GRID_SETTINGS; i++ )
+		{
+
+			if( TheGlobalData->m_mapName.compareNoCase( TheGlobalData->m_vertexWaterAvailableMaps[ i ].str() ) == 0 )
+			{
+
+				waterSettingIndex = i;
+				break;  // exit for i
+
+			}  // end if
+
+			//
+			// no exact map name (including path) was found, try to look for a match in just the
+			// mapname.map without any path information.  This is necessary for save/load due to
+			// the fact that the map Data\CHI01\CHI01.map will turn into Save\CHI01.map when
+			// loading the map from a save game file
+			//
+			AsciiString strippedMapNameOnly;
+			AsciiString strippedCompareMapNameOnly;
+			const char *c;
+
+			// create stripped map name
+			c = strrchr( TheGlobalData->m_mapName.str(), '\\' );
+			if( c )
+				strippedMapNameOnly.set( c );
+			else
+				strippedMapNameOnly = TheGlobalData->m_mapName;
+
+			// create stripped compare name
+			c = strrchr( TheGlobalData->m_vertexWaterAvailableMaps[ i ].str(), '\\' );
+			if( c )
+				strippedCompareMapNameOnly.set( c );
+			else
+				strippedCompareMapNameOnly = TheGlobalData->m_vertexWaterAvailableMaps[ i ];
+
+			// now try this compare
+			if( strippedMapNameOnly.compareNoCase( strippedCompareMapNameOnly.str() ) == 0 )
+			{
+				
+				waterSettingIndex = i;
+				break;  // exit for i
+
+			}  // end if
+
+		}  // end for i
+
+		// check for no match found
+		if( waterSettingIndex == -1 )
+		{
+
+			DEBUG_CRASH(( "!!!!!! Deformable water won't work because there was no group of vertex water data defined in GameData.INI for this map name '%s' !!!!!! (C. Day)\n",
+										TheGlobalData->m_mapName.str() ));
+			return;
+
+		}  // end if
+
+		m_waterGrid.setHeightClamps( TheGlobalData->m_vertexWaterHeightClampLow[ waterSettingIndex ],
+																 TheGlobalData->m_vertexWaterHeightClampHi[ waterSettingIndex ] );
+		m_waterGrid.setTransform( TheGlobalData->m_vertexWaterAngle[ waterSettingIndex ],
+															TheGlobalData->m_vertexWaterXPosition[ waterSettingIndex ],
+															TheGlobalData->m_vertexWaterYPosition[ waterSettingIndex ],
+															TheGlobalData->m_vertexWaterZPosition[ waterSettingIndex ] );
+		m_waterGrid.setResolution( TheGlobalData->m_vertexWaterXGridCells[ waterSettingIndex ],
+															 TheGlobalData->m_vertexWaterYGridCells[ waterSettingIndex ],
+															 TheGlobalData->m_vertexWaterGridSize[ waterSettingIndex ] );
+		m_waterGrid.setChangeAttenuationFactors( TheGlobalData->m_vertexWaterAttenuationA[ waterSettingIndex ],
+																						 TheGlobalData->m_vertexWaterAttenuationB[ waterSettingIndex ],
+																						 TheGlobalData->m_vertexWaterAttenuationC[ waterSettingIndex ],
+																						 TheGlobalData->m_vertexWaterAttenuationRange[ waterSettingIndex ] );
+
+	}  // end if
+
+	// the grid itself, then the terrain visual, which only builds what it draws the grid with
+	m_waterGrid.enable( enable );
+	TheTerrainVisual->enableWaterGrid( enable );
+
+}  // end enableWaterGrid
+
+//-------------------------------------------------------------------------------------------------
+/** device independent terrain logic load.  If query is true, we are just loading it to get
+look at some data rather than running a game, so don't pass this load to the client. */
+//-------------------------------------------------------------------------------------------------
+Bool TerrainLogic::loadMap( AsciiString filename, Bool query )
+{
+
+	// sanity
+	if( filename.isEmpty() )
+		return FALSE;
+
+	// copy filename
+	m_filenameString = filename;
+
+	// Add waypoint objects.
+	MapObject *pObj;
+	for (pObj = MapObject::getFirstMapObject(); pObj; pObj = pObj->getNext()) {
+		if (pObj->isWaypoint()) {
+			addWaypoint(pObj);
+		}
+	}
+
+	CachedFileInputStream theInputStream;
+	if (theInputStream.open(AsciiString(m_filenameString.str()))) 
+	try {
+		ChunkInputStream *pStrm = &theInputStream;
+		pStrm->absoluteSeek(0);
+		DataChunkInput file( pStrm );
+		if (file.isValidFileType()) {	// Backwards compatible files aren't valid data chunk files.
+			// Read the waypoints.
+			file.registerParser( AsciiString("WaypointsList"), AsciiString::TheEmptyString, parseWaypointDataChunk );
+			if (!file.parse(this)) {
+				DEBUG_CRASH(("Unable to read waypoint info."));
+				return false;
+			}
+		}
+		theInputStream.close();
+	} catch (...) {
+		// Eat the error - legacy files are not valid chunk format (and don't have waypoint info.)
+		DEBUG_LOG(("Unable to read waypoint info."));
+	}
+#if 0 //def DEBUG_LOGGING
+	// Dump out the waypoint links.
+	Waypoint *pWay;
+	// Traverse all waypoints.
+	int count = 0;
+	for (pWay = getFirstWaypoint(); pWay; pWay = pWay->getNext()) {
+		count++;
+		Coord3D loc;
+		pWay->getLocation(&loc);
+		DEBUG_LOG(("Waypoint %d - '%s' id=%d ", count, pWay->getName().str(), pWay->getID()));
+		DEBUG_LOG(("{%.2f, %.2f, %.2f} ", loc.x, loc.y, loc.z));
+		Int i;
+		if (pWay->getNumLinks()) {
+			DEBUG_LOG(("Links to: "));
+			for (i=0; i<pWay->getNumLinks(); i++) {
+				Waypoint *pLink = pWay->getLink(i);
+				DEBUG_LOG(("'%s' id=%d ", pLink->getName().str(), pLink->getID()));
+			}
+		} else {
+			DEBUG_LOG(("No links."));
+		}
+		DEBUG_LOG(("\n"));
+	}
+	DEBUG_LOG(("Total of %d waypoints.\n", count));
+#endif
+
+	if (!query) {
+		// W3DTerrainVisual::load turned the render object's grid flag off; newMap turns it back on
+		m_waterGrid.disableMotion();
+		// tell the game interface a new terrain file has been loaded up
+		TheTerrainVisual->load( getSourceFilename() );
+	}
+
+	return TRUE;  // success
+
+}  // end load
+
+//-------------------------------------------------------------------------------------------------
+/** Reads in the waypoint chunk */
+//-------------------------------------------------------------------------------------------------
+Bool TerrainLogic::parseWaypointDataChunk(DataChunkInput &file, DataChunkInfo *info, void *userData)
+{
+	TerrainLogic *pThis = (TerrainLogic *)userData;
+	return pThis->parseWaypointData(file, info, userData);
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Reads in the waypoint chunk */
+//-------------------------------------------------------------------------------------------------
+Bool TerrainLogic::parseWaypointData(DataChunkInput &file, DataChunkInfo *info, void *userData)
+{
+	Int numWaypointLinks = file.readInt();
+	Int i;
+	for (i=0; i<numWaypointLinks; i++) {
+		Int waypoint1 = file.readInt();
+		Int waypoint2 = file.readInt();
+		addWaypointLink(waypoint1, waypoint2);
+	}
+	DEBUG_ASSERTCRASH(file.atEndOfChunk(), ("Unexpected data left over."));
+	return true;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Adds one waypoint. */
+//-------------------------------------------------------------------------------------------------
+void TerrainLogic::addWaypoint(MapObject *pMapObj)
+{
+	Coord3D loc = *pMapObj->getLocation();
+	// Snap the waypoint down to the terrain.
+	loc.z = getGroundHeight(loc.x, loc.y);
+	Bool exists;
+	AsciiString label1, label2, label3;
+	label1 = pMapObj->getProperties()->getAsciiString(TheKey_waypointPathLabel1, &exists);
+	label2 = pMapObj->getProperties()->getAsciiString(TheKey_waypointPathLabel2, &exists);
+	label3 = pMapObj->getProperties()->getAsciiString(TheKey_waypointPathLabel3, &exists);
+	Bool biDirectional;
+	biDirectional = pMapObj->getProperties()->getBool(TheKey_waypointPathBiDirectional, &exists);
+	DEBUG_ASSERTCRASH(pMapObj->isWaypoint(), ("not a waypoint"));
+	Waypoint *pWay = newInstance(Waypoint)(pMapObj->getWaypointID(), pMapObj->getWaypointName(), 
+																&loc, label1, label2, label3, biDirectional);
+	linkWaypoint(pWay);
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Puts a built waypoint at the head of the list, which is where the name and id lookups expect
+ * the newest one to be, and drops the index that no longer describes the list. */
+//-------------------------------------------------------------------------------------------------
+void TerrainLogic::linkWaypoint(Waypoint *pWay)
+{
+	pWay->setNext(m_waypointListHead);
+	m_waypointListHead = pWay;
+	m_waypointIndexValid = FALSE;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Links 2 waypoints. */
+//-------------------------------------------------------------------------------------------------
+void TerrainLogic::addWaypointLink(Int id1, Int id2)
+{
+	Waypoint *pWay1 = NULL;
+	Waypoint *pWay2 = NULL;
+	Waypoint *pWay;
+	// Traverse all waypoints.
+	/// @todo ID's should be UnsignedInts (MSB)
+	for (pWay = getFirstWaypoint(); pWay; pWay = pWay->getNext()) {
+		if (pWay->getID() == (UnsignedInt)id1) {
+			pWay1 = pWay;
+		}
+		if (pWay->getID() == (UnsignedInt)id2) {
+			pWay2 = pWay;
+		}
+	}
+	if (pWay1 && pWay2 && (pWay1 != pWay2)) {
+		Int i;
+		for (i=0; i<pWay1->getNumLinks(); i++) {
+			if (pWay1->getLink(i) == pWay2) {
+				return; // already linked;
+			}
+		}
+		pWay1->addLink(pWay2);
+
+		if (pWay1->getBiDirectional()) {
+			// Link the other way.
+			for (i=0; i<pWay2->getNumLinks(); i++) {
+				if (pWay2->getLink(i) == pWay1) {
+					return; // already linked;
+				}
+			}
+			pWay2->addLink(pWay1);
+		}
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Deletes the waypoints list. */
+//-------------------------------------------------------------------------------------------------
+void TerrainLogic::deleteWaypoints(void)
+{
+	Waypoint *pNext = NULL;
+	Waypoint *pWay;
+	// Traverse all waypoints.
+	for (pWay = getFirstWaypoint(); pWay; pWay = pNext) {
+		pNext = pWay->getNext();
+		pWay->setNext(NULL);
+		pWay->deleteInstance();
+	}
+	m_waypointListHead = NULL;
+	m_waypointsByName.clear();
+	m_waypointsByID.clear();
+	m_waypointIndexValid = FALSE;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Indexes every waypoint by name and by id.  The walk runs from the head of the list, and the
+ * entries are insert-if-absent, so a name or an id that appears twice still resolves to the same
+ * waypoint the old linear searches returned. */
+//-------------------------------------------------------------------------------------------------
+void TerrainLogic::buildWaypointIndex(void)
+{
+	m_waypointsByName.clear();
+	m_waypointsByID.clear();
+	m_waypointIndexValid = TRUE;
+
+	for( Waypoint *way = m_waypointListHead; way; way = way->getNext() ) {
+		m_waypointsByName.insert( std::make_pair( way->getName(), way ) );
+		m_waypointsByID.insert( std::make_pair( (UnsignedInt)way->getID(), way ) );
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Indexes every polygon trigger by name.  Same rule as the waypoints: walked from the head of the
+ * list, insert-if-absent, so a duplicated area name resolves exactly as it did before. */
+//-------------------------------------------------------------------------------------------------
+void TerrainLogic::buildTriggerAreaIndex(void)
+{
+	m_triggerAreasByName.clear();
+	m_triggerAreaIndexRevision = PolygonTrigger::getListRevision();
+
+	for (PolygonTrigger* pTrig = PolygonTrigger::getFirstPolygonTrigger(); pTrig; pTrig = pTrig->getNext()) {
+		m_triggerAreasByName.insert( std::make_pair( pTrig->getTriggerName(), pTrig ) );
+	}
+}
+
+//-------------------------------------------------------------------------------------------------
+Bool TerrainLogic::isClearLineOfSight(const Coord3D& pos, const Coord3D& posOther) const
+{
+	DEBUG_CRASH(("implement ME"));
+	return false;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** default get height for terrain logic */
+//-------------------------------------------------------------------------------------------------
+Real TerrainLogic::getGroundHeight( Real x, Real y, Coord3D* normal ) const
+{
+	if( normal )
+		normal->zero();
+
+	return 0;
+
+}  // end getHight
+
+//-------------------------------------------------------------------------------------------------
+/** default get height for terrain logic */
+//-------------------------------------------------------------------------------------------------
+Real TerrainLogic::getLayerHeight( Real x, Real y, PathfindLayerEnum layer, Coord3D* normal, Bool clip ) const
+{
+	if( normal )
+		normal->zero();
+
+	return 0;
+
+}  // end getLayerHeight
+
+//-------------------------------------------------------------------------------------------------
+/** default isCliffCell for terrain logic */
+//-------------------------------------------------------------------------------------------------
+Bool TerrainLogic::isCliffCell( Real x, Real y) const
+{
+
+	return false;
+
+}  // end isCliffCell
+
+//-------------------------------------------------------------------------------------------------
+Real TerrainLogic::getCellSteepness( Real x, Real y, Real *middle, Coord2D *up ) const
+{
+	if( middle )
+		*middle = 0.0f;
+	if( up )
+		up->x = up->y = 0.0f;
+	return 0.0f;
+}
+
+//-------------------------------------------------------------------------------------------------
+void makeAlignToNormalMatrix( Real angle, const Coord3D& pos, const Coord3D& normal, Matrix3D& mtx)
+{
+	Coord3D x, y, z;
+
+	z = normal;
+
+	/*
+		It is extremely important that the resulting matrix is such that
+		the xvector points in the angle we specified; specifically,
+		that atan2(xvec.y, xvec.x) == angle. So we must construct
+		the matrix carefully to ensure this!
+	*/
+	x.x = Cos( angle ); 
+	x.y = Sin( angle ); 
+	x.z = 0.0f; 
+//x.normalize();	-- redundant; is normalized by definition
+
+	// dot of two unit vectors is cos of angle between them; 
+	// we want there to be a 90-deg angle between the x and z
+	// vectors, so calc x.z to satisfy this (ie, cos==0)
+	/*
+		xx*zx + xy*zy + xz*zz = 0
+		xz = (-xx*zz - xy*zy)/zz
+	*/
+	if (z.z != 0.0f)
+	{
+		x.z = -(x.x*z.x + x.y*z.y) / z.z;
+		x.normalize();
+	}
+
+	DEBUG_ASSERTCRASH(fabs(x.x*z.x + x.y*z.y + x.z*z.z)<0.0001,("dot is not zero (%f)\n",fabs(x.x*z.x + x.y*z.y + x.z*z.z)));
+
+	// now computing the y vector is trivial.
+	y.crossProduct( &z, &x, &y );
+	y.normalize();
+
+	mtx.Set(  x.x, y.x, z.x, pos.x,
+							x.y, y.y, z.y, pos.y,
+							x.z, y.z, z.z, pos.z );
+}
+
+//-------------------------------------------------------------------------------------------------
+/** given angle and position, return the matrix aligning this
+	* position with the ground */
+//-------------------------------------------------------------------------------------------------
+PathfindLayerEnum TerrainLogic::alignOnTerrain( Real angle, const Coord3D& pos, Bool stickToGround, Matrix3D& mtx)
+{
+	Coord3D terrainNormal;
+	PathfindLayerEnum layer;
+
+	layer = getLayerForDestination(&pos);
+
+	// get the normal of the terrain at our position
+	Real terrainAtPos = getLayerHeight(pos.x, pos.y, layer, &terrainNormal );
+	if (layer != LAYER_GROUND) {
+		/// @todo - fix brutal hack for bridges that are too high. jba
+		terrainAtPos += 2.5f;
+	}
+	makeAlignToNormalMatrix(angle, pos, terrainNormal, mtx);
+	if (stickToGround)
+		mtx.Set_Z_Translation(terrainAtPos);
+
+	return layer;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Adds a bridge's info get height function for logical terrain */
+//-------------------------------------------------------------------------------------------------
+void TerrainLogic::addBridgeToLogic(BridgeInfo *pInfo, Dict *props, AsciiString bridgeTemplateName)
+{
+	Bridge *pBridge = newInstance(Bridge)(*pInfo, props, bridgeTemplateName);
+	pBridge->setNext(m_bridgeListHead);
+	m_bridgeListHead = pBridge;
+	PathfindLayerEnum layer = TheAI->pathfinder()->addBridge(pBridge);
+	pBridge->setLayer(layer);
+
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Adds a bridge's info get height function for logical terrain */
+//-------------------------------------------------------------------------------------------------
+void TerrainLogic::addLandmarkBridgeToLogic(Object *bridgeObj)
+{
+
+	Bridge *pBridge = newInstance(Bridge)(bridgeObj);
+	pBridge->setNext(m_bridgeListHead);
+	m_bridgeListHead = pBridge;
+	PathfindLayerEnum layer = TheAI->pathfinder()->addBridge(pBridge);
+	pBridge->setLayer(layer);
+
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Given a name, return the associated waypoint. */
+//-------------------------------------------------------------------------------------------------
+Waypoint *TerrainLogic::getWaypointByName( AsciiString name )
+{
+	if (!m_waypointIndexValid)
+		buildWaypointIndex();
+
+	WaypointNameMap::const_iterator it = m_waypointsByName.find( name );
+	return (it != m_waypointsByName.end()) ? it->second : NULL;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Given a unique integer ID, return the associated waypoint. */
+//-------------------------------------------------------------------------------------------------
+Waypoint *TerrainLogic::getWaypointByID( UnsignedInt id )
+{
+	if (!m_waypointIndexValid)
+		buildWaypointIndex();
+
+	WaypointIDMap::const_iterator it = m_waypointsByID.find( id );
+	return (it != m_waypointsByID.end()) ? it->second : NULL;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Return the closest waypoint on the labeled path. */
+//-------------------------------------------------------------------------------------------------
+Waypoint *TerrainLogic::getClosestWaypointOnPath( const Coord3D *pos, AsciiString label )
+{
+	Real distSqr = 0;
+	Waypoint *pClosestWay = NULL;
+	if (label.isEmpty()) {
+		DEBUG_LOG(("***Warning - asking for empty path label.\n"));
+		return NULL;
+	}
+
+	for( Waypoint *way = m_waypointListHead; way; way = way->getNext() ) {
+		Bool match = false;
+		if (label.compareNoCase(way->getPathLabel1())==0) match = true;
+		if (label.compareNoCase(way->getPathLabel2())==0) match = true;
+		if (label.compareNoCase(way->getPathLabel3())==0) match = true;
+		if (match) {
+			Coord3D curPos = *way->getLocation();
+			Real newDistSqr = (curPos.x-pos->x)*(curPos.x-pos->x) + (curPos.y-pos->y)*(curPos.y-pos->y);
+			if (pClosestWay==NULL) {
+				pClosestWay = way;
+				distSqr = newDistSqr;
+			} else if (newDistSqr < distSqr) {
+				pClosestWay = way;
+				distSqr = newDistSqr;
+			}
+		}
+	}
+		
+	return pClosestWay;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Return true if the waypoint path containing pWay is labeled with the label. */
+//-------------------------------------------------------------------------------------------------
+Bool TerrainLogic::isPurposeOfPath( Waypoint *pWay, AsciiString label )
+{
+	if (label.isEmpty() || pWay==NULL) {
+		DEBUG_LOG(("***Warning - asking for empth path label.\n"));
+		return false;
+	}
+
+	Bool match = false;
+	if (label == pWay->getPathLabel1()) match = true;
+	if (label == pWay->getPathLabel2()) match = true;
+	if (label == pWay->getPathLabel3()) match = true;
+
+	return match;
+}
+
+
+//-------------------------------------------------------------------------------------------------
+/** Given a name, return the associated trigger area, or NULL if one doesn't exist. */
+//-------------------------------------------------------------------------------------------------
+PolygonTrigger *TerrainLogic::getTriggerAreaByName( AsciiString name )
+{
+	if (m_triggerAreaIndexRevision != PolygonTrigger::getListRevision())
+		buildTriggerAreaIndex();
+
+	TriggerAreaNameMap::const_iterator it = m_triggerAreasByName.find( name );
+	return (it != m_triggerAreasByName.end()) ? it->second : NULL;
+}
+
+
+//-------------------------------------------------------------------------------------------------
+/** Finds the bridge at a given x/y coordinate.  */
+//-------------------------------------------------------------------------------------------------
+Bridge * TerrainLogic::findBridgeAt( const Coord3D *pLoc) const
+{
+
+	Bridge *pBridge = getFirstBridge();
+	while (pBridge) {
+		if (pBridge->isPointOnBridge(pLoc)) {
+			return(pBridge);
+		}
+		pBridge = pBridge->getNext();
+	}
+	return(NULL);
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Finds the bridge at a given x/y coordinate.  On a layer. */
+//-------------------------------------------------------------------------------------------------
+Bridge * TerrainLogic::findBridgeLayerAt( const Coord3D *pLoc, PathfindLayerEnum layer, Bool clip) const
+{
+	if (layer == LAYER_GROUND) 
+		return NULL;
+
+	Bridge *pBridge = getFirstBridge();
+	while (pBridge) 
+	{
+		if (pBridge->getLayer() == layer && (!clip || pBridge->isPointOnBridge(pLoc))) 
+		{
+			return(pBridge);
+		}
+		pBridge = pBridge->getNext();
+	}
+	return(NULL);
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Returns the layer id for the bridge, if any, at this destination.  Otherwisee
+return LAYER_GROUND. */
+//-------------------------------------------------------------------------------------------------
+PathfindLayerEnum TerrainLogic::getLayerForDestination(const Coord3D *pos)
+{
+	Bridge *pBridge = getFirstBridge();
+	PathfindLayerEnum bestLayer = LAYER_GROUND;
+	Real bestDistance = fabs(pos->z - getGroundHeight(pos->x, pos->y));
+
+	if (bestDistance > TheAI->pathfinder()->getWallHeight()/2) {
+		// check wall.
+		if (TheAI->pathfinder()->isPointOnWall(pos)) {
+			Real delta = fabs(pos->z-TheAI->pathfinder()->getWallHeight());
+			if (delta<bestDistance) {
+				bestLayer = (PathfindLayerEnum)LAYER_WALL;
+				bestDistance = delta;
+			}
+		}
+	}
+
+	while (pBridge ) {
+		if (pBridge->isPointOnBridge(pos) ) {
+			Real delta = fabs(pos->z-pBridge->getBridgeHeight(pos, NULL));
+			if (delta<bestDistance) {
+				bestLayer = pBridge->getLayer();
+				bestDistance = delta;
+			}
+		}
+		pBridge = pBridge->getNext();
+	}
+	return(bestLayer);
+}
+
+//-------------------------------------------------------------------------------------------------
+// this is just like getLayerForDestination, but always return the highest layer that will be <= z at that point
+// (unlike getLayerForDestination, which will return the closest layer)
+PathfindLayerEnum TerrainLogic::getHighestLayerForDestination(const Coord3D *pos, Bool onlyHealthyBridges)
+{
+	PathfindLayerEnum bestLayer = LAYER_GROUND;
+	Real bestDistance = pos->z - getGroundHeight(pos->x, pos->y);	// NOT fabs in this case.
+
+	if (bestDistance > TheAI->pathfinder()->getWallHeight()/2) {
+		// check wall.
+		if (TheAI->pathfinder()->isPointOnWall(pos)) {
+			Real delta = pos->z - TheAI->pathfinder()->getWallHeight();
+			// must be ABOVE (or on) the wall for this call. (srj)
+			if (delta >= 0 && fabs(delta) < fabs(bestDistance)) {
+				bestLayer = (PathfindLayerEnum)LAYER_WALL;
+				bestDistance = delta;
+			}
+		}
+	}
+
+	for (Bridge *pBridge = getFirstBridge(); pBridge != NULL; pBridge = pBridge->getNext()) {
+
+		if (onlyHealthyBridges && pBridge->peekBridgeInfo()->curDamageState == BODY_RUBBLE)
+			continue;
+
+		if (pBridge->isPointOnBridge(pos) ) {
+			Real delta = pos->z - pBridge->getBridgeHeight(pos, NULL);
+			// must be ABOVE (or on) the bridge for this call. (srj)
+			if (delta >= 0 && fabs(delta) < fabs(bestDistance)) {
+				bestLayer = pBridge->getLayer();
+				bestDistance = delta;
+			}
+		}
+	}
+	return(bestLayer);
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Determines whether the object interacts with the bridge on specified layer. */
+//-------------------------------------------------------------------------------------------------
+Bool TerrainLogic::objectInteractsWithBridgeLayer(Object *obj, Int layer, Bool considerBridgeHealth) const
+{
+	if (layer == LAYER_GROUND) return false;
+	if (layer == LAYER_WALL) {
+		if (obj->getLayer() == LAYER_WALL) {
+			return true; // objects on the wall can't fall off :)
+		}
+		if (TheAI->pathfinder()->isPointOnWall(obj->getPosition())) {
+			return true;
+		}
+		return false;
+	}
+	Bridge *pBridge = getFirstBridge();
+
+	while (pBridge ) {
+		if (pBridge->getLayer() == layer) {
+			Bool match = false;
+			const Bool overDeck = pBridge->isPointOnBridge(obj->getPosition());
+			if (overDeck) {
+				match = true;
+			}
+
+			Real radius = obj->getGeometryInfo().getMinorRadius();
+			radius += PATHFIND_CELL_SIZE_F/2.0f;
+			Region2D bounds;
+			bounds.lo.x = obj->getPosition()->x;
+			bounds.lo.y = obj->getPosition()->y;
+			bounds.hi = bounds.lo;
+			bounds.lo.x -= radius;
+			bounds.lo.y -= radius;
+			bounds.hi.x += radius;
+			bounds.hi.y += radius;
+			if (pBridge->isCellOnEnd(&bounds)) {
+				match = true;
+			}
+
+			if (match) {
+				/* The height test keeps a unit driving under the deck from being lifted onto it.  At the
+					 ramp mouth, before the unit is over the deck, its height is the bank's, and at the corners
+					 of the long bridge on Golden Oasis the bank sits nine to ten below the deck: the unit was
+					 taken onto the bridge, dropped back to the ground a few frames later as the bank fell
+					 away, and drove on under the deck to rock against the bank there for good.  An Overlord,
+					 routed wide of the ramp by its size, came in at that corner, and one of eight never
+					 crossed.  So the mouth allows twice the gap the deck does. */
+				const Real allowed = overDeck ? LAYER_Z_CLOSE_ENOUGH_F : LAYER_Z_CLOSE_ENOUGH_F * 2.0f;
+				Real bridgeHeight = pBridge->getBridgeHeight(obj->getPosition(), NULL);
+				Real delta = fabs(obj->getPosition()->z-bridgeHeight);
+				if (delta>allowed) {
+					return false;
+				}
+
+				// make sure it's not destroyed. can't interact with dead bridges.
+				if (considerBridgeHealth && pBridge->peekBridgeInfo()->curDamageState == BODY_RUBBLE)
+				{
+					return false;
+				}
+
+				return true;
+			}
+			return false;
+		}
+
+		pBridge = pBridge->getNext();
+	}
+	return(false);
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Determines whether the object interacts with the bridge on specified layer. */
+//-------------------------------------------------------------------------------------------------
+Bool TerrainLogic::objectInteractsWithBridgeEnd(Object *obj, Int layer) const
+{
+	if (layer == LAYER_GROUND) return NULL;
+	Bridge *pBridge = getFirstBridge();
+
+	while (pBridge ) {
+		if (pBridge->getLayer() == layer) {
+			Bool match = false;
+
+			Real radius = obj->getGeometryInfo().getMinorRadius();
+			radius += PATHFIND_CELL_SIZE_F/2.0f;
+			Region2D bounds;
+			bounds.lo.x = obj->getPosition()->x;
+			bounds.lo.y = obj->getPosition()->y;
+			bounds.hi = bounds.lo;
+			bounds.lo.x -= radius;
+			bounds.lo.y -= radius;
+			bounds.hi.x += radius;
+			bounds.hi.y += radius;
+			if (pBridge->isCellOnEnd(&bounds)) {
+				match = true;
+			}
+
+			if (match) {
+				Real bridgeHeight = pBridge->getBridgeHeight(obj->getPosition(), NULL);
+				Real delta = fabs(obj->getPosition()->z-bridgeHeight);
+				if (delta>LAYER_Z_CLOSE_ENOUGH_F) 
+				{
+					return false;
+				}			
+				return true;
+			}
+			return false;
+		}
+
+		pBridge = pBridge->getNext();
+	}
+	return(false);
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Updates the damage state of the bridge from the logic. */
+//-------------------------------------------------------------------------------------------------
+void TerrainLogic::updateBridgeDamageStates( void )
+{
+	Bridge *pBridge = getFirstBridge();
+	while (pBridge) {
+		pBridge->updateDamageState();
+		pBridge = pBridge->getNext();
+	}
+	m_bridgeDamageStatesChanged = true;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Checks if a bridge is repaired. */
+//-------------------------------------------------------------------------------------------------
+Bool TerrainLogic::isBridgeRepaired(const Object *bridge)
+{
+	if (!bridge) return false;
+	ObjectID id = bridge->getID();
+	Bridge *pBridge = getFirstBridge();
+	while (pBridge) {
+		const BridgeInfo *info = pBridge->peekBridgeInfo();
+		if (info->bridgeObjectID == id) {
+			// found the right bridge.
+			if (info->damageStateChanged) {
+				// Damage state just changed.
+				if (info->curDamageState != BODY_RUBBLE) {
+					return true;
+				}
+			}
+			return false;
+		}
+		pBridge = pBridge->getNext();
+	}
+	return false;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Checks if a bridge is broken. */
+//-------------------------------------------------------------------------------------------------
+Bool TerrainLogic::isBridgeBroken( const Object *bridge )
+{
+	if (!bridge) return false;
+	ObjectID id = bridge->getID();
+	Bridge *pBridge = getFirstBridge();
+	while (pBridge) {
+		const BridgeInfo *info = pBridge->peekBridgeInfo();
+		if (info->bridgeObjectID == id) {
+			// found the right bridge.
+			if (info->damageStateChanged) {
+				// Damage state just changed.
+				if (info->curDamageState == BODY_RUBBLE) {
+					return true;
+				}
+			}
+			return false;
+		}
+		pBridge = pBridge->getNext();
+	}
+	return false;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Gets the attack points for a bridge. */
+//-------------------------------------------------------------------------------------------------
+void TerrainLogic::getBridgeAttackPoints(const Object *bridge, TBridgeAttackInfo *attackInfo)
+{
+	ObjectID id = bridge->getID();
+	Bridge *pBridge = getFirstBridge();
+	while (pBridge) {
+		const BridgeInfo *info = pBridge->peekBridgeInfo();
+		if (info->bridgeObjectID == id) {
+			// found the right bridge.
+			Coord3D delta;
+			delta.x = info->to.x - info->from.x;
+			delta.y = info->to.y - info->from.y;
+			delta.z = info->to.z - info->from.z;
+			delta.normalize();
+			Coord3D width;
+			width.x = info->fromRight.x - info->fromLeft.x;
+			width.y = info->fromRight.y - info->fromLeft.y;
+			width.z = info->fromRight.z - info->fromLeft.z;
+			Real len = width.length();
+			len /= 2.0f;
+			attackInfo->attackPoint1.x = info->from.x + delta.x*len;
+			attackInfo->attackPoint1.y = info->from.y + delta.y*len;
+			attackInfo->attackPoint1.z = info->from.z + delta.z*len;
+
+			attackInfo->attackPoint2.x = info->to.x - delta.x*len;
+			attackInfo->attackPoint2.y = info->to.y - delta.y*len;
+			attackInfo->attackPoint2.z = info->to.z - delta.z*len;
+
+			return;
+		}
+		pBridge = pBridge->getNext();
+	}
+	attackInfo->attackPoint1 = *bridge->getPosition();
+	attackInfo->attackPoint2 = *bridge->getPosition();
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Picks a bridge, and returns it's drawable. */
+//-------------------------------------------------------------------------------------------------
+Drawable *TerrainLogic::pickBridge(const Vector3 &from, const Vector3 &to, Vector3 *pos)
+{
+	Drawable *curDraw = NULL;
+	Vector3 curPos(0,0,0);
+
+	Bridge *pBridge = getFirstBridge();
+	while (pBridge) {
+		Vector3 thisPos;
+		Drawable *thisDraw = pBridge->pickBridge(from, to , &thisPos);
+		if (!curDraw) {
+			curDraw = thisDraw;
+			curPos = thisPos;
+		}
+		pBridge = pBridge->getNext();
+	}
+	*pos = curPos;
+	return(curDraw);
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Deletes the bridges list. */
+//-------------------------------------------------------------------------------------------------
+void TerrainLogic::deleteBridges(void)
+{
+	Bridge *pNext = NULL;
+	Bridge *pBridge;
+	// Traverse all waypoints.
+	for (pBridge = getFirstBridge(); pBridge; pBridge = pNext) {
+		pNext = pBridge->getNext();
+		pBridge->setNext(NULL);
+		pBridge->deleteInstance();
+	}
+	m_bridgeListHead = NULL;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** Delete the bridge specified */
+//-------------------------------------------------------------------------------------------------
+void TerrainLogic::deleteBridge( Bridge *bridge )
+{
+
+	// sanity
+	if( bridge == NULL )
+		return;
+
+	// check for removing the head
+	if( m_bridgeListHead == bridge )
+	{
+
+		m_bridgeListHead = bridge->getNext();
+
+	}  // end if
+	else
+	{
+
+		for( Bridge *otherBridge = getFirstBridge(); 
+				 otherBridge; 
+				 otherBridge = otherBridge->getNext() )
+		{
+
+			//
+			// if the next bridge is the one in question to delete, set this bridge to point
+			// to the next pointer of the bridge we are deleting
+			//
+			if( otherBridge->getNext() == bridge )
+			{
+
+				otherBridge->setNext( bridge->getNext() );
+				break;  // exit for
+
+			}  // end if
+
+		}  // end for, otherBridge
+
+	}  // end else
+
+	// delete object associated with bridge if present
+	BridgeInfo bridgeInfo;
+	bridge->getBridgeInfo( &bridgeInfo );
+	TheAI->pathfinder()->changeBridgeState(bridge->getLayer(), false);
+
+	Object *bridgeObj = TheGameLogic->findObjectByID( bridgeInfo.bridgeObjectID );
+	if( bridgeObj )
+		TheGameLogic->destroyObject( bridgeObj );
+
+	// delete the bridge in question
+	bridge->deleteInstance();
+
+}  // end deleteBridge
+
+//-------------------------------------------------------------------------------------------------
+/** Returns the ground aligned point on the bounding box closest to the given point*/
+//-------------------------------------------------------------------------------------------------
+Coord3D TerrainLogic::findClosestEdgePoint ( const Coord3D *closestTo ) const 
+{
+	Region3D mapExtent;
+	getExtent( &mapExtent );
+
+	Real distances[4];
+	distances[0] = fabs( closestTo->y - mapExtent.lo.y );//top
+	distances[1] = fabs( closestTo->x - mapExtent.hi.x );//right
+	distances[2] = fabs( closestTo->y - mapExtent.hi.y );//bottom
+	distances[3] = fabs( closestTo->x - mapExtent.lo.x );//left
+	Real bestDistance = distances[0];
+	Int bestDistanceIndex = 0;
+	for( Int lameIndex = 1; lameIndex < 4; lameIndex++ )
+	{
+		if( distances[lameIndex] < bestDistance )
+		{
+			bestDistance = distances[lameIndex];
+			bestDistanceIndex = lameIndex;
+		}
+	}
+
+	Coord3D retVal = *closestTo;
+	if( bestDistanceIndex == 0 )
+	{
+		retVal.y = mapExtent.lo.y;
+	}
+	else if( bestDistanceIndex == 1 )
+	{
+		retVal.x = mapExtent.hi.x;
+	}
+	else if( bestDistanceIndex == 2 )
+	{
+		retVal.y = mapExtent.hi.y;
+	}
+	else
+	{
+		retVal.x = mapExtent.lo.x;
+	}
+
+	retVal.z = getGroundHeight( retVal.x, retVal.y );
+
+	return retVal;
+
+}
+
+
+
+
+//-------------------------------------------------------------------------------------------------
+/** Returns the ground aligned point on the bounding box farthest from the given point*/
+//-------------------------------------------------------------------------------------------------
+// Lorenzen was here
+Coord3D TerrainLogic::findFarthestEdgePoint( const Coord3D *farthestFrom ) const 
+{
+	Region3D mapExtent;
+	getExtent( &mapExtent );
+
+	Coord3D retVal = *farthestFrom;
+
+	if (farthestFrom->x < (mapExtent.width()/2) )
+		retVal.x = mapExtent.hi.x;
+	else
+		retVal.x = mapExtent.lo.x;
+
+	if (farthestFrom->y < (mapExtent.height()/2) )
+		retVal.y = mapExtent.hi.y;
+	else
+		retVal.y = mapExtent.lo.y;
+
+
+	retVal.z = getGroundHeight( retVal.x, retVal.y );
+
+	return retVal;
+
+}
+
+
+
+
+
+//-------------------------------------------------------------------------------------------------
+/** See if a location is underwater, and what the water height is. */
+//-------------------------------------------------------------------------------------------------
+Bool TerrainLogic::isUnderwater( Real x, Real y, Real *waterZ, Real *terrainZ )
+{
+	LOGIC_WINDOW_READ( WINDOW_TERRAIN );
+
+	// get the water handle at this location
+	const WaterHandle *waterHandle = getWaterHandle( x, y );
+
+	// if no water here, no height, no nuttin
+	if( waterHandle == NULL )
+  {
+    // but we have to return the terrain Z if requested!
+    if (terrainZ)
+      *terrainZ=getGroundHeight(x,y);
+		return FALSE;
+  }
+
+	//
+	// if this water handle is a grid water use the grid height function, otherwise look into
+	// the polygon trigger
+	//
+	Real wZ = 0.0f;
+	if( waterHandle == &m_gridWaterHandle )
+		m_waterGrid.getHeight( x, y, &wZ );
+	else
+		wZ = getWaterHeight( waterHandle );
+
+	// fill out the waterZ parameter with the water height
+	if( waterZ )
+		*waterZ = wZ;
+
+	// see if the terrain height here is below the water
+	Real terrainHeight = getGroundHeight( x, y );
+	if (terrainZ)
+		*terrainZ = terrainHeight;
+
+	return terrainHeight < wZ;
+
+}
+
+// ------------------------------------------------------------------------------------------------
+/** Get the water table with the highest water Z value at the location */
+// ------------------------------------------------------------------------------------------------
+const WaterHandle* TerrainLogic::getWaterHandle( Real x, Real y )
+{
+	const WaterHandle *waterHandle = NULL;
+	Real waterZ = 0.0f;
+	ICoord3D iLoc;
+
+	iLoc.x = REAL_TO_INT_FLOOR( x + 0.5f );
+	iLoc.y = REAL_TO_INT_FLOOR( y + 0.5f );
+	iLoc.z = 0;
+
+	/* (G115u) the logic (and its helpers) asks only the triggers whose bounds can hold the spot, in the list's order,
+		 when the area grid (G93d) is already made for the list as it is: any other trigger's pointInTrigger says no, so
+		 the same water wins.  A unit's every height check walked all of a big map's triggers (0.4% of the logic thread
+		 on Hotstepper).  (G144) the render, or a stale grid, walks the waters alone, in the list's order. */
+	const PolygonTrigger * const *nearTriggers = NULL;
+	Int nearCount = 0;
+	if( LogicThread::t_isLogicThread && PolygonTrigger::getTriggersNearIfCurrent( iLoc, &nearTriggers, &nearCount ) )
+	{
+		for( Int n = 0; n < nearCount; ++n )
+		{
+			const PolygonTrigger *pTrig = nearTriggers[ n ];
+			if( !pTrig->isWaterArea() ) 
+				continue;
+			if( pTrig->pointInTrigger( iLoc ) && pTrig->getPoint( 0 )->z >= waterZ )
+			{
+				waterZ = pTrig->getPoint( 0 )->z;
+				waterHandle = pTrig->getWaterHandle();
+			}
+		}
+	}
+	else
+	{
+	// Look for water areas in the polygon triggers
+	Int waterCount = 0;
+	const PolygonTrigger * const *waters = PolygonTrigger::getWaterAreas( &waterCount );
+	for( Int w = 0; w < waterCount; ++w )
+	{
+		const PolygonTrigger *pTrig = waters[ w ];
+
+		// See if point is in a water area
+		if( pTrig->pointInTrigger( iLoc ) ) 
+		{
+
+			if( pTrig->getPoint( 0 )->z >= waterZ )
+			{
+
+				waterZ = pTrig->getPoint( 0 )->z;
+				waterHandle = pTrig->getWaterHandle();
+
+			}  // end if
+
+		}  // end if
+
+	}  // end for
+	}
+
+	/**@todo: Remove this after we have all water types included
+		in water triggers.  For now do special check for water grid mesh. */
+	Real meshZ;
+	if( m_waterGrid.getHeight( x, y, &meshZ ) )
+	{	
+
+		//
+		// point falls on water grid, return the special handle for the grid water, since we
+		// only have one of them and don't yet support multiple gridded water sections
+		//
+		if( meshZ >= waterZ )
+		{
+
+			waterZ = meshZ;
+			waterHandle = &m_gridWaterHandle;
+
+		}  // end if
+
+	}  // end if
+
+	return waterHandle;
+
+}  // end getWaterHandle
+
+// ------------------------------------------------------------------------------------------------
+/** Get water handle by name assigned from the editor */
+// ------------------------------------------------------------------------------------------------
+const WaterHandle* TerrainLogic::getWaterHandleByName( AsciiString name )
+{
+	if (name.compare(WATER_GRID) == 0)
+		return &TerrainLogic::m_gridWaterHandle;
+
+	PolygonTrigger *trig = PolygonTrigger::getFirstPolygonTrigger();
+	while (trig)
+	{
+		if (trig->getTriggerName().compare(name) == 0 && trig->isWaterArea())
+			return trig->getWaterHandle();
+		trig = trig->getNext();
+	}
+
+	return NULL;
+
+}  // end getWaterHandleByName
+
+// ------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------
+Real TerrainLogic::getWaterHeight( const WaterHandle *water )
+{
+
+	// sanity
+	if( water == NULL )
+		return 0.0f;
+
+	//
+	// when querying the water height given a handle, we cannot query gridded water in this
+	// way because it's variable across the whole surface of the water
+	//
+	if( water == &m_gridWaterHandle )
+	{
+
+		DEBUG_CRASH(( "TerrainLogic::getWaterHeight( WaterHandle *water ) - water is a grid handle, cannot make this query\n" ));
+		return 0.0f;
+
+	}  //  end if
+
+	// sanity
+	DEBUG_ASSERTCRASH( water->m_polygon != NULL, ("getWaterHeight: polygon trigger in water handle is NULL\n") );
+
+	// return the height of the water using the polygon trigger
+	return water->m_polygon->getPoint( 0 )->z;
+
+}  // end getWaterHeight
+
+// ------------------------------------------------------------------------------------------------
+/** (surf) The water height for the picture: an area's points are whole numbers, so while it moves the exact height is the
+	* mover's own.  Reading only, and nothing of the logic asks for it. */
+// ------------------------------------------------------------------------------------------------
+Real TerrainLogic::getExactWaterHeight( const WaterHandle *water )
+{
+	for( Int i = 0; i < m_numWaterToUpdate; ++i )
+		if( m_waterToUpdate[ i ].waterTable == water )
+			return m_waterToUpdate[ i ].currentHeight;
+	return getWaterHeight( water );
+}
+
+// ------------------------------------------------------------------------------------------------
+/** Set the water height.  If the water rises, then any objects that now find themselves
+	* underwater will be damaged by the amount provided in the parameter 'damageAmount' */
+// ------------------------------------------------------------------------------------------------
+void TerrainLogic::setWaterHeight( const WaterHandle *water, Real height, Real damageAmount,
+																	 Bool forcePathfindUpdate )
+{
+
+	// sanity
+	if( water == NULL )
+		return;
+
+	//
+	// if this is a handle to gridded water simple change the transform to raise/lower the whole
+	// water table.  Note: The other meaning this *could* have if we want it to is to leave
+	// the water table transform where it is and actually change the height of the water at
+	// every grid point
+	//
+	Real previousHeight = 0.0f;
+	if( water == &m_gridWaterHandle )
+	{
+
+		// get transform information
+		Matrix3D transform;
+		m_waterGrid.getTransform( &transform );
+
+		// save the old height
+		previousHeight = transform.Get_Z_Translation();
+
+		// set the new height
+		transform.Set_Z_Translation( height );
+		m_waterGrid.setTransform( &transform );
+
+	}  // end if
+	else
+	{
+
+		// save the previous height
+		previousHeight = getWaterHeight( water );
+
+		// set the new height at all the points in the polygon trigger
+		const ICoord3D *p;
+		ICoord3D newPoint;
+		Int numPoints = water->m_polygon->getNumPoints();
+		for( Int i = 0; i < numPoints; ++i )
+		{
+
+			p = water->m_polygon->getPoint( i );
+			newPoint.x = p->x;
+			newPoint.y = p->y;
+			newPoint.z = height;
+			water->m_polygon->setPoint( newPoint, i );
+
+		}  // end for
+		height = getWaterHeight(water);
+
+	}  // end else
+
+	// find the bounding rectangle of this water area
+	Region3D affectedRegion;
+	affectedRegion.zero();
+	findAxisAlignedBoundingRect( water, &affectedRegion );
+
+	// changes in the water level force us to recalculate the pathfinding map
+	if( forcePathfindUpdate || previousHeight != height )
+	{
+
+		// do the pathfind remapping; (G461) for the cells the sea has come over or left, where the map allows it
+		if( !TheAI->pathfinder()->moveTheSea( water, previousHeight, height ) )
+			TheAI->pathfinder()->forceMapRecalculation(); 
+
+	}  // end if
+
+	//
+	// if the water height has risen, we need apply water damage to things that are now
+	// under the water
+	//
+	// (tide) its height is a whole number here and stands still for many frames while it rises: the tide looks once a second all the same
+	const Bool tide = isTideRule( damageAmount );
+	if( damageAmount > 0.0f && ( height > previousHeight || ( tide && height == previousHeight ) ) )
+	{
+
+		// find the center of the water "area" given the bounding region
+		Coord3D center;
+		center.x = affectedRegion.lo.x + affectedRegion.width() / 2.0f;
+		center.y = affectedRegion.lo.y + affectedRegion.height() / 2.0f;
+		center.z = 0.0f;  // irrelavant
+
+		// the max radius to scan around us is the diagonal of the bounding region
+		Real maxDist = sqrt( affectedRegion.width() * affectedRegion.width() + 
+												 affectedRegion.height() * affectedRegion.height() );
+
+		// scan the objects in the area of the water affected
+		ObjectIterator *iter = ThePartitionManager->iterateObjectsInRange( &center,
+																																			 maxDist,
+																																			 FROM_CENTER_2D, 
+																																			 NULL );
+		MemoryPoolObjectHolder hold( iter );
+		Object *obj;
+		const Coord3D *objPos;
+		for( obj = iter->first(); obj; obj = iter->next() )
+		{
+
+			// get other object position
+			objPos = obj->getPosition();
+
+			// if this object is underwater, do some damage; an aircraft or a bridge above the water is not
+			Real waterZ, groundZ;
+			if( isUnderwater( objPos->x, objPos->y, &waterZ, &groundZ ) && objPos->z < waterZ )
+			{
+				if( tide )
+				{
+					tideOnObject( obj, waterZ, waterZ - groundZ, damageAmount, forcePathfindUpdate );
+					continue;
+				}
+
+				// do a lot of water damage
+				DamageInfo damageInfo;
+				damageInfo.in.m_damageType = DAMAGE_WATER;
+				damageInfo.in.m_deathType = DEATH_NORMAL;
+				damageInfo.in.m_sourceID = INVALID_ID;
+				damageInfo.in.m_amount = damageAmount;
+				obj->attemptDamage( &damageInfo );
+
+			}  // end if
+
+		}  // end for obj
+
+	}  // end if, water has risen
+
+}  // end setWaterHeight
+
+// ------------------------------------------------------------------------------------------------
+/** Change the height of a water table over time */
+// ------------------------------------------------------------------------------------------------
+void TerrainLogic::changeWaterHeightOverTime( const WaterHandle *water,
+																							Real finalHeight,
+																							Real transitionTimeInSeconds,
+																							Real damageAmount )
+{
+
+	// if we don't have room, oops!
+	if( m_numWaterToUpdate >= MAX_DYNAMIC_WATER )
+	{
+
+		DEBUG_CRASH(( "Only '%d' simultaneous water table changes are supported\n", MAX_DYNAMIC_WATER ));
+		return;
+
+	}  // end if
+
+	// sanity
+	if( water == NULL )
+		return;
+
+	// if this water table already has an entry in the array to update, remove it
+	for( Int i = 0; i < m_numWaterToUpdate; i++ )
+	{
+
+		if( m_waterToUpdate[ i ].waterTable == water )
+		{
+
+			// put the entry at the end of the list here
+			m_waterToUpdate[ i ] = m_waterToUpdate[ m_numWaterToUpdate - 1 ];
+
+			// we now have one less entry
+			--m_numWaterToUpdate;
+
+			//
+			// process this index over again just to be complete, but we should never find "another"
+			// duplicate water entry
+			//
+			--i;
+
+		}  // end if
+
+	}  // end for i
+
+	// get the current height of the water
+	Real currentHeight = getWaterHeight( water );
+
+	// add the entry into the array of water to update
+	m_waterToUpdate[ m_numWaterToUpdate ].waterTable = water;
+	m_waterToUpdate[ m_numWaterToUpdate ].changePerFrame = (finalHeight - currentHeight) / 
+																												 (LOGICFRAMES_PER_SECOND * transitionTimeInSeconds);
+	m_waterToUpdate[ m_numWaterToUpdate ].targetHeight = finalHeight;
+	m_waterToUpdate[ m_numWaterToUpdate ].damageAmount = damageAmount;
+	m_waterToUpdate[ m_numWaterToUpdate ].currentHeight = currentHeight;
+
+	// we now have one more entry to update
+	++m_numWaterToUpdate;
+
+}  // end chanageWaterHeightOverTime
+
+// ------------------------------------------------------------------------------------------------
+/** Find the axis aligned bounding region around a water table */
+// ------------------------------------------------------------------------------------------------
+void TerrainLogic::findAxisAlignedBoundingRect( const WaterHandle *water, Region3D *region )
+{
+
+	// sanity
+	if( water == NULL || region == NULL )
+		return;
+
+	// setup the lo and high of the region to the *opposite* side of the map plus some big number
+	#define BUFFER 99999.9f  /// just to have extreme regions outside of the map
+	Region3D mapExtent;
+	getExtent( &mapExtent );
+	region->lo.x = mapExtent.hi.x + BUFFER;
+	region->lo.y = mapExtent.hi.y + BUFFER;
+	region->hi.x = mapExtent.lo.x - BUFFER;
+	region->hi.y = mapExtent.lo.y - BUFFER;
+	// for water grid we must access the transform
+	if( water == &m_gridWaterHandle )
+	{
+		Int i;
+		ICoord3D p[ 4 ];
+
+		// compute the 4 corners of the table according to the grids and grid spacing
+		Real gridX, gridY, cellSize;
+		m_waterGrid.getResolution( &gridX, &gridY, &cellSize );
+		p[ 0 ].x = 0;
+		p[ 0 ].y = 0;
+		p[ 1 ].x = gridX * cellSize;
+		p[ 1 ].y = 0;
+		p[ 2 ].x = gridX * cellSize;
+		p[ 2 ].y = gridY * cellSize;
+		p[ 3 ].x = 0;
+		p[ 3 ].y = gridY * cellSize;
+
+		// transform the 4 points using the transform matrix of the water
+		Vector3 v;
+		Matrix3D transform;
+		m_waterGrid.getTransform( &transform );
+		for( i = 0; i < 4; i++ )
+		{
+
+			v.Set( p[ i ].x, p[ i ].y, p[ i ].z );
+			transform.Transform_Vector( transform, v, &v );
+
+			// do the region compares
+			if( v.X < region->lo.x )
+				region->lo.x = v.X;
+			if( v.X > region->hi.x )
+				region->hi.x = v.X;
+			if( v.Y < region->lo.y )
+				region->lo.y = v.Y;
+			if( v.Y > region->hi.y )
+				region->hi.y = v.Y;
+
+		}  // end for i
+
+	}  // end if
+	else
+	{
+
+		// go through each polygon point and find the extents
+		const ICoord3D *p;
+		Int numPoints = water->m_polygon->getNumPoints();
+		for( Int i = 0; i < numPoints; i++ )
+		{
+		
+			// get this point
+			p = water->m_polygon->getPoint( i );
+
+			// compare to our region
+			if( p->x < region->lo.x )
+				region->lo.x = p->x;
+			if( p->x > region->hi.x )
+				region->hi.x = p->x;
+
+			if( p->y < region->lo.y )
+				region->lo.y = p->y;
+			if( p->y > region->hi.y )
+				region->hi.y = p->y;
+
+			if( p->z < region->lo.z )
+				region->lo.z = p->z;
+			if( p->z > region->hi.z )
+				region->hi.z = p->z;
+
+		}  // end for i
+				
+	}  // end else
+
+}  // end findAxisAlignedBoundingRect
+
+void TerrainLogic::setActiveBoundary(Int newActiveBoundary)
+{
+	if (newActiveBoundary < 0 || newActiveBoundary >= m_boundaries.size()) {
+		// probably should DEBUG_ASSERT here
+		return;
+	}
+
+	if (newActiveBoundary == m_activeBoundary) {
+		// since this is fairly expensive (causes reset of PartitionManager as well as pathfinding),
+		// we should probably return
+		return;
+	}
+
+	if (m_boundaries[newActiveBoundary].x == 0 || m_boundaries[newActiveBoundary].y == 0) {
+		return;
+	}
+
+	ShroudStatusStoreRestore partitionStore;
+	
+	// Can't have any lingering looks persist over the resize, so flush the queue now
+	ThePartitionManager->processEntirePendingUndoShroudRevealQueue();
+	
+	//Store fogged cells
+	ThePartitionManager->storeFoggedCells(partitionStore, TRUE);
+
+	m_activeBoundary = newActiveBoundary;
+
+	//Remove ghost objects from partition manager so that their partition data
+	//can be released when parent object detaches.
+	TheGhostObjectManager->releasePartitionData();
+
+	//Remove objects from partition manager so that any remaining cleared
+	//cells must be permanently revealed.
+	Object *obj = TheGameLogic->getFirstObject();
+	while (obj) {
+		obj->friend_prepareForMapBoundaryAdjust();
+		obj = obj->getNextObject();
+	}
+
+	//Store permanently revealed cells.
+	ThePartitionManager->storeFoggedCells(partitionStore, FALSE);
+	
+	ThePartitionManager->reset();
+	ThePartitionManager->init();
+	// newMap resets the radar, and a reset stops forcing it on: a replay, an observer or a beaten
+	// player lost the minimap for the rest of the match the moment a script moved the border
+	// after the tick, between the radar removes queued above and the adds and shroud queued below
+	LogicThread::callAfterTick( []() {
+		const Bool radarForced = TheRadar->isRadarForced();
+		TheRadar->newMap(TheTerrainLogic);
+		TheRadar->forceOn(radarForced);
+	} );
+
+	ThePartitionManager->restoreFoggedCells(partitionStore, FALSE);
+
+	//Tell the ghost object manager to not allow creation/modification of
+	//ghost objects.  This will prevent new ones from being recreated and allow
+	//us to restore the existing ones.
+	TheGhostObjectManager->lockGhostObjects(TRUE);
+
+	obj = TheGameLogic->getFirstObject();
+	while (obj) {
+		obj->friend_notifyOfNewMapBoundary();
+		obj = obj->getNextObject();
+	}
+
+	ThePartitionManager->restoreFoggedCells(partitionStore, TRUE);
+	//reinsert ghost objects into the partition manager.
+	TheGhostObjectManager->restorePartitionData();
+
+	//Allow creation of new ghost objects since we restored all existing ones.
+	TheGhostObjectManager->lockGhostObjects(FALSE);
+
+	// Don't do a newMap on the pathfinder - It uses the largest active boundary to start.  jba.
+	//TheAI->pathfinder()->newMap();
+
+	TheTacticalView->forceCameraConstraintRecalc();
+}
+
+// ------------------------------------------------------------------------------------------------
+/** Flatten the terrain beneath a struture. */
+// ------------------------------------------------------------------------------------------------
+//
+// Every row scan in here, and the one in createCraterInTerrain below, computes iMin.y and then
+// starts at row zero anyway.  The shape test inside throws those rows away, so the terrain that
+// comes out is the same either way - what changes is how much work it took, and that grows with how
+// far up the map the building is.  A base at the top edge of a large map paid for the whole column
+// on every foundation it laid.
+//
+// The clamp is not decoration: iMin.y goes negative for a footprint that hangs off the bottom edge,
+// and starting there would sample and stamp map cells that do not exist.  Row zero was doing that
+// job by accident.
+//
+void TerrainLogic::flattenTerrain(Object *obj)
+{
+	if (obj->getGeometryInfo().getIsSmall()) {
+		return;
+	}
+
+	const Coord3D *pos = obj->getPosition();
+	switch(obj->getGeometryInfo().getGeomType())
+	{
+		case GEOMETRY_BOX:
+		{
+			Real angle = obj->getOrientation();
+
+			Real halfsizeX = obj->getGeometryInfo().getMajorRadius();
+			Real halfsizeY = obj->getGeometryInfo().getMinorRadius();
+
+
+			Real c = (Real)Cos(angle);
+			Real s = (Real)Sin(angle);
+
+			Vector3 topLeft(pos->x-halfsizeX*c-halfsizeY*s, pos->y + halfsizeY*c - halfsizeX*s, 0);
+			Vector3 topRight(pos->x+halfsizeX*c-halfsizeY*s, pos->y + halfsizeY*c + halfsizeX*s, 0);
+			Vector3 bottomRight(pos->x+halfsizeX*c+halfsizeY*s, pos->y - halfsizeY*c + halfsizeX*s, 0);
+			Vector3 bottomLeft(pos->x-halfsizeX*c+halfsizeY*s, pos->y - halfsizeY*c - halfsizeX*s, 0);
+
+			Real minX = topLeft.X;
+			if (minX>topRight.X) minX = topRight.X;
+			if (minX>bottomRight.X) minX = bottomRight.X;
+			if (minX>bottomLeft.X) minX = bottomLeft.X;
+			Real maxX = topLeft.X;
+			if (maxX<topRight.X) maxX = topRight.X;
+			if (maxX<bottomRight.X) maxX = bottomRight.X;
+			if (maxX<bottomLeft.X) maxX = bottomLeft.X;
+
+			Real minY = topLeft.Y;
+			if (minY>topRight.Y) minY = topRight.Y;
+			if (minY>bottomRight.Y) minY = bottomRight.Y;
+			if (minY>bottomLeft.Y) minY = bottomLeft.Y;
+			Real maxY = topLeft.Y;
+			if (maxY<topRight.Y) maxY = topRight.Y;
+			if (maxY<bottomRight.Y) maxY = bottomRight.Y;
+			if (maxY<bottomLeft.Y) maxY = bottomLeft.Y;
+
+			ICoord2D iMin, iMax;
+			iMin.x = REAL_TO_INT_FLOOR(minX/MAP_XY_FACTOR);
+			iMin.y = REAL_TO_INT_FLOOR(minY/MAP_XY_FACTOR);
+			iMax.x = REAL_TO_INT_FLOOR(maxX/MAP_XY_FACTOR);
+			iMax.y = REAL_TO_INT_FLOOR(maxY/MAP_XY_FACTOR);
+
+			Int i, j;
+			Real totalHeight = 0;
+			Int numSamples = 0;
+			for (i=iMin.x; i<=iMax.x; i++) {
+				for (j=(iMin.y>0?iMin.y:0); j<=iMax.y; j++) {
+					Vector3	testPt(i*MAP_XY_FACTOR, j*MAP_XY_FACTOR, 0);
+					Bool match = false;
+					unsigned char flags;
+					if (Point_In_Triangle_2D(topLeft, topRight, bottomLeft, testPt, 0, 1, flags)) {
+						match = true;
+					}
+					if (Point_In_Triangle_2D(topRight, bottomRight, bottomLeft, testPt, 0, 1, flags)) {
+						match = true;
+					}
+					if (match) {
+						totalHeight += TheTerrainLogic->getGroundHeight(testPt.X, testPt.Y);
+						numSamples++;
+					}
+				}
+			}
+			if (numSamples == 0) return;
+			Real avgHeight = totalHeight/numSamples;
+			Int rawDataHeight = REAL_TO_INT_FLOOR(0.5f + avgHeight/MAP_HEIGHT_SCALE);
+
+			// Compare to the height at the building's origin, because setRawMapHeight will only lower, 
+			// not raise.  jba
+			Int centerHeight = REAL_TO_INT_FLOOR(TheTerrainLogic->getGroundHeight(pos->x, pos->y)/MAP_HEIGHT_SCALE);
+			if (rawDataHeight>centerHeight) rawDataHeight = centerHeight;
+
+			for (i=iMin.x; i<=iMax.x; i++) {
+				for (j=(iMin.y>0?iMin.y:0); j<=iMax.y; j++) {
+					Vector3	testPt(i*MAP_XY_FACTOR, j*MAP_XY_FACTOR, 0);
+					Bool match = false;
+					unsigned char flags;
+					if (Point_In_Triangle_2D(topLeft, topRight, bottomLeft, testPt, 0, 1, flags)) {
+						match = true;
+					}
+					if (Point_In_Triangle_2D(topRight, bottomRight, bottomLeft, testPt, 0, 1, flags)) {
+						match = true;
+					}
+					if (match) {
+						ICoord2D gridPos;
+						gridPos.x = i;
+						gridPos.y = j;
+						TheTerrainVisual->setRawMapHeight(&gridPos, rawDataHeight);
+						gridPos.x = i-1;
+						gridPos.y = j;
+						TheTerrainVisual->setRawMapHeight(&gridPos, rawDataHeight);
+						gridPos.x = i+1;
+						gridPos.y = j;
+						TheTerrainVisual->setRawMapHeight(&gridPos, rawDataHeight);
+						gridPos.x = i;
+						gridPos.y = j-1;
+						TheTerrainVisual->setRawMapHeight(&gridPos, rawDataHeight);
+						gridPos.x = i;
+						gridPos.y = j+1;
+						TheTerrainVisual->setRawMapHeight(&gridPos, rawDataHeight);
+
+						//Added the corners so it does a whole 3X3 square... ML
+						gridPos.x = i-1;
+						gridPos.y = j-1;
+						TheTerrainVisual->setRawMapHeight(&gridPos, rawDataHeight);
+						gridPos.x = i+1;
+						gridPos.y = j+1;
+						TheTerrainVisual->setRawMapHeight(&gridPos, rawDataHeight);
+						gridPos.x = i+1;
+						gridPos.y = j-1;
+						TheTerrainVisual->setRawMapHeight(&gridPos, rawDataHeight);
+						gridPos.x = i-1;
+						gridPos.y = j+1;
+						TheTerrainVisual->setRawMapHeight(&gridPos, rawDataHeight);
+
+					}
+				}
+			}
+
+				
+		break;
+		}
+		case GEOMETRY_SPHERE:	// not quite right, but close enough
+		case GEOMETRY_CYLINDER:
+		{
+			// fill in all cells that overlap as obstacle cells
+			Real radius = obj->getGeometryInfo().getMajorRadius();	
+			Real radiusSqr = sqr(radius);
+			ICoord2D iMin, iMax;
+			iMin.x = REAL_TO_INT_FLOOR((pos->x-radius)/MAP_XY_FACTOR);
+			iMin.y = REAL_TO_INT_FLOOR((pos->y-radius)/MAP_XY_FACTOR);
+			iMax.x = REAL_TO_INT_FLOOR((pos->x+radius)/MAP_XY_FACTOR);
+			iMax.y = REAL_TO_INT_FLOOR((pos->y+radius)/MAP_XY_FACTOR);
+
+			Int i, j;
+			Real totalHeight = 0;
+			Int numSamples = 0;
+			for (i=iMin.x; i<=iMax.x; i++) {
+				for (j=(iMin.y>0?iMin.y:0); j<=iMax.y; j++) {
+					Vector3	testPt(i*MAP_XY_FACTOR, j*MAP_XY_FACTOR, 0);
+					Bool match = false;
+					Real dx = testPt.X - pos->x;
+					Real dy = testPt.Y - pos->y;
+					if ( dx*dx+dy*dy<radiusSqr) {
+						match = true;
+					}
+					if (match) {
+						totalHeight += TheTerrainLogic->getGroundHeight(testPt.X, testPt.Y);
+						numSamples++;
+					}
+				}
+			}
+			if (numSamples == 0) return;
+			Real avgHeight = totalHeight/numSamples;
+			Int rawDataHeight = REAL_TO_INT_FLOOR(0.5f + avgHeight/MAP_HEIGHT_SCALE);
+			for (i=iMin.x; i<=iMax.x; i++) {
+				for (j=(iMin.y>0?iMin.y:0); j<=iMax.y; j++) {
+					Vector3	testPt(i*MAP_XY_FACTOR, j*MAP_XY_FACTOR, 0);
+					Bool match = false;
+					Real dx = testPt.X - pos->x;
+					Real dy = testPt.Y - pos->y;
+					if ( dx*dx+dy*dy<radiusSqr) {
+						match = true;
+					}
+					if (match) {
+						ICoord2D gridPos;
+						gridPos.x = i;
+						gridPos.y = j;
+						TheTerrainVisual->setRawMapHeight(&gridPos, rawDataHeight);
+						gridPos.x = i-1;
+						gridPos.y = j;
+						TheTerrainVisual->setRawMapHeight(&gridPos, rawDataHeight);
+						gridPos.x = i+1;
+						gridPos.y = j;
+						TheTerrainVisual->setRawMapHeight(&gridPos, rawDataHeight);
+						gridPos.x = i;
+						gridPos.y = j-1;
+						TheTerrainVisual->setRawMapHeight(&gridPos, rawDataHeight);
+						gridPos.x = i;
+						gridPos.y = j+1;
+						TheTerrainVisual->setRawMapHeight(&gridPos, rawDataHeight);
+
+						//Added the corners so it does a whole 3X3 square... ML
+						gridPos.x = i-1;
+						gridPos.y = j-1;
+						TheTerrainVisual->setRawMapHeight(&gridPos, rawDataHeight);
+						gridPos.x = i+1;
+						gridPos.y = j+1;
+						TheTerrainVisual->setRawMapHeight(&gridPos, rawDataHeight);
+						gridPos.x = i+1;
+						gridPos.y = j-1;
+						TheTerrainVisual->setRawMapHeight(&gridPos, rawDataHeight);
+						gridPos.x = i-1;
+						gridPos.y = j+1;
+						TheTerrainVisual->setRawMapHeight(&gridPos, rawDataHeight);
+
+
+					}
+				}
+			}
+		
+		} // cylinder
+		break;
+	} // switch
+
+}
+
+
+
+// ------------------------------------------------------------------------------------------------
+/** Dig a deep circular gorge into the terrain beneath an object. */
+// ------------------------------------------------------------------------------------------------
+void TerrainLogic::createCraterInTerrain(Object *obj) 
+{
+	if (obj->getGeometryInfo().getIsSmall()) 
+		return;
+
+	const Coord3D *pos = obj->getPosition();
+  Real radius = obj->getGeometryInfo().getMajorRadius();	
+
+  if ( radius <= 0.0f )
+    return; // sanity
+
+  ICoord2D iMin, iMax;
+  iMin.x = REAL_TO_INT_FLOOR( ( pos->x - radius ) / MAP_XY_FACTOR );
+  iMin.y = REAL_TO_INT_FLOOR( ( pos->y - radius ) / MAP_XY_FACTOR );
+  iMax.x = REAL_TO_INT_FLOOR( ( pos->x + radius ) / MAP_XY_FACTOR );
+	iMax.y = REAL_TO_INT_FLOOR( ( pos->y + radius ) / MAP_XY_FACTOR );
+
+  Real deltaX, deltaY;
+
+	for (Int i = iMin.x; i <= iMax.x; i++ ) 
+  {
+		for ( Int j=(iMin.y>0?iMin.y:0); j <= iMax.y; j++ ) 	// see flattenTerrain: iMin.y was computed and then ignored
+    {
+			deltaX = ( i * MAP_XY_FACTOR ) - pos->x;
+			deltaY = ( j * MAP_XY_FACTOR ) - pos->y;
+
+      Real distance = sqrt( sqr( deltaX ) + sqr( deltaY ) );
+
+			if ( distance < radius ) //inside circle
+      {
+				ICoord2D gridPos;
+				gridPos.x = i;
+				gridPos.y = j;
+
+
+        Real displacementAmount = radius * (1.0f - distance / radius );
+
+        Int targetHeight = MAX( 1, TheTerrainVisual->getRawMapHeight( &gridPos ) - displacementAmount );
+
+				TheTerrainVisual->setRawMapHeight( &gridPos, targetHeight );
+			}
+    } // next j
+  } // next i
+
+}
+
+
+
+
+
+
+
+// ------------------------------------------------------------------------------------------------
+/** CRC */
+// ------------------------------------------------------------------------------------------------
+void TerrainLogic::crc( Xfer *xfer )
+{
+
+}  // end crc
+
+// ------------------------------------------------------------------------------------------------
+/** Xfer
+	* Version Info:
+	* 1: Initial version
+	* 2: Added water updates over time (CBD)
+	*/
+// ------------------------------------------------------------------------------------------------
+void TerrainLogic::xfer( Xfer *xfer )
+{
+
+	// version (3: 2026-12-02, the bridges' damage states as the terrain keeps them)
+	const XferVersion currentVersion = 3;	
+	XferVersion version = currentVersion;
+	xfer->xferVersion( &version, currentVersion );
+
+	// active boundrary
+	Int activeBoundary = m_activeBoundary;
+	xfer->xferInt( &activeBoundary );
+	if( xfer->getXferMode() == XFER_LOAD )
+		setActiveBoundary( activeBoundary );
+
+	// updatable water tables
+	if( version >= 2 )
+	{
+
+		// number of water entries in our update array
+		xfer->xferInt( &m_numWaterToUpdate );
+
+		// water update entry data
+		for( UnsignedInt i = 0; i < m_numWaterToUpdate; ++i )
+		{
+
+			// water handle
+			if( xfer->getXferMode() == XFER_SAVE )
+			{
+
+				// write ID of polygon trigger that this water handle is representing; the water grid
+				// has no polygon, and EA's save read through its NULL here, so it writes GRID_WATER_TRIGGER_ID
+				Int triggerID = m_waterToUpdate[ i ].waterTable == &m_gridWaterHandle ? GRID_WATER_TRIGGER_ID
+																		: m_waterToUpdate[ i ].waterTable->m_polygon->getID();
+				xfer->xferInt( &triggerID );
+
+			}  // end if, save
+			else if (xfer->getXferMode() == XFER_LOAD)
+			{
+				
+				// read trigger id
+				Int triggerID;
+				xfer->xferInt( &triggerID );
+				if( triggerID == GRID_WATER_TRIGGER_ID )
+					m_waterToUpdate[ i ].waterTable = &m_gridWaterHandle;
+				else
+				{
+
+					// find polygon trigger
+					PolygonTrigger *poly = PolygonTrigger::getPolygonTriggerByID( triggerID );
+
+					// sanity
+					if( poly == NULL )
+					{
+
+						DEBUG_CRASH(( "TerrainLogic::xfer - Unable to find polygon trigger for water table with trigger ID '%d'\n",
+													triggerID ));
+						throw SC_INVALID_DATA;
+
+					}  // end if
+
+					// set water handle
+					m_waterToUpdate[ i ].waterTable = poly->getWaterHandle();
+
+					// sanity
+					if( m_waterToUpdate[ i ].waterTable == NULL )
+					{
+
+						DEBUG_CRASH(( "TerrainLogic::xfer - Polygon trigger to use for water handle has no water handle!\n" ));
+						throw SC_INVALID_DATA;
+
+					}  // end if
+
+				}  // end else
+
+			}  // end else, load
+
+			// change per frame
+			xfer->xferReal( &m_waterToUpdate[ i ].changePerFrame );
+
+			// target height
+			xfer->xferReal( &m_waterToUpdate[ i ].targetHeight );
+
+			// damage amount
+			xfer->xferReal( &m_waterToUpdate[ i ].damageAmount );
+
+			// current height
+			xfer->xferReal( &m_waterToUpdate[ i ].currentHeight );
+
+		}  // end for, i
+
+	}  // end if
+
+	// 2026-12-02 (3): the bridges' damage states as the terrain keeps them, and whether any changed in the
+	// frame the scripts read next (see m_loadedBridgeStates)
+	if( version >= 3 )
+	{
+		Bool anyChanged = m_bridgeDamageStatesChanged;
+		xfer->xferBool( &anyChanged );
+		UnsignedShort count = 0;
+		if( xfer->getXferMode() != XFER_LOAD )
+			for( Bridge *bridge = getFirstBridge(); bridge; bridge = bridge->getNext() )
+				++count;
+		xfer->xferUnsignedShort( &count );
+		if( xfer->getXferMode() == XFER_LOAD )
+		{
+			m_bridgeDamageStatesChanged = anyChanged;
+			m_loadedBridgeStates.resize( count );
+			for( UnsignedShort i = 0; i < count; ++i )
+			{
+				xfer->xferObjectID( &m_loadedBridgeStates[ i ].bridgeObjectID );
+				xfer->xferInt( &m_loadedBridgeStates[ i ].state );
+				xfer->xferBool( &m_loadedBridgeStates[ i ].changed );
+			}
+			m_bridgeStatesLoaded = TRUE;
+		}
+		else
+		{
+			for( Bridge *bridge = getFirstBridge(); bridge; bridge = bridge->getNext() )
+			{
+				ObjectID id = bridge->peekBridgeInfo()->bridgeObjectID;
+				Int state = (Int)bridge->peekBridgeInfo()->curDamageState;
+				Bool changed = bridge->peekBridgeInfo()->damageStateChanged;
+				xfer->xferObjectID( &id );
+				xfer->xferInt( &state );
+				xfer->xferBool( &changed );
+			}
+		}
+	}
+	else if( xfer->getXferMode() == XFER_LOAD )
+	{
+		m_loadedBridgeStates.clear();
+		m_bridgeStatesLoaded = FALSE;
+	}
+
+}  // end xfer
+
+// ------------------------------------------------------------------------------------------------
+/** Load post process */
+// ------------------------------------------------------------------------------------------------
+void TerrainLogic::loadPostProcess( void )
+{
+	Bridge* pBridge = getFirstBridge();
+	Bridge* pNext;
+	while (pBridge) 
+	{
+		pNext = pBridge->getNext();
+		Object* obj = TheGameLogic->findObjectByID(pBridge->peekBridgeInfo()->bridgeObjectID);
+		if (obj == NULL)
+		{
+			deleteBridge(pBridge);
+		}
+		pBridge = pNext;
+	}
+
+	// 2026-12-02: each bridge's damage state as the saved game kept it; a save older than version 3 has the
+	// bridge object's own, which the terrain's follows whenever it changes (see m_loadedBridgeStates)
+	for( Bridge *bridge = getFirstBridge(); bridge; bridge = bridge->getNext() )
+	{
+		const ObjectID id = bridge->peekBridgeInfo()->bridgeObjectID;
+		Bool found = FALSE;
+		if( m_bridgeStatesLoaded )
+		{
+			for( size_t i = 0; i < m_loadedBridgeStates.size(); ++i )
+			{
+				if( m_loadedBridgeStates[ i ].bridgeObjectID != id )
+					continue;
+				bridge->friend_setDamageState( (BodyDamageType)m_loadedBridgeStates[ i ].state, m_loadedBridgeStates[ i ].changed );
+				found = TRUE;
+				break;
+			}
+		}
+		if( !found )
+		{
+			Object *obj = TheGameLogic->findObjectByID( id );
+			if( obj && obj->getBodyModule() )
+				bridge->friend_setDamageState( obj->getBodyModule()->getDamageState(), FALSE );
+		}
+	}
+	m_loadedBridgeStates.clear();
+	m_bridgeStatesLoaded = FALSE;
+
+}  // end loadPostProcess
+

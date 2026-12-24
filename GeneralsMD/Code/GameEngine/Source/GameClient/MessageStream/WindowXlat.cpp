@@ -1,0 +1,577 @@
+/*
+**	Command & Conquer Generals Zero Hour(tm)
+**	Copyright 2025 Electronic Arts Inc.
+**
+**	This program is free software: you can redistribute it and/or modify
+**	it under the terms of the GNU General Public License as published by
+**	the Free Software Foundation, either version 3 of the License, or
+**	(at your option) any later version.
+**
+**	This program is distributed in the hope that it will be useful,
+**	but WITHOUT ANY WARRANTY; without even the implied warranty of
+**	MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+**	GNU General Public License for more details.
+**
+**	You should have received a copy of the GNU General Public License
+**	along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+// Modified 2025-2026 by Olcay Seygan for Zero Hour Reforged; see the git history.
+// Modified for Zero Hour Classic +, December 2026, by Criteria with Claude (AI by Anthropic)
+
+////////////////////////////////////////////////////////////////////////////////
+//																																						//
+//  (c) 2001-2003 Electronic Arts Inc.																				//
+//																																						//
+////////////////////////////////////////////////////////////////////////////////
+
+// FILE: WindowXlat.cpp ///////////////////////////////////////////////////////
+//-----------------------------------------------------------------------------
+//                                                                          
+//                       Westwood Studios Pacific.                          
+//                                                                          
+//                       Confidential Information                           
+//                Copyright (C) 2001 - All Rights Reserved                  
+//                                                                          
+//-----------------------------------------------------------------------------
+//
+// Project:    RTS3
+//
+// File name:  WindowXlat.cpp
+//
+// Created:    Colin Day, September 2001
+//
+// Desc:       Window system translator that monitors raw input messages
+//						 on the stream from the input devices and acts on anything
+//						 relevant to the windowing system.
+//
+//-----------------------------------------------------------------------------
+///////////////////////////////////////////////////////////////////////////////
+
+// SYSTEM INCLUDES ////////////////////////////////////////////////////////////
+#include "PreRTS.h"	// This must go first in EVERY cpp file int the GameEngine
+
+// USER INCLUDES //////////////////////////////////////////////////////////////
+#include "Common/MessageStream.h"
+#include "Common/NameKeyGenerator.h"
+#include "Common/Radar.h"
+#include "GameClient/ControlBar.h"
+#include "GameClient/GameWindowManager.h"
+#include "GameClient/WindowXlat.h"
+#include "GameClient/LookAtXlat.h"
+#include "GameClient/Shell.h"
+#include "GameClient/Display.h"
+
+#ifdef _INTERNAL
+// for occasional debugging...
+//#pragma optimize("", off)
+//#pragma MESSAGE("************************************** WARNING, optimization disabled for debugging purposes")
+#endif
+
+// DEFINES ////////////////////////////////////////////////////////////////////
+
+// PRIVATE TYPES //////////////////////////////////////////////////////////////
+
+// PRIVATE DATA ///////////////////////////////////////////////////////////////
+
+// PUBLIC DATA ////////////////////////////////////////////////////////////////
+
+// PRIVATE PROTOTYPES /////////////////////////////////////////////////////////
+
+///////////////////////////////////////////////////////////////////////////////
+// PRIVATE FUNCTIONS //////////////////////////////////////////////////////////
+///////////////////////////////////////////////////////////////////////////////
+
+#if defined(_DEBUG) || defined(_INTERNAL)	//debug hack to view object under mouse stats
+extern ICoord2D TheMousePos;
+#endif
+
+// rawMouseToWindowMessage ====================================================
+/** Translate a raw mouse input event to a game window specific message
+	* for the window system */
+//=============================================================================
+static GameWindowMessage rawMouseToWindowMessage( const GameMessage *msg )
+{
+	GameWindowMessage gwm = GWM_NONE;
+
+	switch( msg->getType() )
+	{
+		// ------------------------------------------------------------------------
+		case GameMessage::MSG_RAW_MOUSE_POSITION:
+			gwm = GWM_MOUSE_POS; 
+			break;
+
+		// ------------------------------------------------------------------------
+		// Strange, but true. The window stuff really doesn't care about double clicks, so just 
+		// treat it as a down click.. Kinda like a second click.
+		case GameMessage::MSG_RAW_MOUSE_LEFT_DOUBLE_CLICK:
+		case GameMessage::MSG_RAW_MOUSE_LEFT_BUTTON_DOWN:
+			gwm = GWM_LEFT_DOWN;
+			break;
+
+		case GameMessage::MSG_RAW_MOUSE_LEFT_BUTTON_UP:
+			gwm = GWM_LEFT_UP;
+			break;
+
+		case GameMessage::MSG_RAW_MOUSE_LEFT_DRAG:
+			gwm = GWM_LEFT_DRAG;
+			break;
+
+		// ------------------------------------------------------------------------
+		case GameMessage::MSG_RAW_MOUSE_MIDDLE_DOUBLE_CLICK:
+		case GameMessage::MSG_RAW_MOUSE_MIDDLE_BUTTON_DOWN:
+			gwm = GWM_MIDDLE_DOWN;
+			break;
+
+		case GameMessage::MSG_RAW_MOUSE_MIDDLE_BUTTON_UP:
+			gwm = GWM_MIDDLE_UP;
+			break;
+
+		case GameMessage::MSG_RAW_MOUSE_MIDDLE_DRAG:
+			gwm = GWM_MIDDLE_DRAG;
+			break;
+
+		// ------------------------------------------------------------------------
+		case GameMessage::MSG_RAW_MOUSE_RIGHT_DOUBLE_CLICK:
+		case GameMessage::MSG_RAW_MOUSE_RIGHT_BUTTON_DOWN:
+			gwm = GWM_RIGHT_DOWN;
+			break;
+
+		case GameMessage::MSG_RAW_MOUSE_RIGHT_BUTTON_UP:
+			gwm = GWM_RIGHT_UP;
+			break;
+
+		case GameMessage::MSG_RAW_MOUSE_RIGHT_DRAG:
+			gwm = GWM_RIGHT_DRAG;
+			break;
+
+		// ------------------------------------------------------------------------
+		case GameMessage::MSG_RAW_MOUSE_WHEEL:
+			if( msg->getArgument( 1 )->real > 0.0f )
+				gwm = GWM_WHEEL_UP;
+			else 
+				gwm = GWM_WHEEL_DOWN;
+			break;
+
+	}  // end switch
+
+	return gwm;
+
+}  // end rawMouseToWindowMessage
+
+//=============================================================================
+/** (G30, 2026-12-11) The menu's camera (MainMenu.cpp, W3DView.cpp).  While the player flies it over
+	* the main menu, what the mouse does that a match's camera answers - the right button dragging the map
+	* along, the middle button turning and tilting it, the wheel, the side buttons, the pointer at the
+	* screen's edges - flies it wherever no window of the menu takes it.  The menu has it first, as it
+	* has every click; whatever it leaves goes straight to the camera's own translator, and no further:
+	* nothing else in the stream has any business with the map behind a menu. */
+//=============================================================================
+extern Bool MainMenu_cameraHasInput( void );
+
+static Bool isMenuCameraMouse( GameMessage::Type type )
+{
+	switch( type )
+	{
+		case GameMessage::MSG_RAW_MOUSE_POSITION:
+		case GameMessage::MSG_RAW_MOUSE_RIGHT_BUTTON_DOWN:
+		case GameMessage::MSG_RAW_MOUSE_RIGHT_DOUBLE_CLICK:
+		case GameMessage::MSG_RAW_MOUSE_RIGHT_BUTTON_UP:
+		case GameMessage::MSG_RAW_MOUSE_RIGHT_DRAG:
+		case GameMessage::MSG_RAW_MOUSE_MIDDLE_BUTTON_DOWN:
+		case GameMessage::MSG_RAW_MOUSE_MIDDLE_DOUBLE_CLICK:
+		case GameMessage::MSG_RAW_MOUSE_MIDDLE_BUTTON_UP:
+		case GameMessage::MSG_RAW_MOUSE_MIDDLE_DRAG:
+		case GameMessage::MSG_RAW_MOUSE_WHEEL:
+		case GameMessage::MSG_RAW_MOUSE_SIDE_BUTTON:
+			return TRUE;
+		default:
+			return FALSE;
+	}
+}
+
+static GameMessageDisposition menuCameraMouse( const GameMessage *msg )
+{
+	const GameMessage::Type type = msg->getType();
+	// a drag or a turn the camera has under way is its own to the end, over a button or not; anything
+	// else the menu gets first.  The pointer's moves always reach both: the menu lights its buttons with
+	// them, the camera turns with them and scrolls at the edges.
+	const Bool cameraHasIt = TheLookAtTranslator != NULL && TheLookAtTranslator->isMovingCamera();
+	WinInputReturnCode used = WIN_INPUT_NOT_USED;
+	if( TheWindowManager != NULL && type != GameMessage::MSG_RAW_MOUSE_SIDE_BUTTON
+			&& ( !cameraHasIt || type == GameMessage::MSG_RAW_MOUSE_POSITION ) )
+	{
+		ICoord2D mousePos = msg->getArgument( 0 )->pixel;
+		const GameWindowMessage gwm = rawMouseToWindowMessage( msg );
+		if( type == GameMessage::MSG_RAW_MOUSE_WHEEL )
+		{
+			Real wheel = msg->getArgument( 1 )->real;
+			used = TheWindowManager->winProcessMouseEvent( gwm, &mousePos, &wheel );
+		}
+		else if( type == GameMessage::MSG_RAW_MOUSE_RIGHT_DRAG || type == GameMessage::MSG_RAW_MOUSE_MIDDLE_DRAG )
+		{
+			ICoord2D delta = msg->getArgument( 1 )->pixel;
+			used = TheWindowManager->winProcessMouseEvent( gwm, &mousePos, &delta );
+		}
+		else
+			used = TheWindowManager->winProcessMouseEvent( gwm, &mousePos, NULL );
+	}
+	if( used == WIN_INPUT_USED && type != GameMessage::MSG_RAW_MOUSE_POSITION )
+		return DESTROY_MESSAGE;
+	if( TheLookAtTranslator != NULL )
+		TheLookAtTranslator->translateGameMessage( msg );
+	return DESTROY_MESSAGE;
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// PUBLIC FUNCTIONS ///////////////////////////////////////////////////////////
+///////////////////////////////////////////////////////////////////////////////
+
+//=============================================================================
+WindowTranslator::WindowTranslator() : m_rightClickTaken(FALSE), m_promotionClickTaken(FALSE)
+{
+}
+
+//=============================================================================
+WindowTranslator::~WindowTranslator()
+{
+}
+
+// WindowTranslator ===========================================================
+/** Window translator that monitors raw input messages on the stream and
+	* acts on anything relavant to the windowing system */
+//=============================================================================
+GameMessageDisposition WindowTranslator::translateGameMessage(const GameMessage *msg)
+{
+	GameMessageDisposition disp = KEEP_MESSAGE;
+	Bool forceKeepMessage = FALSE;
+	WinInputReturnCode returnCode = WIN_INPUT_NOT_USED;
+	if( msg->getType() == GameMessage::MSG_RAW_MOUSE_RIGHT_BUTTON_DOWN ||
+			msg->getType() == GameMessage::MSG_RAW_MOUSE_RIGHT_DOUBLE_CLICK )
+		m_rightClickTaken = FALSE;
+	if( m_rightClickTaken && msg->getType() == GameMessage::MSG_RAW_MOUSE_RIGHT_DRAG )
+	{
+		// The windows still see the drag, so a right press that looked on the radar keeps the camera
+		// under the cursor, but the battlefield never does and cannot scroll under it.
+		ICoord2D mousePos = msg->getArgument(0)->pixel;
+		ICoord2D delta = msg->getArgument(1)->pixel;
+		TheWindowManager->winProcessMouseEvent(GWM_RIGHT_DRAG, &mousePos, &delta);
+		return DESTROY_MESSAGE;
+	}
+	if( m_rightClickTaken && msg->getType() == GameMessage::MSG_RAW_MOUSE_RIGHT_BUTTON_UP )
+	{
+		m_rightClickTaken = FALSE;
+		// Update the button's visual state, then swallow the release before MetaEvent can
+		// turn it into a world click if the cursor moved away from the cancellation button.
+		if( TheWindowManager )
+		{
+			ICoord2D mousePos = msg->getArgument(0)->pixel;
+			TheWindowManager->winProcessMouseEvent(GWM_RIGHT_UP, &mousePos, NULL);
+		}
+		return DESTROY_MESSAGE;
+	}
+
+	// The promotion screen is modal.  A press anywhere off it closes it and goes no further, to the
+	// battlefield or the bar, and neither do that press's drags and release.
+	switch( msg->getType() )
+	{
+		case GameMessage::MSG_RAW_MOUSE_LEFT_BUTTON_DOWN:
+		case GameMessage::MSG_RAW_MOUSE_LEFT_DOUBLE_CLICK:
+		case GameMessage::MSG_RAW_MOUSE_MIDDLE_BUTTON_DOWN:
+		case GameMessage::MSG_RAW_MOUSE_MIDDLE_DOUBLE_CLICK:
+		case GameMessage::MSG_RAW_MOUSE_RIGHT_BUTTON_DOWN:
+		case GameMessage::MSG_RAW_MOUSE_RIGHT_DOUBLE_CLICK:
+		{
+			if( TheControlBar == NULL || !TheControlBar->isPurchaseScienceVisible() )
+				break;
+			static const NameKeyType screenID = NAMEKEY( "GeneralsExpPoints.wnd:GenExpParent" );
+			GameWindow *screen = TheWindowManager->winGetWindowFromId( NULL, screenID );
+			ICoord2D origin, size;
+			screen->winGetScreenPosition( &origin.x, &origin.y );
+			screen->winGetSize( &size.x, &size.y );
+			const ICoord2D mousePos = msg->getArgument( 0 )->pixel;
+			if( mousePos.x >= origin.x && mousePos.x < origin.x + size.x && mousePos.y >= origin.y && mousePos.y < origin.y + size.y )
+				break;
+			TheControlBar->hidePurchaseScience();
+			m_promotionClickTaken = TRUE;
+			return DESTROY_MESSAGE;
+		}
+		case GameMessage::MSG_RAW_MOUSE_LEFT_DRAG:
+		case GameMessage::MSG_RAW_MOUSE_MIDDLE_DRAG:
+		case GameMessage::MSG_RAW_MOUSE_RIGHT_DRAG:
+			if( m_promotionClickTaken )
+				return DESTROY_MESSAGE;
+			break;
+		case GameMessage::MSG_RAW_MOUSE_LEFT_BUTTON_UP:
+		case GameMessage::MSG_RAW_MOUSE_MIDDLE_BUTTON_UP:
+		case GameMessage::MSG_RAW_MOUSE_RIGHT_BUTTON_UP:
+			if( m_promotionClickTaken )
+			{
+				m_promotionClickTaken = FALSE;
+				return DESTROY_MESSAGE;
+			}
+			break;
+		default:
+			break;
+	}
+
+	// (G65) the Strike Groups gauge, moved by the player in a match (2026-12-15, while placing a strike's targets, Alt
+	// held or not): a left press on it takes it before the windows or the battlefield see the press - no target, no
+	// selection - the drags carry it (no drag box), the release puts it down and saves its place.  The mouse's moves still
+	// go on as ever.  The press's release is swallowed even when the gauge was put down a moment before it (the button
+	// found up while it was carried); a new press that is not on the gauge forgets a release that never came.
+	static Bool s_gaugeClickTaken = FALSE;
+	switch( msg->getType() )
+	{
+		case GameMessage::MSG_RAW_MOUSE_LEFT_BUTTON_DOWN:
+		case GameMessage::MSG_RAW_MOUSE_LEFT_DOUBLE_CLICK:
+		{
+			const ICoord2D mousePos = msg->getArgument( 0 )->pixel;
+			s_gaugeClickTaken = StrikeGauge_grab( mousePos.x, mousePos.y );
+			if( s_gaugeClickTaken )
+				return DESTROY_MESSAGE;
+			break;
+		}
+		case GameMessage::MSG_RAW_MOUSE_LEFT_DRAG:
+			if( s_gaugeClickTaken )
+			{
+				const ICoord2D mousePos = msg->getArgument( 0 )->pixel;
+				StrikeGauge_carry( mousePos.x, mousePos.y );
+				return DESTROY_MESSAGE;
+			}
+			break;
+		case GameMessage::MSG_RAW_MOUSE_POSITION:
+			if( s_gaugeClickTaken && StrikeGauge_isHeld() )
+			{
+				const ICoord2D mousePos = msg->getArgument( 0 )->pixel;
+				StrikeGauge_carry( mousePos.x, mousePos.y );
+			}
+			break;
+		case GameMessage::MSG_RAW_MOUSE_LEFT_BUTTON_UP:
+			if( s_gaugeClickTaken )
+			{
+				s_gaugeClickTaken = FALSE;
+				StrikeGauge_putDown();
+				return DESTROY_MESSAGE;
+			}
+			break;
+		default:
+			break;
+	}
+
+	// (G30) the menu's camera, flown by the player over the main menu
+	if( isMenuCameraMouse( msg->getType() ) && MainMenu_cameraHasInput() )
+		return menuCameraMouse( msg );
+
+	// A minimap press already owns its drag and its release, even if keyboard scrolling has locked
+	// the tactical view's mouse input in the meantime.
+	const Bool minimapGrab = TheWindowManager && TheRadar &&
+		TheRadar->isRadarWindow( TheWindowManager->winGetGrabWindow() );
+	if (TheTacticalView && TheTacticalView->isMouseLocked() && !minimapGrab)
+	{
+		//Kris: Aug 15, 2003
+		//Added the scrolling check that will not return KEEP_MESSAGE if we happen
+		//to in scrolling mode (via keyboard or mouse) and left click in the controlbar.
+		//Without this code, the left click goes through the interface ignoring buttons and blockage
+		//and ends up issuing orders right through the controlbar!
+		if( TheInGameUI->isScrolling() )
+		{
+			if( msg->getType() != GameMessage::MSG_RAW_MOUSE_LEFT_BUTTON_UP &&
+					msg->getType() != GameMessage::MSG_RAW_MOUSE_LEFT_BUTTON_DOWN )
+			{
+				//We're scrolling, but unless we're clicking the left button, get out.
+				return KEEP_MESSAGE;
+			}
+			//Pass through and handle button clicks or getting input blocked!
+		}
+		else
+		{
+			return KEEP_MESSAGE;
+		}
+	}
+
+	switch( msg->getType() )
+	{
+		// ------------------------------------------------------------------------
+		case GameMessage::MSG_META_TOGGLE_ATTACKMOVE:
+		{
+			// Basically, we're cheating here. The mouse no longer sends us useless spam.
+			ICoord2D mousePos = TheMouse->getMouseStatus()->pos;
+
+			if( TheWindowManager )
+				TheWindowManager->winProcessMouseEvent( GWM_NONE, &mousePos, NULL );
+			
+			// Force it to keep the message, regardless of what the window thinks it did with the input.
+			return KEEP_MESSAGE;
+		}
+
+		// ------------------------------------------------------------------------
+		case GameMessage::MSG_RAW_MOUSE_LEFT_BUTTON_UP:
+		{
+			if( TheInGameUI && TheInGameUI->isPlacementAnchored() )
+			{
+				//If we release the button outside
+				forceKeepMessage = TRUE;
+			}
+			//FALL THROUGH INTENTIONALLY!
+		}
+		case GameMessage::MSG_RAW_MOUSE_POSITION:
+		case GameMessage::MSG_RAW_MOUSE_LEFT_BUTTON_DOWN:
+		case GameMessage::MSG_RAW_MOUSE_LEFT_DOUBLE_CLICK:
+		case GameMessage::MSG_RAW_MOUSE_MIDDLE_BUTTON_DOWN:
+		case GameMessage::MSG_RAW_MOUSE_MIDDLE_DOUBLE_CLICK:
+		case GameMessage::MSG_RAW_MOUSE_MIDDLE_BUTTON_UP:
+		case GameMessage::MSG_RAW_MOUSE_RIGHT_BUTTON_DOWN:
+		case GameMessage::MSG_RAW_MOUSE_RIGHT_DOUBLE_CLICK:
+		case GameMessage::MSG_RAW_MOUSE_RIGHT_BUTTON_UP:
+		{
+			// all window events have the position of the mouse as arg 0
+			ICoord2D mousePos = msg->getArgument( 0 )->pixel;
+
+			// A formation line owns the mouse until the button comes back up.  Without this the
+			// window under the cursor eats the moves and the release, so a line dragged over the
+			// command bar freezes there and never lets go.
+			if( TheInGameUI && TheInGameUI->isFormationDragging()
+					&& ( msg->getType() == GameMessage::MSG_RAW_MOUSE_POSITION
+							 || msg->getType() == GameMessage::MSG_RAW_MOUSE_RIGHT_BUTTON_UP
+							 || msg->getType() == GameMessage::MSG_RAW_MOUSE_LEFT_BUTTON_UP ) )
+			{
+				forceKeepMessage = TRUE;
+			}
+			// A middle drag turning the camera owns the mouse the same way, or a release over the
+			// command bar leaves the camera turning with every move until the next middle click.
+			if( TheLookAtTranslator && TheLookAtTranslator->isMovingCamera()
+					&& ( msg->getType() == GameMessage::MSG_RAW_MOUSE_POSITION
+							 || msg->getType() == GameMessage::MSG_RAW_MOUSE_MIDDLE_BUTTON_UP ) )
+			{
+				forceKeepMessage = TRUE;
+			}
+#if defined(_DEBUG) || defined(_INTERNAL)	//debug hack to view object under mouse stats
+			TheMousePos.x = mousePos.x;
+			TheMousePos.y = mousePos.y;
+#endif
+
+			// process the mouse event position
+			GameWindowMessage gwm = rawMouseToWindowMessage( msg );
+			if( TheWindowManager )
+				returnCode = TheWindowManager->winProcessMouseEvent( gwm, &mousePos, NULL );
+
+			if( TheShell && TheShell->isShellActive() )
+				returnCode = WIN_INPUT_USED;
+			
+			if ( TheInGameUI && TheInGameUI->getInputEnabled() == FALSE )
+				returnCode = WIN_INPUT_USED;
+
+			break;
+
+		}  // end, raw mouse position
+
+		// ------------------------------------------------------------------------
+		case GameMessage::MSG_RAW_MOUSE_LEFT_DRAG:
+		case GameMessage::MSG_RAW_MOUSE_MIDDLE_DRAG:
+		case GameMessage::MSG_RAW_MOUSE_RIGHT_DRAG:
+		{
+			// all window events have the position of the mouse as arg 0
+			ICoord2D mousePos = msg->getArgument( 0 )->pixel;
+
+			// get delta for drag
+			ICoord2D delta = msg->getArgument( 1 )->pixel;
+
+			// process drag event
+			GameWindowMessage gwm = rawMouseToWindowMessage( msg );
+			if( TheWindowManager )
+				returnCode = TheWindowManager->winProcessMouseEvent( gwm, &mousePos, &delta );
+
+			if( TheShell && TheShell->isShellActive() )
+				returnCode = WIN_INPUT_USED;
+
+			if ( TheInGameUI && TheInGameUI->getInputEnabled() == FALSE )
+				returnCode = WIN_INPUT_USED;
+
+			break;
+
+		}  // end drag mouse
+
+		// ------------------------------------------------------------------------
+		case GameMessage::MSG_RAW_MOUSE_WHEEL:
+		{
+			// all window events have the position of the mouse as arg 0
+			ICoord2D mousePos = msg->getArgument( 0 )->pixel;
+
+			// get wheel position
+			Real wheelPos = msg->getArgument( 1 )->real;
+
+			// process wheel event
+			GameWindowMessage gwm = rawMouseToWindowMessage( msg );
+			if( TheWindowManager )
+				returnCode = TheWindowManager->winProcessMouseEvent( gwm, &mousePos,	
+																														 &wheelPos );
+
+			if( TheShell && TheShell->isShellActive() )
+				returnCode = WIN_INPUT_USED;
+
+			if ( TheInGameUI && TheInGameUI->getInputEnabled() == FALSE )
+				returnCode = WIN_INPUT_USED;
+
+			break;
+
+		}  // end mouse wheel
+
+		// ------------------------------------------------------------------------
+		case GameMessage::MSG_RAW_KEY_DOWN:
+		case GameMessage::MSG_RAW_KEY_UP:
+		{
+			// get key and state from args
+			UnsignedByte key		= msg->getArgument( 0 )->integer;
+			UnsignedByte state	= msg->getArgument( 1 )->integer;
+
+			// process event through window system
+			if( TheWindowManager )
+				returnCode = TheWindowManager->winProcessKey( key, state );
+
+
+			// If we're in a movie, we want to be able to escape out of it
+			if(returnCode != WIN_INPUT_USED 
+				&& (key == KEY_ESC) 
+				&& (BitTest( state, KEY_STATE_UP ))
+				&& TheDisplay->isMoviePlaying()
+				&& TheGlobalData->m_allowExitOutOfMovies == TRUE )
+			{
+				TheDisplay->stopMovie();
+				returnCode = WIN_INPUT_USED;
+			}
+
+			// With input disabled - a scripted camera scene - swallow every key but Escape.  This
+			// read the other way round: it ate Escape, the one key meant to get through, and let
+			// everything else past to move the camera out from under the scene.
+			// (G30) the arrow keys fly the menu's camera, whatever the shell map's scripts did to the input
+			if(returnCode != WIN_INPUT_USED
+				&& (key != KEY_ESC)
+				&& (TheInGameUI && (TheInGameUI->getInputEnabled() == FALSE))
+				&& !MainMenu_cameraHasInput() )
+			{
+				returnCode = WIN_INPUT_USED;
+			}
+
+			break;
+						
+		}  // end key messages
+
+		// ------------------------------------------------------------------------
+		default:
+			break;
+
+	}  // end switch( msg->getType() )
+
+	// remove event from the stream if the return code specifies to do so
+	// If TheShell doesn't exist, then well, we're not in RTS, we're in GUIEdit
+	if( returnCode == WIN_INPUT_USED && !forceKeepMessage )// || (TheShell && TheShell->isShellActive()))
+	{
+		if( msg->getType() == GameMessage::MSG_RAW_MOUSE_RIGHT_BUTTON_DOWN ||
+				msg->getType() == GameMessage::MSG_RAW_MOUSE_RIGHT_DOUBLE_CLICK )
+			m_rightClickTaken = TRUE;
+		disp = DESTROY_MESSAGE;
+	}
+
+	return disp;
+
+}

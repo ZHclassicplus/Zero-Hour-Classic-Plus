@@ -1,0 +1,655 @@
+/*
+**	Command & Conquer Generals Zero Hour(tm)
+**	Copyright 2025 Electronic Arts Inc.
+**
+**	This program is free software: you can redistribute it and/or modify
+**	it under the terms of the GNU General Public License as published by
+**	the Free Software Foundation, either version 3 of the License, or
+**	(at your option) any later version.
+**
+**	This program is distributed in the hope that it will be useful,
+**	but WITHOUT ANY WARRANTY; without even the implied warranty of
+**	MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+**	GNU General Public License for more details.
+**
+**	You should have received a copy of the GNU General Public License
+**	along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+// Modified 2025-2026 by Olcay Seygan for Zero Hour Reforged; see the git history.
+// Modified for Zero Hour Classic +, December 2026, by Criteria with Claude (AI by Anthropic)
+
+////////////////////////////////////////////////////////////////////////////////
+//																																						//
+//  (c) 2001-2003 Electronic Arts Inc.																				//
+//																																						//
+////////////////////////////////////////////////////////////////////////////////
+
+// FILE: ScoreKeeper.cpp /////////////////////////////////////////////////
+//-----------------------------------------------------------------------------
+//                                                                          
+//                       Electronic Arts Pacific.                          
+//                                                                          
+//                       Confidential Information                           
+//                Copyright (C) 2002 - All Rights Reserved                  
+//                                                                          
+//-----------------------------------------------------------------------------
+//
+//	created:	Jun 2002
+//
+//	Filename: 	ScoreKeeper.cpp
+//
+//	author:		Chris Huybregts
+//	
+//	purpose:	Score Keeper class will be an object attached to each player
+//						that will maintain accurate counts for the various stats we
+//						want to show on the score screen.  The information in here
+//						could also be used for the observer screen
+//
+//-----------------------------------------------------------------------------
+///////////////////////////////////////////////////////////////////////////////
+
+//-----------------------------------------------------------------------------
+// SYSTEM INCLUDES ////////////////////////////////////////////////////////////
+//-----------------------------------------------------------------------------
+
+//-----------------------------------------------------------------------------
+// USER INCLUDES //////////////////////////////////////////////////////////////
+//-----------------------------------------------------------------------------
+#include "PreRTS.h"	// This must go first in EVERY cpp file int the GameEngine
+#include <algorithm>
+
+#include "Common/GameState.h"
+#include "Common/KindOf.h"
+#include "Common/Player.h"
+#include "Common/PlayerList.h"
+#include "Common/ScoreKeeper.h"
+#include "Common/ThingFactory.h"
+#include "Common/ThingTemplate.h"
+#include "Common/Xfer.h"
+
+#include "GameLogic/Object.h"
+#include "GameLogic/GameLogic.h"
+
+//-----------------------------------------------------------------------------
+// DEFINES ////////////////////////////////////////////////////////////////////
+//-----------------------------------------------------------------------------
+
+//-----------------------------------------------------------------------------
+// PUBLIC FUNCTIONS ///////////////////////////////////////////////////////////
+//-----------------------------------------------------------------------------
+
+ScoreKeeper::ScoreKeeper( void )
+{
+	reset(0);
+}
+
+ScoreKeeper::~ScoreKeeper( void )
+{
+
+}
+
+static KindOfMaskType scoringBuildingMask;
+static KindOfMaskType scoringBuildingDestroyMask;
+static KindOfMaskType scoringBuildingCreateMask;
+
+void ScoreKeeper::reset( Int playerIdx )
+{
+	scoringBuildingMask.set(KINDOF_STRUCTURE);
+	scoringBuildingMask.set(KINDOF_SCORE);
+
+	scoringBuildingCreateMask.set(KINDOF_STRUCTURE);
+	scoringBuildingCreateMask.set(KINDOF_SCORE_CREATE);
+
+	scoringBuildingDestroyMask.set(KINDOF_STRUCTURE);
+	scoringBuildingDestroyMask.set(KINDOF_SCORE_DESTROY);
+
+	m_totalMoneyEarned = m_totalMoneySpent = 0;
+	m_totalUnitsLost = m_totalUnitsBuilt = 0;
+	m_totalBuildingsLost = m_totalBuildingsBuilt = 0;
+	//Added By Sadullah Nader
+	//Initializtion(s) inserted
+	m_totalFactionBuildingsCaptured = m_totalTechBuildingsCaptured = 0;	
+	//
+	m_currentScore = 0;
+	m_objectsBuilt.clear();
+	m_objectsCaptured.clear();
+	m_objectsLost.clear();
+	for(int i = 0; i < MAX_PLAYER_COUNT; ++i)
+	{
+		m_objectsDestroyed[i].clear();
+		m_totalBuildingsDestroyed[i] = m_totalUnitsDestroyed[i] = 0;
+	}
+	m_myPlayerIdx	= playerIdx;
+}
+	
+void ScoreKeeper::addObjectBuilt( const Object *o)
+{
+	Bool addToCount = FALSE;
+
+	if (TheGameLogic->isScoringEnabled() == FALSE) {
+		return;
+	}
+
+	if(o->getTemplate()->isKindOfMulti(scoringBuildingMask, KINDOFMASK_NONE))
+	{
+		++m_totalBuildingsBuilt;
+		addToCount = TRUE;
+	}
+	else if (o->getTemplate()->isKindOfMulti(scoringBuildingCreateMask, KINDOFMASK_NONE))
+	{
+		++m_totalBuildingsBuilt;
+		addToCount = TRUE;
+	}
+	else if(o->getTemplate()->isKindOf(KINDOF_INFANTRY) || o->getTemplate()->isKindOf(KINDOF_VEHICLE))
+	{
+		if (o->getTemplate()->isKindOf(KINDOF_SCORE) || o->getTemplate()->isKindOf(KINDOF_SCORE_CREATE))
+		{
+			++m_totalUnitsBuilt;
+			addToCount = TRUE;
+		}
+	}
+	
+	if(addToCount)
+	{
+		Int existingCount = 0;
+		ObjectCountMapIt it = m_objectsBuilt.find(o->getTemplate());
+		if (it != m_objectsBuilt.end())
+			existingCount = it->second;
+		m_objectsBuilt[o->getTemplate()] = existingCount + 1;
+	}
+}
+
+Int ScoreKeeper::getTotalUnitsBuilt( KindOfMaskType validMask, KindOfMaskType invalidMask )
+{
+	Int count = 0;
+	for (ObjectCountMapIt it = m_objectsBuilt.begin(); it != m_objectsBuilt.end(); ++it)
+	{
+		const ThingTemplate *theTemplate = it->first;
+		Int numBuilt = it->second;
+		if (theTemplate && theTemplate->isKindOfMulti(validMask, invalidMask))
+			count += numBuilt;
+	}
+	return count;
+}
+
+Int ScoreKeeper::getTotalUnitsBuilt( KindOfMaskType validMask, KindOfMaskType invalidMask, Bool (*accept)( const ThingTemplate * ) ) const
+{
+	Int count = 0;
+	for (ObjectCountMap::const_iterator it = m_objectsBuilt.begin(); it != m_objectsBuilt.end(); ++it)
+		if (it->first && it->first->isKindOfMulti(validMask, invalidMask) && accept(it->first))
+			count += it->second;
+	return count;
+}
+
+Int ScoreKeeper::getTotalObjectsDestroyed( KindOfMaskType validMask, KindOfMaskType invalidMask ) const
+{
+	Int count = 0;
+	for (Int i = 0; i < MAX_PLAYER_COUNT; ++i)
+		for (ObjectCountMap::const_iterator it = m_objectsDestroyed[i].begin(); it != m_objectsDestroyed[i].end(); ++it)
+			if (it->first->isKindOfMulti(validMask, invalidMask))
+				count += it->second;
+	return count;
+}
+
+Int ScoreKeeper::getTotalObjectsBuilt( const ThingTemplate *pTemplate )
+{
+	Int count = 0;
+	for (ObjectCountMapIt it = m_objectsBuilt.begin(); it != m_objectsBuilt.end(); ++it)
+	{
+		const ThingTemplate *theTemplate = it->first;
+		if (theTemplate->isEquivalentTo(pTemplate))
+			++count;
+	}
+	return count;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** The fighting unit this player has built most of, for the scoreboard.  Workers, dozers and
+	* supply trucks are left out: every base builds a pile of them and none of them is a choice. */
+const ThingTemplate *ScoreKeeper::getMostBuiltUnit( void ) const
+{
+	const ThingTemplate *mostBuilt = NULL;
+	Int mostCount = 0;
+	for (ObjectCountMap::const_iterator it = m_objectsBuilt.begin(); it != m_objectsBuilt.end(); ++it)
+	{
+		const ThingTemplate *theTemplate = it->first;
+		if (theTemplate->isKindOf(KINDOF_STRUCTURE) || theTemplate->isKindOf(KINDOF_DOZER) || theTemplate->isKindOf(KINDOF_HARVESTER))
+			continue;
+
+		if (it->second > mostCount)
+		{
+			mostBuilt = theTemplate;
+			mostCount = it->second;
+		}
+	}
+	return mostBuilt;
+}
+
+
+void ScoreKeeper::removeObjectBuilt( const Object *o)
+{
+	if (TheGameLogic->isScoringEnabled() == FALSE) {
+		return;
+	}
+
+	Bool removeFromCount = FALSE;
+	if (o->getTemplate()->isKindOfMulti(scoringBuildingMask, KINDOFMASK_NONE))
+	{
+		--m_totalBuildingsBuilt;
+		removeFromCount = TRUE;
+	}
+	else if (o->getTemplate()->isKindOfMulti(scoringBuildingCreateMask, KINDOFMASK_NONE))
+	{
+		--m_totalBuildingsBuilt;
+		removeFromCount = TRUE;
+	}
+	else if (o->getTemplate()->isKindOf(KINDOF_INFANTRY) || o->getTemplate()->isKindOf(KINDOF_VEHICLE))
+	{
+		if (o->getTemplate()->isKindOf(KINDOF_SCORE) || o->getTemplate()->isKindOf(KINDOF_SCORE_CREATE))
+		{
+			--m_totalUnitsBuilt;
+			removeFromCount = TRUE;
+		}
+	}
+
+	if (removeFromCount)
+	{
+		//
+		// Floor everything at zero. removeObjectBuilt is also reached for objects this player
+		// never built (a structure captured and then lost), which used to insert a -1 entry into
+		// the map and push the totals negative in the score screen.
+		//
+		if (m_totalBuildingsBuilt < 0)
+			m_totalBuildingsBuilt = 0;
+		if (m_totalUnitsBuilt < 0)
+			m_totalUnitsBuilt = 0;
+
+		ObjectCountMapIt it = m_objectsBuilt.find(o->getTemplate());
+		if (it != m_objectsBuilt.end() && it->second > 0)
+			it->second = it->second - 1;
+	}
+}
+
+void ScoreKeeper::addObjectCaptured( const Object *o )
+{
+	if (TheGameLogic->isScoringEnabled() == FALSE) {
+		return;
+	}
+
+	Bool addToCount = FALSE;
+	if(o->getTemplate()->isKindOf(KINDOF_STRUCTURE))
+	{
+		if (o->getTemplate()->isKindOf(KINDOF_SCORE))
+		{
+			++m_totalFactionBuildingsCaptured;
+		}
+		else
+		{
+			++m_totalTechBuildingsCaptured;
+		}
+		addToCount = TRUE;
+	}
+	
+	if(addToCount)
+	{
+		Int existingCount = 0;
+		ObjectCountMapIt it = m_objectsCaptured.find(o->getTemplate());
+		if (it != m_objectsCaptured.end())
+			existingCount = it->second;
+		m_objectsCaptured[o->getTemplate()] = existingCount + 1;
+	}
+}
+
+
+
+void ScoreKeeper::addObjectDestroyed( const Object *o)
+{
+
+	if (TheGameLogic->isScoringEnabled() == FALSE) {
+		return;
+	}
+
+	Int playerIdx = o->getControllingPlayer()->getPlayerIndex();
+
+	Bool addToCount = FALSE;
+	if(o->getTemplate()->isKindOfMulti(scoringBuildingMask, KINDOFMASK_NONE))
+	{
+		if (!(o->testStatus(OBJECT_STATUS_UNDER_CONSTRUCTION))) {
+			++m_totalBuildingsDestroyed[playerIdx];
+			addToCount = TRUE;
+		}
+	}
+	else if (o->getTemplate()->isKindOfMulti(scoringBuildingDestroyMask, KINDOFMASK_NONE))
+	{
+		if (!(o->testStatus(OBJECT_STATUS_UNDER_CONSTRUCTION))) {
+			++m_totalBuildingsDestroyed[playerIdx];
+			addToCount = TRUE;
+		}
+	}
+	else if(o->getTemplate()->isKindOf(KINDOF_INFANTRY) || o->getTemplate()->isKindOf(KINDOF_VEHICLE))
+	{
+		if (o->getTemplate()->isKindOf(KINDOF_SCORE) || o->getTemplate()->isKindOf(KINDOF_SCORE_DESTROY))
+		{
+			if (!(o->testStatus(OBJECT_STATUS_UNDER_CONSTRUCTION))) {
+				m_totalUnitsDestroyed[playerIdx]++;
+				addToCount = TRUE;
+			}
+		}
+	}
+	
+	if(addToCount)
+	{
+		Int existingCount = 0;
+		ObjectCountMapIt it = m_objectsDestroyed[playerIdx].find(o->getTemplate());
+		if (it != m_objectsDestroyed[playerIdx].end())
+			existingCount = it->second;
+		m_objectsDestroyed[playerIdx][o->getTemplate()] = existingCount + 1;
+	}
+}
+
+void ScoreKeeper::addObjectLost( const Object *o )
+{
+	if (TheGameLogic->isScoringEnabled() == FALSE) {
+		return;
+	}
+
+	Bool addToCount = FALSE;
+	if(o->getTemplate()->isKindOfMulti(scoringBuildingMask, KINDOFMASK_NONE))
+	{
+		if (!(o->testStatus(OBJECT_STATUS_UNDER_CONSTRUCTION))) {
+			++m_totalBuildingsLost;
+			addToCount = TRUE;
+		}
+	}
+	else if (o->getTemplate()->isKindOfMulti(scoringBuildingDestroyMask, KINDOFMASK_NONE))
+	{
+		if (!(o->testStatus(OBJECT_STATUS_UNDER_CONSTRUCTION))) {
+			++m_totalBuildingsLost;
+			addToCount = TRUE;
+		}
+	}
+	else if(o->getTemplate()->isKindOf(KINDOF_INFANTRY) || o->getTemplate()->isKindOf(KINDOF_VEHICLE))
+	{
+		if (o->getTemplate()->isKindOf(KINDOF_SCORE) || o->getTemplate()->isKindOf(KINDOF_SCORE_DESTROY))
+		{
+			if (!(o->testStatus(OBJECT_STATUS_UNDER_CONSTRUCTION))) {
+				++m_totalUnitsLost;
+				addToCount = TRUE;
+			}
+		}
+	}
+	
+	if(addToCount)
+	{
+		Int existingCount = 0;
+		ObjectCountMapIt it = m_objectsLost.find(o->getTemplate());
+		if (it != m_objectsLost.end())
+			existingCount = it->second;
+		m_objectsLost[o->getTemplate()] = existingCount + 1;
+	}	
+}
+
+Int ScoreKeeper::calculateScore( void )
+{
+	Int score = 0;
+	score += m_totalUnitsBuilt * 100;
+	score += m_totalMoneyEarned;
+	score += m_totalBuildingsBuilt * 100;
+	for (Int i = 0; i < MAX_PLAYER_COUNT; ++i)
+	{
+		if(i == m_myPlayerIdx)
+			continue;
+		score += m_totalUnitsDestroyed[i] * 100;
+		score += m_totalBuildingsDestroyed[i] * 100;
+	}
+
+	m_currentScore = score;
+	return m_currentScore;
+
+}
+
+//-----------------------------------------------------------------------------
+// PRIVATE FUNCTIONS //////////////////////////////////////////////////////////
+//-----------------------------------------------------------------------------
+
+Int ScoreKeeper::getTotalBuildingsDestroyed( void )
+{
+	int count = 0;
+	for (int i = 0; i< MAX_PLAYER_COUNT; ++i)
+	{
+	// Design change, display even if we killed our own
+//		if(i == m_myPlayerIdx)
+//			continue;
+		count += m_totalBuildingsDestroyed[i];
+		//for (ObjectCountMapIt it = m_objectsDestroyed[i].begin(); it != m_objectsDestroyed[i].end(); ++it) 
+		//		{
+		//			
+		//			count += it->second;
+		//		}
+		
+	}
+	return count;
+}
+/** The build cost of every unit in one of the count maps, at its owner's price; a building is not
+	* army.  For the HEADLESS VALUE line an AI batch reads the exchange from. */
+Int ScoreKeeper::unitValueOf( const ObjectCountMap &map, Int ownerIdx )
+{
+	const Player *owner = ThePlayerList->getNthPlayer( ownerIdx );
+	Int value = 0;
+	for( ObjectCountMap::const_iterator it = map.begin(); it != map.end(); ++it )
+		if( !it->first->isKindOf( KINDOF_STRUCTURE ) )
+			value += it->second * it->first->calcCostToBuild( owner );
+	return value;
+}
+
+Int ScoreKeeper::getUnitValueLost( void ) const
+{
+	return unitValueOf( m_objectsLost, m_myPlayerIdx );
+}
+
+Int ScoreKeeper::getUnitValueDestroyed( void ) const
+{
+	Int value = 0;
+	for( Int i = 0; i < MAX_PLAYER_COUNT; ++i )
+		if( ThePlayerList->getNthPlayer( i ) )
+			value += unitValueOf( m_objectsDestroyed[ i ], i );
+	return value;
+}
+
+Int ScoreKeeper::getTotalUnitsDestroyed( void )
+{
+	int count = 0;
+	for (int i = 0; i< MAX_PLAYER_COUNT; ++i)
+	{
+	// Design change, display even if we killed our own
+//		if(i == m_myPlayerIdx)
+//			continue;
+		count += m_totalUnitsDestroyed[i];
+//		for (ObjectCountMapIt it = m_objectsDestroyed[i].begin(); it != m_objectsDestroyed[i].end(); ++it) 
+//		{
+//		}
+	}
+	return count;
+}
+
+// ------------------------------------------------------------------------------------------------
+/** CRC */
+// ------------------------------------------------------------------------------------------------
+void ScoreKeeper::crc( Xfer *xfer )
+{
+
+}  // end ScoreKeeper
+
+// ------------------------------------------------------------------------------------------------
+/** Xfer of an object count map
+	* Version Info:
+	* 1: Initial version */
+// ------------------------------------------------------------------------------------------------
+void ScoreKeeper::xferObjectCountMap( Xfer *xfer, ObjectCountMap *map )
+{
+
+	// sanity
+	if( map == NULL )
+	{
+
+		DEBUG_CRASH(( "xferObjectCountMap - Invalid map parameter\n" ));
+		throw SC_INVALID_DATA;
+
+	}  // end if
+
+	// version info
+	XferVersion currentVersion = 1;
+	XferVersion version = currentVersion;
+	xfer->xferVersion( &version, currentVersion );
+
+	// size of the map
+	UnsignedShort mapSize = map->size();
+	xfer->xferUnsignedShort( &mapSize );
+
+	// map data
+	Int count;
+	const ThingTemplate *thingTemplate;
+	AsciiString thingTemplateName;
+	if( xfer->getXferMode() == XFER_SAVE )
+	{
+		ObjectCountMapIt it;
+
+		// 2026-12-02: in the order of the names.  The map is ordered by the templates' addresses,
+		// which one run of the game need not lay out as another does.
+		std::vector< std::pair< std::string, Int > > inNameOrder;
+		inNameOrder.reserve( map->size() );
+		for( it = map->begin(); it != map->end(); ++it )
+			inNameOrder.push_back( std::make_pair( std::string( it->first->getName().str() ), it->second ) );
+		std::sort( inNameOrder.begin(), inNameOrder.end() );
+		
+		// save all entries
+		for( size_t i = 0; i < inNameOrder.size(); ++i )
+		{
+
+			// thing template
+			thingTemplateName = inNameOrder[ i ].first.c_str();
+			xfer->xferAsciiString( &thingTemplateName );
+
+			// the count
+			count = inNameOrder[ i ].second;
+			xfer->xferInt( &count );
+
+		}  // end for, i
+
+	}  // end if, save
+	else
+	{
+
+		// read all entries
+		for( UnsignedShort i = 0; i < mapSize; ++i )
+		{
+
+			// read thing template name
+			xfer->xferAsciiString( &thingTemplateName );
+			thingTemplate = TheThingFactory->findTemplate( thingTemplateName );
+			if( thingTemplate == NULL )
+			{
+
+				DEBUG_CRASH(( "xferObjectCountMap - Unknown thing template '%s'\n", thingTemplateName.str() ));
+				throw SC_INVALID_DATA;
+
+			}  // end if
+
+			// read count
+			xfer->xferInt( &count );
+
+			// add to map
+			(*map)[ thingTemplate ] = count;
+
+		}  // end for, i
+
+	}  // end else
+
+}  // end xferObjectCountMap
+
+// ------------------------------------------------------------------------------------------------
+/** Xfer method
+	* Version Info:
+	* 1: Initial version */
+// ------------------------------------------------------------------------------------------------
+void ScoreKeeper::xfer( Xfer *xfer )
+{
+
+	// version (2: 2026-11-25, the 64 player version, 64 players' worth; EA's 16 before it)
+	XferVersion currentVersion = 2;
+	XferVersion version = currentVersion;
+	xfer->xferVersion( &version, currentVersion );
+	const Int players = version >= 2 ? ThePlayerList->getSavedPlayerCount() : LEGACY_PLAYER_COUNT;
+
+	// money earned
+	xfer->xferInt( &m_totalMoneyEarned );
+
+	// money spent
+	xfer->xferInt( &m_totalMoneySpent );
+
+	// units destroyed
+	xfer->xferUser( m_totalUnitsDestroyed, sizeof( Int ) * players );
+
+	// units built
+	xfer->xferInt( &m_totalUnitsBuilt );
+
+	// units lost
+	xfer->xferInt( &m_totalUnitsLost );
+
+	// buildings destroyed
+	xfer->xferUser( m_totalBuildingsDestroyed, sizeof( Int ) * players );
+
+	// buildings built
+	xfer->xferInt( &m_totalBuildingsBuilt );
+
+	// buildings lost
+	xfer->xferInt( &m_totalBuildingsLost );
+
+	// tech buildings captured
+	xfer->xferInt( &m_totalTechBuildingsCaptured );
+
+	// faction buildings captured
+	xfer->xferInt( &m_totalFactionBuildingsCaptured );
+
+	// current score
+	xfer->xferInt( &m_currentScore );
+
+	// player index
+	xfer->xferInt( &m_myPlayerIdx );
+
+	// objects built
+	xferObjectCountMap( xfer, &m_objectsBuilt );
+
+	// objects destroyed
+	UnsignedShort destroyedArraySize = (UnsignedShort)ThePlayerList->getSavedPlayerCount();
+	xfer->xferUnsignedShort( &destroyedArraySize );
+	if( destroyedArraySize > MAX_PLAYER_COUNT )	// EA's saves have 16
+	{
+
+		DEBUG_CRASH(( "ScoreKeeper::xfer - size of objects destroyed array has changed\n" ));
+		throw SC_INVALID_DATA;
+
+	}  // end if
+	for( UnsignedShort i = 0; i < destroyedArraySize; ++i )
+	{
+
+		// xfer map data
+		xferObjectCountMap( xfer, &m_objectsDestroyed[ i ] );
+
+	}  // end for i
+
+	// objects lost
+	xferObjectCountMap( xfer, &m_objectsLost );
+
+	// objects captured
+	xferObjectCountMap( xfer, &m_objectsCaptured );
+
+}  // end xfer
+
+// ------------------------------------------------------------------------------------------------
+/** Load post process */
+// ------------------------------------------------------------------------------------------------
+void ScoreKeeper::loadPostProcess( void )
+{
+
+}  // end loadPostProcess
