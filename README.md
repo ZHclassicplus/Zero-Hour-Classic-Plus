@@ -6,6 +6,8 @@ EA has not endorsed and does not support this product.
 
 **[Watch the film](https://youtu.be/JGtBgrfBrnc)** on YouTube, four minutes: three generals show you around, and they make fun of the noob who asked for all this.
 
+New: **[10,000 Raptors against 10,000 MiGs, and one nuke](https://youtube.com/shorts/JIVR3ZeqaDY)**. One minute, on YouTube. In-game footage from the next update, version 2. It is not out yet.
+
 ![Dead Man's Tide: an island in the shape of a skull, with many small islands around it, seen from above](<pictures/Dead Mans Tide from above.jpg>)
 
 *Dead Man's Tide, a new map with 108 start places. The sea falls and rises. This picture is drawn from the map itself.*
